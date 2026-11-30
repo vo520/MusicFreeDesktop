@@ -161,12 +161,39 @@ fs.watch(PLUGIN_DIR, () => {
 });
 
 const app = express();
-app.use(express.json({ limit: "2mb" }));
+app.disable("x-powered-by");
+app.set("trust proxy", false);
+app.use(express.json({ limit: "256kb" }));
+
+// CORS：只允许同源访问（前端与 API 同域部署），可用 CORS_ORIGIN 显式放行单个来源
+const CORS_ORIGIN = process.env.CORS_ORIGIN || "";
 app.use((req, res, next) => {
-  res.header("Access-Control-Allow-Origin", "*");
-  res.header("Access-Control-Allow-Headers", "Content-Type");
-  res.header("Access-Control-Allow-Methods", "GET,POST,OPTIONS");
-  if (req.method === "OPTIONS") return res.sendStatus(204);
+  const origin = req.headers.origin;
+  if (origin && (CORS_ORIGIN ? origin === CORS_ORIGIN : origin === `${req.protocol}://${req.headers.host}`)) {
+    res.header("Access-Control-Allow-Origin", origin);
+    res.header("Vary", "Origin");
+    res.header("Access-Control-Allow-Headers", "Content-Type");
+    res.header("Access-Control-Allow-Methods", "GET,POST,OPTIONS");
+  }
+  if (req.method === "OPTIONS") return res.sendStatus(origin ? 204 : 403);
+  next();
+});
+
+// 简单限流：同一来源 IP 每秒最多 N 次请求，防止公网滥用
+const rateLimit = new Map();
+const RATE_MAX = Number(process.env.RATE_MAX || 40);
+const RATE_WINDOW = 1000;
+app.use((req, res, next) => {
+  const ip = req.headers["cf-connecting-ip"] || req.headers["x-forwarded-for"]?.split(",")[0] || req.ip;
+  const now = Date.now();
+  let bucket = rateLimit.get(ip);
+  if (!bucket || now - bucket.start > RATE_WINDOW) {
+    bucket = { start: now, count: 0 };
+    rateLimit.set(ip, bucket);
+  }
+  bucket.count++;
+  if (bucket.count > RATE_MAX) return res.status(429).json({ error: "请求过于频繁，请稍后再试" });
+  if (rateLimit.size > 5000) rateLimit.clear();
   next();
 });
 
@@ -255,20 +282,30 @@ app.post("/api/lyric", async (req, res) => {
     else if (result?.rawLrc) lyric = result.rawLrc;
     else if (result?.lyric) lyric = result.lyric;
     else if (result?.lrc) lyric = result.lrc;
-    // 如果是 URL，抓取内容
+    // 如果是 URL，抓取内容（同样做白名单 + 内网拦截）
     if (/^https?:\/\//.test(lyric)) {
-      const text = await new Promise((resolve, reject) => {
-        const mod = lyric.startsWith("https:") ? https : http;
-        mod
-          .get(lyric, { headers: { "User-Agent": "Mozilla/5.0" } }, (r) => {
-            let buf = "";
-            r.setEncoding("utf8");
-            r.on("data", (c) => (buf += c));
-            r.on("end", () => resolve(buf));
-          })
-          .on("error", reject);
-      });
-      lyric = text;
+      try {
+        const lu = new URL(lyric);
+        if (/^https?:$/.test(lu.protocol) && !isPrivateAddress(lu.hostname) && isAllowedProxyHost(lu.hostname)) {
+          const text = await new Promise((resolve, reject) => {
+            const mod = lu.protocol === "https:" ? https : http;
+            const lr = mod.get(lu, { headers: { "User-Agent": "Mozilla/5.0" } }, (r) => {
+              if (r.statusCode >= 300 && r.statusCode < 400 && r.headers.location) { r.resume(); return reject(new Error("歌词重定向")); }
+              let buf = "";
+              r.setEncoding("utf8");
+              r.on("data", (c) => (buf += c));
+              r.on("end", () => resolve(buf));
+            });
+            lr.setTimeout(10000, () => lr.destroy(new Error("歌词抓取超时")));
+            lr.on("error", reject);
+          });
+          lyric = text;
+        } else {
+          lyric = "";
+        }
+      } catch {
+        lyric = "";
+      }
     }
     res.json({ lyric });
   } catch (e) {
@@ -279,6 +316,12 @@ app.post("/api/lyric", async (req, res) => {
 /** 推荐歌单对象缓存：部分插件(好听轻音乐)把歌曲直接放在歌单.musicList 里 */
 const sheetCache = new Map();
 const sheetKey = (platform, id) => `${platform}::${id}`;
+// Map 容量上限，防止公网滥用导致内存无限增长
+const MAX_CACHE = 500;
+function cacheSet(map, key, value) {
+  if (map.size >= MAX_CACHE) map.delete(map.keys().next().value);
+  map.set(key, value);
+}
 
 /** 推荐歌单分类标签（分组结构）*/
 app.get("/api/recommend-tags", async (req, res) => {
@@ -338,7 +381,7 @@ app.get("/api/recommend-sheets", async (req, res) => {
       isEnd: r?.isEnd ?? true,
       data: data.map((item) => {
         // 缓存完整对象，供 /api/sheet 取回（含 musicList 等插件特有字段）
-        if (item.id !== undefined) sheetCache.set(sheetKey(platform, item.id), item);
+        if (item.id !== undefined) cacheSet(sheetCache, sheetKey(platform, item.id), item);
         const embedded = Array.isArray(item.musicList)
           ? item.musicList
           : Array.isArray(item.data)
@@ -433,12 +476,12 @@ function probeTopList(platform, sheet) {
     .then((r) => {
       const songs = extractSongs(r);
       const val = { available: songs.length > 0, songCount: songs.length, ts: Date.now() };
-      topListProbe.set(key, val);
+      cacheSet(topListProbe, key, val);
       return val;
     })
     .catch(() => {
       const val = { available: false, songCount: 0, ts: Date.now() };
-      topListProbe.set(key, val);
+      cacheSet(topListProbe, key, val);
       return val;
     });
 }
@@ -580,7 +623,42 @@ app.get("/api/latest", async (req, res) => {
   res.json({ data: results.filter(Boolean) });
 });
 
-/** 音频/图片代理：解决跨域 + 防盗链 */
+/** 音频/图片代理：解决跨域 + 防盗链（白名单域名，防止被当作开放代理） */
+const PROXY_ALLOWED_HOSTS = new Set(
+  (process.env.PROXY_ALLOWED_HOSTS || "").split(",").map((s) => s.trim().toLowerCase()).filter(Boolean),
+);
+// 默认放行的音源/CDN 域名（精确匹配或一级后缀匹配）
+const DEFAULT_PROXY_HOSTS = [
+  // 音乐平台与 CDN
+  "music.163.com", "126.net", "kugou.com", "kuwo.cn", "qq.com", "qpic.cn", "gtimg.cn",
+  "bilibili.com", "hdslb.com", "biliimg.com", "missevan.com", "yinyuetai.com",
+  "5sing.com", "htqyy.com", "gequbao.com", "shuyinfm.com", "lrcgc.com", "followlyrics.com",
+  "youtube.com", "ytimg.com", "googlevideo.com", "audiomack.com", "suno.ai", "udio.com",
+  // 歌词与工具
+  "jsdelivr.net", "gitee.com", "kuaishou.com", "xiaomi.com",
+  // 代理后端
+  "suol.cc", "ytn520.top",
+];
+function isAllowedProxyHost(hostname) {
+  const h = hostname.toLowerCase().replace(/^\./, "");
+  const allowed = new Set([...DEFAULT_PROXY_HOSTS, ...PROXY_ALLOWED_HOSTS]);
+  for (const domain of allowed) {
+    if (h === domain || h.endsWith("." + domain)) return true;
+  }
+  return false;
+}
+// 阻止私有/环回地址（即使白名单也不能访问内网）
+function isPrivateAddress(hostname) {
+  const h = hostname.toLowerCase();
+  if (h === "localhost" || h.endsWith(".localhost") || h === "0.0.0.0") return true;
+  if (/^127\./.test(h) || /^10\./.test(h) || /^192\.168\./.test(h)) return true;
+  if (/^169\.254\./.test(h) || /^172\.(1[6-9]|2\d|3[01])\./.test(h)) return true;
+  if (/^100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\./.test(h)) return true; // CGNAT
+  if (h === "::1" || h.startsWith("fc") || h.startsWith("fd") || h.startsWith("fe80")) return true;
+  if (/^\[?::ffff:/.test(h)) return true;
+  return false;
+}
+
 app.get("/api/proxy", async (req, res) => {
   // 从原始 query string 解析，避免 express 把 URL 签名里的 + 解码成空格
   const raw = req.originalUrl.split("?")[1] || "";
@@ -588,36 +666,49 @@ app.get("/api/proxy", async (req, res) => {
     const m = raw.match(new RegExp("(?:^|&)" + key + "=([^&]*)"));
     return m ? decodeURIComponent(m[1]) : undefined;
   };
-  const target = getParam("url");
-  if (!target || !/^https?:\/\//.test(target)) {
+  let target;
+  try {
+    target = new URL(getParam("url") || "");
+  } catch {
     return res.status(400).send("invalid url");
   }
-  console.log("[proxy] target:", target);
+  if (!/^https?:$/.test(target.protocol)) return res.status(400).send("invalid protocol");
+  const host = target.hostname;
+  if (isPrivateAddress(host)) return res.status(403).send("private address blocked");
+  if (!isAllowedProxyHost(host)) return res.status(403).send("host not allowed");
+  // 限制 Referer/UA 只能来自本服务生成的合法值，避免任意注入
+  const referer = getParam("referer");
+  let safeReferer = "https://music.163.com/";
+  if (referer) {
+    try {
+      const ru = new URL(referer);
+      if (/^https?:$/.test(ru.protocol)) safeReferer = referer;
+    } catch { /* 用默认值 */ }
+  }
   try {
     const headers = {
-      Referer: getParam("referer") || "https://music.163.com/",
-      "User-Agent":
-        getParam("ua") ||
-        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120 Safari/537.36",
+      Referer: safeReferer,
+      "User-Agent": getParam("ua") || "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120 Safari/537.36",
     };
     if (req.headers.range) headers.Range = req.headers.range;
-    // 用原生 http/https，避免插件对 axios 全局实例的污染
-    const doRequest = (url, redirects = 5) =>
+    // 用原生 http/https，避免插件对 axios 全局实例的污染；重定向也要经过白名单校验
+    const doRequest = (urlObj, redirects = 5) =>
       new Promise((resolve, reject) => {
-        const mod = url.startsWith("https:") ? https : http;
-        const req = mod.get(url, { headers }, (r) => {
-          if (
-            r.statusCode >= 300 && r.statusCode < 400 &&
-            r.headers.location && redirects > 0
-          ) {
-            r.resume();
-            resolve(doRequest(new URL(r.headers.location, url).href, redirects - 1));
-            return;
+        const mod = urlObj.protocol === "https:" ? https : http;
+        const r = mod.get(urlObj, { headers }, (response) => {
+          if (response.statusCode >= 300 && response.statusCode < 400 && response.headers.location && redirects > 0) {
+            response.resume();
+            let next;
+            try { next = new URL(response.headers.location, urlObj); } catch (e) { return reject(e); }
+            if (!/^https?:$/.test(next.protocol) || isPrivateAddress(next.hostname) || !isAllowedProxyHost(next.hostname)) {
+              return reject(new Error("重定向目标不在白名单"));
+            }
+            return resolve(doRequest(next, redirects - 1));
           }
-          resolve(r);
+          resolve(response);
         });
-        req.setTimeout(30000, () => req.destroy(new Error("请求超时")));
-        req.on("error", reject);
+        r.setTimeout(30000, () => r.destroy(new Error("请求超时")));
+        r.on("error", reject);
       });
     const response = await doRequest(target);
     res.status(response.statusCode);
@@ -626,7 +717,7 @@ app.get("/api/proxy", async (req, res) => {
     }
     response.pipe(res);
   } catch (e) {
-    console.error("[proxy] 失败:", e.message, "status:", e.response?.status, "url:", target);
+    console.error("[proxy] 失败:", e.message, "url:", target.href);
     res.status(502).send(e.message);
   }
 });
