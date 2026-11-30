@@ -53,6 +53,7 @@ body {
 .source-item.off .source-dot { background: #55555e; }
 .source-name { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .source-count { font-size: 11px; color: #666; }
+.source-noplay { font-size: 11px; color: #6a6a74; opacity: .6; flex-shrink: 0; }
 .sidebar-footer { font-size: 11px; color: #5a5a63; padding: 16px 8px 0; border-top: 1px solid #2e2e36; margin-top: 16px; }
 .loading { color: var(--muted); padding: 14px; text-align: center; font-size: 13px; }
 
@@ -235,7 +236,13 @@ body {
   width: 40px; height: 40px; border-radius: 50%; background: var(--primary); color: #fff;
   font-size: 17px; display: flex; align-items: center; justify-content: center; padding-left: 3px;
 }
-.player-controls .play-btn:hover { background: #e85d2a; }
+.player-controls .play-btn:hover { background: #e85d2a; transform: scale(1.06); }
+.player-controls .play-btn { transition: transform .15s, background .15s; }
+.player-controls .play-btn.loading { animation: playPulse 1s ease-in-out infinite; background: #e85d2a; }
+@keyframes playPulse { 0%,100% { box-shadow: 0 0 0 0 rgba(255,107,53,.45); } 50% { box-shadow: 0 0 0 8px rgba(255,107,53,0); } }
+/* 播放中的律动条 */
+.song-row.playing .song-index { color: var(--primary); font-weight: 700; }
+.song-row.playing .song-title { color: var(--primary); }
 .player-extra { margin-left: auto; display: flex; align-items: center; gap: 14px; }
 .time-info { color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; }
 .quality-select { border: 1px solid var(--border); border-radius: 6px; padding: 5px 8px; font-size: 12px; background: #fff; }
@@ -281,6 +288,88 @@ body {
   opacity: 0; pointer-events: none; transition: all .25s; z-index: 50;
 }
 .toast.show { opacity: 1; transform: translateX(-50%) translateY(0); }
+
+/* ── 质感增强 ───────────────────────────── */
+:root {
+  --primary-deep: #e85d2a;
+  --shadow-sm: 0 1px 3px rgba(20,20,30,.05);
+  --shadow-md: 0 6px 20px rgba(20,20,30,.08);
+  --radius: 12px;
+}
+body { background: linear-gradient(180deg, #fdfdfd 0%, #f7f7f9 100%); }
+
+/* 侧边栏：深色渐变 + 柔和分隔 */
+.sidebar {
+  background: linear-gradient(165deg, #23232b 0%, #1a1a20 60%, #16161c 100%);
+  border-right: 1px solid rgba(255,255,255,.04);
+}
+.brand-logo {
+  background: linear-gradient(135deg, #ff8c42 0%, #ff6b35 55%, #e8552a 100%);
+  box-shadow: 0 4px 14px rgba(255,107,53,.35);
+}
+.nav-item.active {
+  background: linear-gradient(135deg, #ff7a3d, #f4602a);
+  box-shadow: 0 3px 10px rgba(255,107,53,.3);
+}
+.source-item { transition: background .12s, opacity .12s; }
+.source-item:not(.off) .source-dot { box-shadow: 0 0 0 3px rgba(255,107,53,.15); }
+
+/* 顶栏搜索框：更聚焦的立体感 */
+.topbar { background: rgba(255,255,255,.92); backdrop-filter: saturate(150%) blur(10px); }
+.search-box input { box-shadow: inset 0 1px 2px rgba(0,0,0,.03); transition: border-color .15s, box-shadow .15s; }
+.search-box input:focus { box-shadow: 0 0 0 3px rgba(255,107,53,.12); }
+.search-box button { box-shadow: 0 2px 8px rgba(255,107,53,.28); transition: transform .12s, background .12s; }
+.search-box button:active { transform: scale(.97); }
+
+/* 歌曲行：平滑过渡 + 左侧激活条 */
+.song-row { position: relative; transition: background .14s, transform .14s; border-radius: 9px; }
+.song-row:hover { transform: translateX(3px); }
+.song-row.playing::before {
+  content: ""; position: absolute; left: 0; top: 20%; bottom: 20%; width: 3px;
+  background: var(--primary); border-radius: 0 3px 3px 0;
+}
+.song-art { box-shadow: var(--shadow-sm); }
+
+/* 卡片：更细腻的悬浮 */
+.toplist-card, .sheet-card, .plugin-card {
+  box-shadow: var(--shadow-sm);
+  transition: transform .16s cubic-bezier(.2,.8,.2,1), box-shadow .16s;
+}
+.toplist-card:hover, .sheet-card:hover { box-shadow: var(--shadow-md); border-color: #ffd9c7; }
+.tag-chip { box-shadow: var(--shadow-sm); }
+.tag-chip.active { background: var(--primary); border-color: var(--primary); color: #fff; }
+
+/* 空状态图标：柔和背景圆 */
+.empty-icon {
+  width: 96px; height: 96px; line-height: 96px; margin: 0 auto 20px;
+  border-radius: 50%; background: linear-gradient(135deg, #fff0e9, #ffe4d6);
+  box-shadow: 0 8px 28px rgba(255,107,53,.12);
+}
+
+/* 播放器：顶部微阴影 + 进度条悬停变粗 */
+.player { box-shadow: 0 -4px 24px rgba(20,20,30,.07); }
+.player-progress { transition: height .12s; }
+.player-progress:hover { height: 6px; }
+.player-progress-fill { background: linear-gradient(90deg, #ff8c42, var(--primary)); position: relative; }
+.player-progress-fill::after {
+  content: ""; position: absolute; right: -4px; top: 50%; transform: translateY(-50%);
+  width: 10px; height: 10px; border-radius: 50%; background: var(--primary);
+  box-shadow: 0 0 0 3px rgba(255,107,53,.2); opacity: 0; transition: opacity .12s;
+}
+.player-progress:hover .player-progress-fill::after { opacity: 1; }
+
+/* 试听/失败徽章更醒目 */
+.trial-badge { animation: badgeIn .2s ease; }
+@keyframes badgeIn { from { opacity: 0; transform: translateY(-3px); } to { opacity: 1; transform: none; } }
+
+/* 歌词面板：高亮行左侧指示 + 平滑滚动 */
+.lyric-panel { backdrop-filter: blur(8px); }
+.lyric-line { transition: color .2s, font-size .2s; }
+.lyric-line.active { position: relative; padding-left: 12px; }
+.lyric-line.active::before {
+  content: ""; position: absolute; left: 0; top: 50%; transform: translateY(-50%);
+  width: 3px; height: 16px; background: var(--primary); border-radius: 2px;
+}
 
 @media (max-width: 800px) {
   .menu-btn { display: block; }

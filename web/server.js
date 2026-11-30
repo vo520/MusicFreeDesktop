@@ -260,6 +260,77 @@ app.get("/api/search", async (req, res) => {
   res.json({ data: results.filter((r) => r.data.length || r.error) });
 });
 
+/**
+ * 抓取 URL 文本（最多 limit 字节），用于探测「二次解析 API」。
+ * 只放行白名单域名 + 拦截内网，语义与代理一致，避免引入 SSRF。
+ */
+function fetchText(targetUrl, limit = 512 * 1024) {
+  return new Promise((resolve) => {
+    let u;
+    try { u = new URL(targetUrl); } catch { return resolve(null); }
+    if (!/^https?:$/.test(u.protocol) || isPrivateAddress(u.hostname) || !isAllowedProxyHost(u.hostname)) {
+      return resolve(null);
+    }
+    const mod = u.protocol === "https:" ? https : http;
+    const req = mod.get(u, { headers: { "User-Agent": "Mozilla/5.0", Range: `bytes=0-${limit - 1}` } }, (r) => {
+      if (r.statusCode >= 300 && r.statusCode < 400 && r.headers.location) {
+        r.resume();
+        let next;
+        try { next = new URL(r.headers.location, u); } catch { return resolve(null); }
+        if (isPrivateAddress(next.hostname) || !isAllowedProxyHost(next.hostname)) return resolve(null);
+        return resolve(fetchText(next.href, limit));
+      }
+      let buf = "";
+      r.setEncoding("utf8");
+      r.on("data", (c) => { if (buf.length < limit) buf += c; });
+      r.on("end", () => resolve(buf));
+      r.on("error", () => resolve(null));
+    });
+    req.setTimeout(8000, () => { req.destroy(); resolve(null); });
+    req.on("error", () => resolve(null));
+  });
+}
+
+/**
+ * 解析插件返回的「伪音频地址」：
+ * 部分插件（如 Z·哔哩哔哩）的 getMediaSource 返回的是一个 JSON 解析 API（如 suol.cc/parse/audio），
+ * 而非真实音频。浏览器直接播放会得到 JSON。这里探测并提取真实音频 URL。
+ */
+async function resolveMediaUrl(result) {
+  if (!result?.url) return result;
+  let u;
+  try { u = new URL(result.url); } catch { return result; }
+  // 常见音频扩展名直接视为真实地址
+  if (/\.(mp3|m4a|m4s|aac|flac|ogg|wav|opus)(\?|$)/i.test(u.pathname)) return result;
+  // 抓取内容判断：JSON 则尝试提取音频地址字段
+  const text = await fetchText(result.url);
+  if (!text) return result;
+  const trimmed = text.trim();
+  if (!trimmed.startsWith("{") && !trimmed.startsWith("[")) return result;
+  try {
+    const data = JSON.parse(trimmed);
+    const candidates = [
+      data?.data?.audio_url, data?.data?.url, data?.data?.playurl,
+      data?.audio_url, data?.url, data?.playurl,
+      data?.data?.backupUrls?.[0],
+    ].filter((x) => typeof x === "string" && /^https?:\/\//.test(x));
+    if (!candidates.length) return { ...result, resolveNote: "解析 API 未返回音频地址" };
+    const real = candidates[0];
+    const realHost = new URL(real).hostname;
+    if (isPrivateAddress(realHost) || !isAllowedProxyHost(realHost)) {
+      return { ...result, resolveNote: `真实音频域名 ${realHost} 不在白名单` };
+    }
+    // 合并 headers：优先保留解析 API 给的 Referer，但 B站 CDN 通常需要 bilibili Referer
+    const headers = { ...(result.headers || {}) };
+    if (/bilivideo\.com|bilibili/.test(realHost) && !headers.Referer) {
+      headers.Referer = "https://www.bilibili.com/";
+    }
+    return { ...result, url: real, headers, resolvedFromApi: true };
+  } catch {
+    return result;
+  }
+}
+
 /** 解析带重定向的音频 HEAD/Range 请求，返回文件总字节数 */
 function probeAudioSize(targetUrl, headers = {}) {
   return new Promise((resolve) => {
@@ -327,8 +398,11 @@ app.post("/api/url", async (req, res) => {
     return res.status(404).json({ error: "插件不支持播放" });
   }
   try {
-    const result = await withTimeout(plugin.instance.getMediaSource(song, quality));
+    let result = await withTimeout(plugin.instance.getMediaSource(song, quality));
     if (!result?.url) return res.status(404).json({ error: "未找到音源（可能需要 VIP 或已下架）" });
+    // 处理「二次解析 API」型音源（如 Z·哔哩哔哩返回 suol.cc 的解析接口）
+    result = await resolveMediaUrl(result);
+    if (result.resolveNote) console.warn("[url] 二次解析提示:", result.resolveNote, result.url);
     const size = await probeAudioSize(result.url, result.headers || {});
     const trial = judgeTrial(result.url, size, toSeconds(song?.duration));
     res.json({ ...result, isTrial: trial, fileSize: size || undefined });
@@ -384,8 +458,9 @@ app.post("/api/url-alt", async (req, res) => {
   const checked = await Promise.all(
     candidates.map(async (c) => {
       try {
-        const result = await withTimeout(c.platform ? plugins.find((p) => p.name === c.platform).instance.getMediaSource(c.song, quality) : null, 12000);
+        let result = await withTimeout(c.platform ? plugins.find((p) => p.name === c.platform).instance.getMediaSource(c.song, quality) : null, 12000);
         if (!result?.url) return null;
+        result = await resolveMediaUrl(result);
         const size = await probeAudioSize(result.url, result.headers || {});
         if (judgeTrial(result.url, size, toSeconds(c.song.duration))) return null;
         return {
@@ -402,6 +477,7 @@ app.post("/api/url-alt", async (req, res) => {
           url: result.url,
           headers: result.headers || {},
           fileSize: size || undefined,
+          resolvedFromApi: result.resolvedFromApi || false,
         };
       } catch (e) {
         return null;
@@ -776,8 +852,9 @@ const PROXY_ALLOWED_HOSTS = new Set(
 const DEFAULT_PROXY_HOSTS = [
   // 音乐平台与 CDN
   "music.163.com", "126.net", "kugou.com", "kuwo.cn", "qq.com", "qpic.cn", "gtimg.cn",
-  "bilibili.com", "hdslb.com", "biliimg.com", "missevan.com", "yinyuetai.com",
+  "bilibili.com", "hdslb.com", "biliimg.com", "bilivideo.com", "missevan.com", "yinyuetai.com",
   "5sing.com", "htqyy.com", "gequbao.com", "shuyinfm.com", "lrcgc.com", "followlyrics.com",
+  "kugou.com", "music.126.net", "suol.cc",
   "youtube.com", "ytimg.com", "googlevideo.com", "audiomack.com", "suno.ai", "udio.com",
   // 歌词与工具
   "jsdelivr.net", "gitee.com", "kuaishou.com", "xiaomi.com",

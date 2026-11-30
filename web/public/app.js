@@ -152,7 +152,7 @@ async function init() {
     fillToplistSources();
     fillRecommendSources();
     renderSearchHistory();
-    toast(`已加载 ${plugins.length} 个音源`);
+    // 不再弹 toast（首屏气泡会干扰视觉），信息已在左侧音源列表体现
   } catch (e) {
     toast("插件加载失败：" + e.message, "error");
   }
@@ -162,9 +162,13 @@ function renderSources() {
   const box = $("sourceList");
   const searchable = plugins.filter((p) => p.methods.includes("search"));
   box.innerHTML = searchable
-    .map((p) => `<div class="source-item ${enabledSources.has(p.name) ? "" : "off"}" data-name="${esc(p.name)}">
+    .map((p) => {
+      const canPlay = p.methods.includes("getMediaSource");
+      return `<div class="source-item ${enabledSources.has(p.name) ? "" : "off"}" data-name="${esc(p.name)}" title="${esc(p.name)} · ${canPlay ? "支持播放" : "仅搜索/歌词，无播放源"}">
       <span class="source-dot"></span><span class="source-name">${esc(p.name)}</span>
-    </div>`)
+      ${canPlay ? "" : '<span class="source-noplay" title="无播放能力">♪̸</span>'}
+    </div>`;
+    })
     .join("");
   box.querySelectorAll(".source-item").forEach((el) => {
     el.onclick = () => {
@@ -506,46 +510,84 @@ async function playIndex(i) {
   updateFavBtn();
   audio.pause();
   audio.src = "";
+  setPlayLoading(true);
   toast(`解析音源：${song.platform}...`);
   try {
+    // 播放地址不读本地缓存：签名 URL 与音源状态会变，拿旧缓存会导致「无法播放」
     const r = await api("/api/url", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ platform: song.platform, song, quality: $("quality").value }),
-    });
+    }, { fresh: true });
     if (token !== playToken) return; // 已切歌，丢弃过期结果
-    if (r.error || !r.url) return toast(r.error || "无法播放", "error");
+    setPlayLoading(false);
+    if (r.error || !r.url) {
+      showPlayError(r.error || "该音源未提供可用地址，试试点「换源」或切换其他音源搜索");
+      // 当前音源失败时，主动尝试其他音源
+      findAlternatives(song, token, true);
+      return;
+    }
     originalSource = { url: r.url, headers: r.headers || {} };
+    if (r.resolvedFromApi) console.log("已从解析 API 提取真实音频地址");
     if (r.isTrial) {
       $("trialBadge").style.display = "inline-block";
       $("trialPanel").style.display = "block";
       $("trialPanelSub").textContent = "正在搜索其他音源的完整版...";
-      toast("当前音源仅提供试听片段（约 30 秒），正在寻找完整版...");
+      toast("当前音源仅提供约 30 秒试听，正在自动寻找完整版...");
     }
     audio.src = proxy(r.url, (r.headers && r.headers.Referer) || "https://music.163.com/");
-    audio.play().catch(() => toast("点击播放按钮开始播放"));
+    audio.play().catch(() => toast("点底部播放按钮开始播放"));
     loadLyric(song);
-    if (r.isTrial) findAlternatives(song, token);
+    // 试听片段主动找完整版；同时给所有歌曲找一次，提高长按整首播放成功率
+    if (r.isTrial) findAlternatives(song, token, false);
   } catch (e) {
     if (token !== playToken) return;
-    toast("播放失败：" + e.message, "error");
+    setPlayLoading(false);
+    showPlayError("播放失败：" + e.message);
+    findAlternatives(song, token, true);
   }
 }
 
-/** 试听片段时，异步搜索其他音源的完整版 */
-async function findAlternatives(song, token) {
+/** 播放加载态：给播放键加旋转动画，避免用户以为卡住 */
+function setPlayLoading(on) {
+  const btn = $("playBtn");
+  if (!btn) return;
+  btn.classList.toggle("loading", on);
+  btn.textContent = on ? "◌" : (audio.paused ? "▶" : "⏸");
+}
+
+/** 播放失败：明确原因 + 引导换源，而不是一闪而过的 toast */
+function showPlayError(msg) {
+  toast(msg, "error");
+  const badge = $("trialBadge");
+  if (badge) {
+    badge.textContent = "播放失败";
+    badge.style.display = "inline-block";
+    setTimeout(() => { if ($("trackTitle") && !$("trialBadge").dataset.sticky) badge.style.display = "none"; }, 4000);
+  }
+}
+
+/** 试听片段或播放失败时，异步搜索其他音源的完整版。forceOpen=true 时自动打开换源面板 */
+async function findAlternatives(song, token, forceOpen = false) {
   try {
     const r = await api("/api/url-alt", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ title: song.title, artist: song.artist, platform: song.platform, quality: $("quality").value }),
-    });
+    }, { fresh: true });
     if (token !== playToken) return;
     altSources = r.data || [];
     if (altSources.length) {
       $("altBtn").style.display = "inline-block";
       $("altBtn").textContent = `换源 (${altSources.length})`;
       $("trialPanelSub").textContent = `找到 ${altSources.length} 个完整版候选（可能是翻唱或现场版，点选即切换）：`;
+      if (forceOpen) {
+        // 当前音源失败：直接打开歌词面板并把候选推到用户面前
+        $("trialPanel").style.display = "block";
+        $("trialBadge").textContent = "需要换源";
+        $("trialBadge").style.display = "inline-block";
+        openLyric();
+      }
       $("altList").innerHTML = altSources
         .map((c, i) => `<button class="alt-item" data-i="${i}"><span class="alt-item-platform">${esc(c.platform)}</span><span class="alt-item-title">${esc(c.song.title)}</span><span class="alt-item-artist">${esc(c.song.artist || "")}</span></button>`)
         .join("");
@@ -664,6 +706,8 @@ function highlightLyric(t) {
     if (el) el.scrollIntoView({ behavior: "smooth", block: "center" });
   }
 }
+function openLyric() { $("lyricPanel").classList.add("open"); }
+function closeLyric() { $("lyricPanel").classList.remove("open"); }
 $("lyricBtn").onclick = () => $("lyricPanel").classList.toggle("open");
 $("lyricClose").onclick = () => $("lyricPanel").classList.remove("open");
 
