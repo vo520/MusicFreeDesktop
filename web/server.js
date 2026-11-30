@@ -6,6 +6,17 @@
 process.on("unhandledRejection", (e) => {
   console.warn("忽略未捕获的插件请求异常:", e?.message || e);
 });
+// 未捕获的同步异常同样不能让进程退出 —— 一处小 bug 就让整个网站下线，
+// 而且 launchd 会立刻重启服务（用户看到的是反复闪断）。
+// 记录后继续运行；状态已不可恢复的致命错误（如 ENOMEM）才退出。
+process.on("uncaughtException", (e) => {
+  console.error("未捕获异常（已忽略，服务继续运行）:", e?.stack || e);
+  const fatal = e && (e.code === "ENOMEM" || e.code === "EADDRINUSE");
+  if (fatal) {
+    console.error("致命错误，退出进程:", e.code);
+    process.exit(1);
+  }
+});
 
 const path = require("path");
 const fs = require("fs");
@@ -203,8 +214,14 @@ const RATE_WINDOW = 1000;
 const BG_TOKEN = crypto.randomBytes(24).toString("hex");
 app.use((req, res, next) => {
   const bg = req.headers["x-mf-bg"];
-  if (bg && bg.length === BG_TOKEN.length && crypto.timingSafeEqual(Buffer.from(bg), Buffer.from(BG_TOKEN))) {
-    return next();
+  if (bg) {
+    // 必须先比 Buffer 字节长度再进 timingSafeEqual：
+    // 守卫用的是字符串 .length（字符数），而 timingSafeEqual 要求字节长度一致。
+    // 多字节头值（48 个中文字符 = 144 字节）能骗过字符数守卫，却在
+    // timingSafeEqual 内部抛 RangeError —— 每个恶意请求都会变成一次 500 + 堆栈日志。
+    const a = Buffer.from(bg);
+    const b = Buffer.from(BG_TOKEN);
+    if (a.length === b.length && crypto.timingSafeEqual(a, b)) return next();
   }
   const ip = req.headers["cf-connecting-ip"] || req.headers["x-forwarded-for"]?.split(",")[0] || req.ip;
   const now = Date.now();
@@ -215,7 +232,23 @@ app.use((req, res, next) => {
   }
   bucket.count++;
   if (bucket.count > RATE_MAX) return res.status(429).json({ error: "请求过于频繁，请稍后再试" });
-  if (rateLimit.size > 5000) rateLimit.clear();
+  // 容量控制：只淘汰「已过窗口期」的桶，绝不整表 clear()。
+  // 整表清空会让伪造 IP 的攻击者（注入几千个假 IP 触发 clear）
+  // 把所有正常用户的计数一起清零 —— 限流直接失效。
+  if (rateLimit.size > 5000) {
+    for (const [k, b] of rateLimit) {
+      if (now - b.start > RATE_WINDOW) rateLimit.delete(k);
+      if (rateLimit.size <= 4000) break;
+    }
+    // 全部都在窗口期内：按「计数降序」保留高计数桶（真实用户），
+    // 优先淘汰只请求过 1 次的桶（伪造 IP）。
+    // 注意：不能简单淘汰最早的 —— 那正好会踢掉最早创建的真实用户桶，同样可被绕过。
+    if (rateLimit.size > 5000) {
+      const entries = [...rateLimit.entries()].sort((a, b) => a[1].count - b[1].count);
+      const drop = entries.slice(0, rateLimit.size - 4000);
+      drop.forEach(([k]) => rateLimit.delete(k));
+    }
+  }
   next();
 });
 
@@ -270,7 +303,16 @@ function cachedList(ttl) {
     let returningCache = false;
     res.json = (data) => {
       // 全源失败的结果（_allFailed）不写缓存：短暂网络故障不该被放大成 10 分钟"无结果"
-      if (!returningCache && data && !data.error && !data._allFailed) listCache.set(key, { data, ts: Date.now() });
+      // 写入前先验证可序列化：插件返回的数据若含循环引用，JSON.stringify 会抛，
+      // 而这个拦截器在 res.json 的调用栈上，抛错会让响应变成 HTML 500 错误页。
+      if (!returningCache && data && !data.error && !data._allFailed) {
+        try {
+          JSON.stringify(data);
+          listCache.set(key, { data, ts: Date.now() });
+        } catch (e) {
+          console.warn("[cache] 结果无法序列化，跳过缓存:", key, e.message);
+        }
+      }
       return origJson(data);
     };
 
@@ -311,6 +353,9 @@ function clearApiCaches() {
   [listCache, altCache, sheetCache, topListProbe, listFailCooldown].forEach((m) => { try { m.clear(); } catch { /* ignore */ } });
   // 插件热重载时，正在飞行的旧后台刷新若写回缓存会覆盖新插件的数据；一并清掉刷新标记
   listRefreshing.clear();
+  // 进行中的榜单探测也必须清：旧插件的探测 Promise 完成后会把结果写回 topListProbe，
+  // 而 topListProbe 刚被清空 —— 这会让旧插件的可用性结论混进新插件的缓存。
+  topListProbing.clear();
 }
 
 /** 插件列表 */
@@ -384,7 +429,7 @@ app.get("/api/search", cachedList(LIST_TTL["/api/search"]), async (req, res) => 
     targets.map(async (p) => {
       try {
         // 单源搜索 8s 超时：正常源 2s 内返回，失效源不必让用户等满 15s
-        const r = await withTimeout(p.instance.search(keyword, Number(page), type), 8000);
+        const r = await withTimeout(p.instance.search(keyword, normalizePage(page), type), 8000);
         const data = Array.isArray(r?.data) ? r.data : [];
         // 归一化为播放器需要的字段
         return {
@@ -541,6 +586,21 @@ function probeAudioSize(targetUrl, headers = {}) {
 function toSeconds(value) {
   const n = Number(value) || 0;
   return n > 10000 ? n / 1000 : n;
+}
+
+/**
+ * 分页参数归一：插件只接受正整数页码。
+ * 直接 Number(page) 的问题：
+ *  - "abc" → NaN，插件收到 NaN 页码可能返回异常结果或抛错
+ *  - ""    → 0（第 0 页，语义无效）
+ *  - "-5"  → 负数；"1e999" → Infinity
+ * 统一夹到 [1, 100]，非法值一律回落到第 1 页。
+ */
+function normalizePage(value) {
+  const n = Number(value);
+  if (!Number.isFinite(n) || n < 1) return 1;
+  const i = Math.floor(n);
+  return i > 100 ? 100 : i;
 }
 
 /** 试听片段判定：网易云试听 CDN 路径，或字节数明显小于标称时长所需 */
@@ -746,7 +806,7 @@ app.get("/api/recommend-sheets", cachedList(LIST_TTL["/api/recommend-sheets"]), 
     return res.json({ data: [], error: "tag 参数无效" });
   }
   try {
-    const r = await withTimeout(plugin.instance.getRecommendSheetsByTag(tagItem, Number(page)));
+    const r = await withTimeout(plugin.instance.getRecommendSheetsByTag(tagItem, normalizePage(page)));
     const data = Array.isArray(r)
       ? r
       : Array.isArray(r?.data)
@@ -802,7 +862,7 @@ app.get("/api/toplist", cachedList(LIST_TTL["/api/toplist"]), async (req, res) =
     return res.json({ data: [] });
   }
   try {
-    const r = await withTimeout(plugin.instance.getTopListDetail(JSON.parse(id), Number(page)));
+    const r = await withTimeout(plugin.instance.getTopListDetail(JSON.parse(id), normalizePage(page)));
     // 不同插件返回字段不一：musicList / data / list
     const data = Array.isArray(r?.musicList)
       ? r.musicList
@@ -841,27 +901,64 @@ function extractSongs(r) {
 
 /** 榜单可用性探测缓存（5 分钟），避免前端点到失效榜单 */
 const topListProbe = new Map();
+/** 正在进行的探测：同一个榜单并发请求时复用同一个 Promise，避免重复打上游 */
+const topListProbing = new Map();
+/** 探测并发上限：一次聚合要探测上百个榜单，全并发极易触发上游限流 */
+const PROBE_CONCURRENCY = 48;
+let probeActive = 0;
+const probeQueue = [];
+
+function runProbeSlot(task) {
+  return new Promise((resolve) => {
+    const run = () => {
+      probeActive++;
+      Promise.resolve()
+        .then(task)
+        .then(resolve, resolve)
+        .finally(() => {
+          probeActive--;
+          const next = probeQueue.shift();
+          if (next) next();
+        });
+    };
+    if (probeActive < PROBE_CONCURRENCY) run();
+    else probeQueue.push(run);
+  });
+}
+
 function probeTopList(platform, sheet) {
   // 部分插件榜单只有 _topId 没有 id；都用 id 会让它们统一变成 ::undefined 互相污染探测结果
   const key = `${platform}::${sheet.id ?? sheet._topId}`;
   const cached = topListProbe.get(key);
   if (cached && Date.now() - cached.ts < 5 * 60 * 1000) return Promise.resolve(cached);
+  // 同一榜单已在探测中：复用同一个 Promise，不重复打上游
+  const inflight = topListProbing.get(key);
+  if (inflight) return inflight;
+
   const plugin = plugins.find((p) => p.name === platform);
   if (!plugin || typeof plugin.instance.getTopListDetail !== "function") {
     return Promise.resolve({ available: false, songCount: 0, ts: Date.now() });
   }
-  return withTimeout(plugin.instance.getTopListDetail(sheet, 1), 8000)
-    .then((r) => {
-      const songs = extractSongs(r);
-      const val = { available: songs.length > 0, songCount: songs.length, ts: Date.now() };
-      cacheSet(topListProbe, key, val);
-      return val;
-    })
-    .catch(() => {
-      const val = { available: false, songCount: 0, ts: Date.now() };
-      cacheSet(topListProbe, key, val);
-      return val;
-    });
+
+  const task = runProbeSlot(() =>
+    withTimeout(plugin.instance.getTopListDetail(sheet, 1), 8000)
+      .then((r) => {
+        const songs = extractSongs(r);
+        const val = { available: songs.length > 0, songCount: songs.length, ts: Date.now() };
+        cacheSet(topListProbe, key, val);
+        return val;
+      })
+      .catch(() => {
+        const val = { available: false, songCount: 0, ts: Date.now() };
+        cacheSet(topListProbe, key, val);
+        return val;
+      }),
+  );
+  topListProbing.set(key, task);
+  // 无论成功失败都要清掉 inflight 标记，否则该榜单永远不会再被探测
+  const clear = () => topListProbing.delete(key);
+  task.then(clear, clear);
+  return task;
 }
 
 /** 榜单聚合广场：一次返回所有音源的榜单分组（含可用性探测） */
@@ -931,7 +1028,7 @@ app.get("/api/sheet", cachedList(LIST_TTL["/api/sheet"]), async (req, res) => {
   }
   try {
     const r = await withTimeout(
-      plugin.instance.getMusicSheetInfo(sheetItemFromQuery(req.query), Number(page)),
+      plugin.instance.getMusicSheetInfo(sheetItemFromQuery(req.query), normalizePage(page)),
     );
     const data = Array.isArray(r?.musicList)
       ? r.musicList
@@ -1028,13 +1125,17 @@ function isAllowedProxyHost(hostname) {
 }
 // 阻止私有/环回地址（即使白名单也不能访问内网）
 function isPrivateAddress(hostname) {
-  const h = hostname.toLowerCase();
+  // URL.hostname 对 IPv6 保留方括号（如 "[::1]"），必须先剥掉再判断，
+  // 否则 h === "::1" / h.startsWith("fc") 全部落空 —— 内网 IPv6 直接放行。
+  const h = hostname.toLowerCase().replace(/^\[|\]$/g, "");
   if (h === "localhost" || h.endsWith(".localhost") || h === "0.0.0.0") return true;
   if (/^127\./.test(h) || /^10\./.test(h) || /^192\.168\./.test(h)) return true;
   if (/^169\.254\./.test(h) || /^172\.(1[6-9]|2\d|3[01])\./.test(h)) return true;
   if (/^100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\./.test(h)) return true; // CGNAT
-  if (h === "::1" || h.startsWith("fc") || h.startsWith("fd") || h.startsWith("fe80")) return true;
-  if (/^\[?::ffff:/.test(h)) return true;
+  if (h === "::1" || h === "::" || h.startsWith("fc") || h.startsWith("fd") || h.startsWith("fe80")) return true;
+  // IPv4 映射地址：::ffff:127.0.0.1 与 NAT64 前缀 64:ff9b::/96 都能指向内网 IPv4
+  if (h.startsWith("::ffff:")) return true;
+  if (h.startsWith("64:ff9b::")) return true;
   return false;
 }
 
@@ -1201,6 +1302,36 @@ app.use(express.static(PUBLIC_DIR, {
     }
   },
 }));
+
+/**
+ * 全局错误兜底：所有未捕获的异常都返回 JSON 而不是 Express 默认的 HTML 错误页。
+ * 前端 api() 会 res.json() 解析，收到 HTML 会抛「Unexpected token <」这类难懂的错误。
+ * 常见触发场景：
+ *  ① 畸形 JSON 请求体（express.json 解析失败）
+ *  ② 请求体超过 256kb 限制
+ *  ③ 路由 try 块之外的代码抛错（如参数解析）
+ */
+app.use((err, req, res, next) => {
+  // 响应已开始发送：不能改状态码，只能中断连接（否则会抛 ERR_HTTP_HEADERS_SENT）
+  if (res.headersSent) {
+    console.error("[error] 响应已开始发送，中断连接:", err?.message);
+    return res.destroy();
+  }
+  const status = err?.status || err?.statusCode || 500;
+  const isBodyError = err?.type === "entity.parse.failed" || err?.type === "entity.too.large";
+  console.error(`[error] ${req.method} ${req.originalUrl}:`, err?.message || err);
+  res.status(isBodyError ? 400 : status).json({
+    error: isBodyError
+      ? (err.type === "entity.too.large" ? "请求体过大" : "请求格式错误")
+      : (err?.message || "服务器内部错误"),
+  });
+});
+
+// 404：未知 API 路径返回 JSON，避免前端把 HTML 当成数据解析
+app.use((req, res) => {
+  if (req.path.startsWith("/api/")) return res.status(404).json({ error: "接口不存在" });
+  res.status(404).type("text/plain").send("Not Found");
+});
 
 app.listen(PORT, HOST, () => {
   console.log(`MusicFree Web 已启动:`);

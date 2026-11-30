@@ -36,7 +36,9 @@ const favKey = (s) => `${s.platform}::${s.id}`;
 /** 统一切换当前歌曲列表：playlist 必须与界面展示的 __songs 同步，否则"下一首"会播放上一个视图的歌 */
 function setCurrentList(songs) {
   const prev = playlist[currentIndex];
-  playlist = Array.isArray(songs) ? songs : [];
+  // 过滤掉 null/undefined 等脏数据：插件偶发返回空项时，
+  // 后续 s.id / s.platform 访问会抛 TypeError，整个列表渲染中断。
+  playlist = (Array.isArray(songs) ? songs : []).filter((s) => s && typeof s === "object");
   window.__songs = playlist;
   if (prev) {
     const idx = playlist.findIndex((s) => String(s.id) === String(prev.id) && s.platform === prev.platform);
@@ -445,6 +447,12 @@ function cacheRead(url, options) {
     if (!raw) return null;
     const item = JSON.parse(raw);
     if (!Number.isFinite(item?.t) || Date.now() - item.t > ttl) {
+      localStorage.removeItem(CACHE_PREFIX + cacheKey(url, options));
+      return null;
+    }
+    // d 缺失或为 undefined 说明缓存条目损坏：必须当未命中处理并清掉。
+    // 否则 api() 会把 undefined 当成有效结果返回，调用方 r.data 直接抛 TypeError。
+    if (item?.d === undefined) {
       localStorage.removeItem(CACHE_PREFIX + cacheKey(url, options));
       return null;
     }
@@ -1326,11 +1334,28 @@ $("playBtn").onclick = () => {
   if (audio.paused) safePlay();
   else audio.pause();
 };
-$("prevBtn").onclick = () => playlist.length && playIndex((currentIndex - 1 + playlist.length) % playlist.length);
-$("nextBtn").onclick = () => playlist.length && playIndex((currentIndex + 1) % playlist.length);
+// 上一首/下一首：currentIndex 为 -1（尚未选歌）时必须从第 1 首开始。
+// 原来的 (currentIndex - 1 + len) % len 在 currentIndex=-1 时算出 len-2，
+// 5 首列表会直接跳到倒数第二首 —— 与「下一首」的行为不一致且不符合直觉。
+$("prevBtn").onclick = () => {
+  if (!playlist.length) return;
+  const i = currentIndex < 0 ? 0 : (currentIndex - 1 + playlist.length) % playlist.length;
+  playIndex(i);
+};
+$("nextBtn").onclick = () => {
+  if (!playlist.length) return;
+  const i = currentIndex < 0 ? 0 : (currentIndex + 1) % playlist.length;
+  playIndex(i);
+};
 audio.onplay = () => ($("playBtn").textContent = "⏸");
 audio.onpause = () => ($("playBtn").textContent = "▶");
-audio.onended = () => playlist.length && playIndex((currentIndex + 1) % playlist.length);
+// 播放结束自动下一首：currentIndex 为 -1 说明当前播放的歌已经不在列表里
+// （例如用户切了搜索结果，新列表不含这首歌）—— 此时不应自动跳到新列表第一首，
+// 否则用户只是搜了个别的词，歌就自己换了。
+audio.onended = () => {
+  if (!playlist.length || currentIndex < 0) return;
+  playIndex((currentIndex + 1) % playlist.length);
+};
 audio.onloadedmetadata = () => updateTime();
 audio.ontimeupdate = () => { updateTime(); highlightLyric(audio.currentTime); };
 audio.onerror = () => {
@@ -1509,7 +1534,10 @@ function highlightLyric(t) {
   if (active === lastLyric) return;
   lastLyric = active;
   document.querySelectorAll(".lyric-line").forEach((el, i) => el.classList.toggle("active", i === active));
-  if (active >= 0) {
+  // 面板未打开时不要滚动定位：此时 .lyric-content 宽度为 0、内容不可见，
+  // scrollIntoView 找不到可滚动空间会连带滚动整个页面，把用户从当前阅读位置拽走。
+  const panel = $("lyricPanel");
+  if (active >= 0 && panel && panel.classList.contains("open")) {
     const el = document.querySelector(`.lyric-line[data-i="${active}"]`);
     if (el) el.scrollIntoView({ behavior: "smooth", block: "center" });
   }
