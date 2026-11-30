@@ -27,6 +27,7 @@
     <div class="sidebar-section">
       <div class="section-title">
         <span>音源（点击筛选）</span>
+        <button class="mini-btn auto-btn" id="autoSourcesBtn" title="自动模式：按实测状态自动切换稳定音源">自动</button>
         <button class="mini-btn" id="resetSources" title="只启用实测稳定的推荐音源">推荐</button>
         <button class="mini-btn" id="toggleAllSources" title="全选/全不选">全选</button>
       </div>
@@ -114,6 +115,16 @@
     <div class="play-gate-title">浏览器阻止了自动播放</div>
     <div class="play-gate-hint">点击下方按钮允许播放音乐</div>
     <button id="playGateBtn">▶ 允许播放</button>
+  </div>
+</div>
+
+<!-- 通用提示弹窗：音源自动降级 / 换源等重要事件，需要用户明确感知 -->
+<div class="modal-backdrop" id="modal" style="display:none">
+  <div class="modal-card">
+    <div class="modal-icon" id="modalIcon">⚠️</div>
+    <div class="modal-title" id="modalTitle">提示</div>
+    <div class="modal-msg" id="modalMsg"></div>
+    <div class="modal-actions" id="modalActions"></div>
   </div>
 </div>
 

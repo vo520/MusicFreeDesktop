@@ -3,9 +3,11 @@ const audio = $("audio");
 let plugins = [];
 let enabledSources = new Set();
 let sourceStatus = loadJSON("mf_source_status", {}); // 音源实测状态：ok / fail / empty
-// 实测稳定的音源（2026-11）：首屏默认只启用这些，避免失效源拖慢搜索 15s。
-// 其余源仍可手动勾选尝试；搜索后 sourceStatus 会按实际结果更新。
+// 推荐音源种子：自动模式冷启动（无实测状态）时按此顺序优先选取。
+// 搜索后 sourceStatus 会按真实结果更新，自动模式据此动态切换（失效源剔除、可用源纳入）。
 const PREFERRED_SOURCES = ["Z·网易云", "Z·哔哩哔哩", "好听轻音乐", "猫耳FM"];
+const AUTO_SOURCE_LIMIT = 6;                            // 自动模式最多启用的音源数，避免全源搜索拖慢
+let autoSourceMode = loadJSON("mf_auto_sources", true); // 自动音源模式，默认开启
 let playlist = [];
 let currentIndex = -1;
 let lrcLines = [];
@@ -108,6 +110,42 @@ function toast(msg, type = "") {
   toast._t = setTimeout(() => t.classList.remove("show"), 2600);
 }
 
+/**
+ * 通用提示弹窗。用于音源自动降级 / 换源等需要用户明确感知的事件。
+ * @param {Object}   opt
+ * @param {string}   opt.icon     顶部图标（emoji）
+ * @param {string}   opt.title    标题
+ * @param {string}   opt.message  正文
+ * @param {string}   opt.hint     次要说明（灰色小字，可空）
+ * @param {Array}    opt.buttons  [{label, primary, onClick}]
+ * @param {number}   opt.autoClose 毫秒，0 表示不自动关闭
+ */
+function showModal(opt) {
+  const m = $("modal");
+  if (!m) return;
+  $("modalIcon").textContent = opt.icon || "ℹ️";
+  $("modalTitle").textContent = opt.title || "提示";
+  $("modalMsg").innerHTML =
+    `<div>${esc(opt.message || "")}</div>` +
+    (opt.hint ? `<div class="modal-hint">${esc(opt.hint)}</div>` : "");
+  const acts = $("modalActions");
+  acts.innerHTML = "";
+  (opt.buttons || [{ label: "知道了", primary: true }]).forEach((b) => {
+    const btn = document.createElement("button");
+    btn.textContent = b.label;
+    if (b.primary) btn.className = "primary";
+    btn.onclick = () => { hideModal(); if (b.onClick) b.onClick(); };
+    acts.appendChild(btn);
+  });
+  m.style.display = "flex";
+  clearTimeout(showModal._t);
+  if (opt.autoClose) showModal._t = setTimeout(hideModal, opt.autoClose);
+}
+function hideModal() {
+  const m = $("modal");
+  if (m) m.style.display = "none";
+}
+
 function esc(s) {
   return String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
 }
@@ -191,24 +229,66 @@ async function playFmp4(url, referer) {
   const objUrl = URL.createObjectURL(ms);
   audio.src = objUrl;
   mseUrl = objUrl;
+  let settled = false; // 防止超时兜底与 catch 重复触发降级
+  // 兜底：8 秒内未完成数据装载（如 sourceopen 不触发、失效源无响应）→ 自动降级
+  const timeout = setTimeout(() => {
+    if (settled) return;
+    settled = true;
+    degradeBiliToNormal(url, referer, "加载超时");
+  }, 8000);
   ms.addEventListener("sourceopen", async () => {
+    let buf = null;
     try {
       const sb = ms.addSourceBuffer('audio/mp4; codecs="mp4a.40.2"');
       const resp = await fetch(proxy(url, referer));
       if (!resp.ok) throw new Error("HTTP " + resp.status);
-      const buf = await resp.arrayBuffer();
+      buf = await resp.arrayBuffer();
+      if (settled) return; // 期间已超时降级，丢弃过期结果
       sb.addEventListener("updateend", () => {
+        settled = true;
+        clearTimeout(timeout);
         try { if (ms.readyState === "open") ms.endOfStream(); } catch { /* ignore */ }
         safePlay(); // 数据就绪后再播放，避免空源 play() 报错
       }, { once: true });
       sb.appendBuffer(buf);
     } catch (e) {
-      toast("fMP4 播放失败，尝试直接播放：" + e.message, "error");
-      stopMse();
-      audio.src = proxy(url, referer);
-      audio.play().catch(() => {});
+      if (settled) return;
+      settled = true;
+      clearTimeout(timeout);
+      // B站高清源失败 → 弹窗明确告知 + 自动降级回普通播放
+      degradeBiliToNormal(url, referer, e.message);
     }
   }, { once: true });
+}
+
+/**
+ * B站 fMP4/MSE 失败后的统一降级：
+ *  1) 弹窗告知用户发生了自动降级（不再是一闪而过的 toast）
+ *  2) 回退到普通 <audio src> 直接播放
+ *  3) 普通播放仍失败时，交给 audio.onerror 自动换源（playRetryDone 已置位）
+ */
+function degradeBiliToNormal(url, referer, reason) {
+  stopMse();
+  playRetryDone = true; // 普通播放若失败，onerror 直接进入自动换源，不再绕回重解析
+  audio.src = proxy(url, referer);
+  showModal({
+    icon: "⚠️",
+    title: "B站音源已自动降级",
+    message: "哔哩哔哩高清音源暂时无法播放，已自动切换为普通播放模式。",
+    hint: reason ? "原因：" + reason : "若仍无法播放，将自动为你寻找其他音源",
+    buttons: [
+      {
+        label: "换其他音源",
+        onClick: () => {
+          const song = playlist[currentIndex];
+          if (song) findAlternatives(song, playToken, true);
+        },
+      },
+      { label: "继续播放", primary: true, onClick: () => safePlay() },
+    ],
+  });
+  // 后台尝试普通播放；失败由 audio.onerror 捕获并自动换源
+  safePlay();
 }
 
 function stopMse() {
@@ -316,6 +396,58 @@ async function api(url, options, opts = {}) {
   return data;
 }
 
+/**
+ * 自动音源选择：根据实测状态（sourceStatus）动态挑选稳定源，替代写死的 4 个默认源。
+ *  - 推荐种子中未失效的优先保留
+ *  - 其他实测有结果（ok）的源依次补充，最多 AUTO_SOURCE_LIMIT 个
+ *  - 全部源都无实测数据时回退到推荐种子，再兜底取前 4 个
+ */
+function autoPickSources(searchable) {
+  const names = searchable.map((p) => p.name);
+  // 已明确失效的源一律剔除；其余源（推荐种子 → 其他源）按优先级补位。
+  // 未探测过的源也会入选，这样自动模式才有机会发现新的可用源，实现真正的自动切换。
+  const candidates = [...PREFERRED_SOURCES.filter((n) => names.includes(n)), ...names];
+  const picked = [];
+  for (const n of candidates) {
+    if (sourceStatus[n] === "fail" || picked.includes(n)) continue;
+    picked.push(n);
+    if (picked.length >= AUTO_SOURCE_LIMIT) break;
+  }
+  if (!picked.length) picked.push(...PREFERRED_SOURCES.filter((n) => names.includes(n)));
+  if (!picked.length) picked.push(...names.slice(0, 4));
+  return new Set(picked);
+}
+
+/** 自动音源闭环：记录实测状态，自动模式下同步启停（失效源剔除、成功源纳入） */
+function markSourceOk(platform) {
+  if (!platform) return;
+  sourceStatus[platform] = "ok";
+  saveJSON("mf_source_status", sourceStatus);
+  // 换源成功：清零失败计数，并把此前被误剔除的音源恢复回来
+  const fails = loadJSON("mf_source_fails", {});
+  if (fails[platform]) { delete fails[platform]; saveJSON("mf_source_fails", fails); }
+  if (autoSourceMode) {
+    enabledSources.add(platform);
+    saveJSON("mf_source_choice", [...enabledSources]);
+    renderSources();
+  }
+}
+// 单曲失败不等于音源失效（VIP/下架/网络抖动都可能），用连续失败计数避免误杀：
+// 累计 3 次播放失败才剔除音源，期间任意一次换源成功即清零恢复。
+function markSourceFail(platform) {
+  if (!platform) return;
+  const fails = loadJSON("mf_source_fails", {});
+  fails[platform] = (fails[platform] || 0) + 1;
+  saveJSON("mf_source_fails", fails);
+  sourceStatus[platform] = "fail";
+  saveJSON("mf_source_status", sourceStatus);
+  if (autoSourceMode && fails[platform] >= 3) {
+    enabledSources.delete(platform);
+    saveJSON("mf_source_choice", [...enabledSources]);
+    renderSources();
+  }
+}
+
 // ── 初始化 ─────────────────────────────────────────────
 async function init() {
   try {
@@ -323,8 +455,11 @@ async function init() {
     plugins = r.plugins || [];
     const searchable = plugins.filter((p) => p.methods.includes("search"));
     const hasChoice = loadJSON("mf_source_choice", null); // null=首次访问
-    if (hasChoice === null) {
-      // 首次访问：只启用实测稳定的源，避免全源搜索卡 15 秒
+    if (autoSourceMode) {
+      // 自动模式：按实测状态动态选源，失效源自动剔除、可用源自动纳入
+      enabledSources = autoPickSources(searchable);
+    } else if (hasChoice === null) {
+      // 手动模式首访：只启用推荐种子，避免全源搜索卡 15 秒
       enabledSources = new Set(searchable.filter((p) => PREFERRED_SOURCES.includes(p.name)).map((p) => p.name));
       if (!enabledSources.size) enabledSources = new Set(searchable.map((p) => p.name));
     } else {
@@ -345,7 +480,19 @@ function renderSources() {
   const searchable = plugins.filter((p) => p.methods.includes("search"));
   // 推荐源排前面
   searchable.sort((a, b) => (PREFERRED_SOURCES.includes(b.name) ? 1 : 0) - (PREFERRED_SOURCES.includes(a.name) ? 1 : 0));
-  box.innerHTML = searchable
+  // 自动模式：开关状态 + 顶部说明
+  const autoBtn = $("autoSourcesBtn");
+  if (autoBtn) {
+    autoBtn.classList.toggle("active", autoSourceMode);
+    autoBtn.textContent = autoSourceMode ? "自动✓" : "自动";
+    autoBtn.title = autoSourceMode
+      ? "自动模式已开：按实测状态自动切换稳定音源（点击关闭）"
+      : "自动模式已关：点击开启自动切换";
+  }
+  const autoNote = autoSourceMode
+    ? `<div class="auto-note">⚡ 自动模式：已按实测状态启用 ${enabledSources.size} 个音源，失效源会自动剔除</div>`
+    : "";
+  box.innerHTML = autoNote + searchable
     .map((p) => {
       const canPlay = p.methods.includes("getMediaSource");
       const preferred = PREFERRED_SOURCES.includes(p.name);
@@ -362,24 +509,48 @@ function renderSources() {
   box.querySelectorAll(".source-item").forEach((el) => {
     el.onclick = () => {
       const name = el.dataset.name;
+      if (autoSourceMode) {
+        // 用户手动干预 → 关闭自动模式，完全尊重手动选择
+        autoSourceMode = false;
+        saveJSON("mf_auto_sources", false);
+      }
       if (enabledSources.has(name)) enabledSources.delete(name);
       else enabledSources.add(name);
       saveJSON("mf_source_choice", [...enabledSources]);
-      el.classList.toggle("off");
+      renderSources();
       if (currentView === "search" && $("searchInput").value.trim()) doSearch();
     };
   });
   $("toggleAllSources").textContent = enabledSources.size === searchable.length ? "全不选" : "全选";
 }
+$("autoSourcesBtn").onclick = () => {
+  autoSourceMode = !autoSourceMode;
+  saveJSON("mf_auto_sources", autoSourceMode);
+  const searchable = plugins.filter((p) => p.methods.includes("search"));
+  if (autoSourceMode) {
+    enabledSources = autoPickSources(searchable);
+    toast("已开启自动音源：将按实测状态自动切换稳定源");
+  } else {
+    enabledSources = new Set(searchable.filter((p) => PREFERRED_SOURCES.includes(p.name)).map((p) => p.name));
+    toast("已关闭自动音源：使用固定推荐源");
+  }
+  saveJSON("mf_source_choice", [...enabledSources]);
+  renderSources();
+  if (currentView === "search" && $("searchInput").value.trim()) doSearch();
+};
 $("resetSources").onclick = () => {
+  autoSourceMode = false;
+  saveJSON("mf_auto_sources", false);
   const searchable = plugins.filter((p) => p.methods.includes("search"));
   enabledSources = new Set(searchable.filter((p) => PREFERRED_SOURCES.includes(p.name)).map((p) => p.name));
   saveJSON("mf_source_choice", [...enabledSources]);
   renderSources();
-  toast("已切换到推荐音源（实测稳定）");
+  toast("已切换到推荐音源（手动模式）");
   if (currentView === "search" && $("searchInput").value.trim()) doSearch();
 };
 $("toggleAllSources").onclick = () => {
+  autoSourceMode = false;
+  saveJSON("mf_auto_sources", false);
   const searchable = plugins.filter((p) => p.methods.includes("search"));
   if (enabledSources.size === searchable.length) enabledSources.clear();
   else enabledSources = new Set(searchable.map((p) => p.name));
@@ -467,12 +638,24 @@ async function doSearch(fresh = false) {
     const r = await api(`/api/search?keyword=${encodeURIComponent(kw)}&page=1&platform=${sources}`, undefined, { fresh });
     const groups = r.data || [];
     // 记录各音源本次搜索状态：ok / fail / empty，用于左侧音源列表标记 + 结果分组提示
-    const reqSources = [...enabledSources];
+    const reqSources = new Set([...enabledSources, ...groups.map((g) => g.platform)]);
+    const failCounts = loadJSON("mf_source_fails", {});
+    let failChanged = false;
     reqSources.forEach((name) => {
       const g = groups.find((x) => x.platform === name);
-      sourceStatus[name] = !g ? "empty" : (g.error && !g.data.length) ? "fail" : g.data.length ? "ok" : "empty";
+      const hasData = g && g.data.length > 0;
+      sourceStatus[name] = !g ? "empty" : (g.error && !hasData) ? "fail" : hasData ? "ok" : "empty";
+      // 搜索有结果说明音源可用：清零历史播放失败计数，解除此前的误剔除
+      if (hasData && failCounts[name]) { delete failCounts[name]; failChanged = true; }
     });
     saveJSON("mf_source_status", sourceStatus);
+    if (failChanged) saveJSON("mf_source_fails", failCounts);
+    // 自动模式：把本次实测结果反馈到启用列表（失效源剔除、新可用源纳入），下次搜索自动切换
+    if (autoSourceMode) {
+      const searchable = plugins.filter((p) => p.methods.includes("search"));
+      enabledSources = autoPickSources(searchable);
+      saveJSON("mf_source_choice", [...enabledSources]);
+    }
     renderSources();
     if (!groups.length) return empty("😔", "没有找到结果", "试试其他关键词，或检查左侧音源筛选");
     let idx = 0;
@@ -734,6 +917,8 @@ async function playIndex(i) {
     setPlayLoading(false);
     if (r.error || !r.url) {
       showPlayError(r.error || "该音源未提供可用地址，试试点「换源」或切换其他音源搜索");
+      // 自动模式：该音源实测失效，下次搜索自动剔除
+      markSourceFail(song.platform);
       // 当前音源失败时，主动尝试其他音源
       findAlternatives(song, token, true);
       return;
@@ -846,6 +1031,8 @@ function switchAltSource(index) {
     deferred = setAudioSource(c.url, ref);
     $("trackArtist").textContent = `${c.song.artist || ""} — ${c.platform}（完整版）`;
     toast(`已切换：${c.platform} · ${c.song.title.slice(0, 20)}`);
+    // 自动模式：换源成功的音源标记为可用并纳入，完成自动切换闭环
+    markSourceOk(c.platform);
   }
   // 同步高亮：歌词面板列表 + 底部换源按钮
   $("altList").querySelectorAll(".alt-item").forEach((el, i) => el.classList.toggle("active", i === altIndex));
@@ -877,6 +1064,8 @@ audio.onerror = () => {
     const plat = playlist[currentIndex]?.platform || "当前音源";
     toast(`${plat} 无法播放，正在为你寻找其他音源...`, "error");
     showPlayError(`${plat} 无法播放，正在自动换源`);
+    // 自动模式：该音源实测失效，下次搜索自动剔除
+    markSourceFail(playlist[currentIndex]?.platform);
     // 自动在其他音源找同一首歌，找到就直接播放（真兜底）
     findAlternatives(playlist[currentIndex], playToken, true);
     return;
@@ -962,7 +1151,12 @@ $("lyricClose").onclick = () => $("lyricPanel").classList.remove("open");
 document.addEventListener("keydown", (e) => {
   const typing = /INPUT|TEXTAREA|SELECT/.test(document.activeElement.tagName);
   if (e.key === "/" && !typing) { e.preventDefault(); $("searchInput").focus(); return; }
-  if (e.key === "Escape") { $("lyricPanel").classList.remove("open"); $("sidebar").classList.remove("open"); return; }
+  if (e.key === "Escape") {
+    hideModal();
+    $("lyricPanel").classList.remove("open");
+    $("sidebar").classList.remove("open");
+    return;
+  }
   if (typing) return;
   if (e.code === "Space") { e.preventDefault(); $("playBtn").click(); }
   else if (e.key === "ArrowLeft") { e.preventDefault(); $("prevBtn").click(); }
