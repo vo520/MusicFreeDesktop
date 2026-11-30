@@ -138,6 +138,11 @@ function showModal(opt) {
     acts.appendChild(btn);
   });
   m.style.display = "flex";
+  // 点击遮罩空白处关闭（点卡片内部不关）
+  if (!showModal._bound) {
+    m.addEventListener("click", (ev) => { if (ev.target === m) hideModal(); });
+    showModal._bound = true;
+  }
   clearTimeout(showModal._t);
   if (opt.autoClose) showModal._t = setTimeout(hideModal, opt.autoClose);
 }
@@ -225,6 +230,7 @@ function stopHls() {
 
 /** 用 MediaSource 播放 fragmented MP4（B站 m4s 音频流） */
 async function playFmp4(url, referer) {
+  const token = playToken; // 捕获发起时的播放令牌：切歌/换源后丢弃过期回调，避免污染新歌
   const ms = new MediaSource();
   const objUrl = URL.createObjectURL(ms);
   audio.src = objUrl;
@@ -232,7 +238,7 @@ async function playFmp4(url, referer) {
   let settled = false; // 防止超时兜底与 catch 重复触发降级
   // 兜底：8 秒内未完成数据装载（如 sourceopen 不触发、失效源无响应）→ 自动降级
   const timeout = setTimeout(() => {
-    if (settled) return;
+    if (settled || token !== playToken) return;
     settled = true;
     degradeBiliToNormal(url, referer, "加载超时");
   }, 8000);
@@ -243,16 +249,17 @@ async function playFmp4(url, referer) {
       const resp = await fetch(proxy(url, referer));
       if (!resp.ok) throw new Error("HTTP " + resp.status);
       buf = await resp.arrayBuffer();
-      if (settled) return; // 期间已超时降级，丢弃过期结果
+      if (settled || token !== playToken) return; // 期间已切歌或超时降级，丢弃过期结果
       sb.addEventListener("updateend", () => {
         settled = true;
         clearTimeout(timeout);
+        if (token !== playToken) return;
         try { if (ms.readyState === "open") ms.endOfStream(); } catch { /* ignore */ }
         safePlay(); // 数据就绪后再播放，避免空源 play() 报错
       }, { once: true });
       sb.appendBuffer(buf);
     } catch (e) {
-      if (settled) return;
+      if (settled || token !== playToken) return;
       settled = true;
       clearTimeout(timeout);
       // B站高清源失败 → 弹窗明确告知 + 自动降级回普通播放
@@ -1090,11 +1097,39 @@ function updateTime() {
   $("timeInfo").textContent = `${fmtTime(audio.currentTime)} / ${fmtTime(audio.duration)}`;
   $("progressFill").style.width = audio.duration ? (audio.currentTime / audio.duration) * 100 + "%" : "0";
 }
-$("progressWrap").onclick = (e) => {
-  if (!audio.duration) return;
+// 进度条：支持点击跳转 + 按住拖动预览，松开才真正 seek（避免拖动时反复 seek 卡顿）
+let seeking = false;
+function seekAt(clientX) {
+  if (!audio.duration) return 0;
   const rect = $("progressWrap").getBoundingClientRect();
-  audio.currentTime = ((e.clientX - rect.left) / rect.width) * audio.duration;
-};
+  const ratio = Math.max(0, Math.min(1, (clientX - rect.left) / rect.width));
+  return ratio * audio.duration;
+}
+$("progressWrap").addEventListener("pointerdown", (e) => {
+  if (!audio.duration) return;
+  seeking = true;
+  $("progressWrap").classList.add("seeking");
+  $("progressWrap").setPointerCapture(e.pointerId);
+  const t = seekAt(e.clientX);
+  $("progressFill").style.width = (t / audio.duration * 100) + "%";
+  $("timeInfo").textContent = `${fmtTime(t)} / ${fmtTime(audio.duration)}`;
+});
+$("progressWrap").addEventListener("pointermove", (e) => {
+  if (!seeking || !audio.duration) return;
+  const t = seekAt(e.clientX);
+  $("progressFill").style.width = (t / audio.duration * 100) + "%";
+  $("timeInfo").textContent = `${fmtTime(t)} / ${fmtTime(audio.duration)}`;
+});
+$("progressWrap").addEventListener("pointerup", (e) => {
+  if (!seeking) return;
+  seeking = false;
+  $("progressWrap").classList.remove("seeking");
+  audio.currentTime = seekAt(e.clientX);
+});
+$("progressWrap").addEventListener("pointercancel", () => {
+  seeking = false;
+  $("progressWrap").classList.remove("seeking");
+});
 $("volume").oninput = (e) => { audio.volume = parseFloat(e.target.value); saveJSON("mf_volume", audio.volume); };
 audio.volume = loadJSON("mf_volume", 0.8);
 $("volume").value = audio.volume;
