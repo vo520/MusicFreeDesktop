@@ -417,6 +417,17 @@ function empty(icon, title, hint) {
   $("content").innerHTML = `<div class="empty-state"><div class="empty-icon">${icon}</div><div>${esc(title)}</div><div class="empty-hint">${esc(hint || "")}</div></div>`;
 }
 
+/**
+ * 「加载结果为空」的空状态：与 empty() 的区别是必须清空播放队列。
+ * empty() 也用于切视图（搜索页初始提示），那时不该动播放队列；
+ * 但数据加载完发现没有内容时，playlist 若还留着上一轮的歌，
+ * 用户点「下一首」就会播放与当前界面完全无关的旧歌 —— 队列与界面脱节。
+ */
+function emptyResult(icon, title, hint) {
+  setCurrentList([]);
+  empty(icon, title, hint);
+}
+
 // ── API 本地缓存：避免重复请求音源后端 ─────────────────────
 // 每个接口的缓存时长（毫秒）。榜单探测慢、歌词不变 → 长；播放签名有时效 → 短。
 const API_TTL = {
@@ -584,7 +595,10 @@ async function init() {
       enabledSources = new Set(searchable.filter((p) => PREFERRED_SOURCES.includes(p.name)).map((p) => p.name));
       if (!enabledSources.size) enabledSources = new Set(searchable.map((p) => p.name));
     } else {
-      enabledSources = new Set(hasChoice);
+      // mf_source_choice 可能因 localStorage 被外部改写而不是数组：
+      //  new Set("Z·网易云") 会把歌名拆成 5 个单字，new Set({}) 直接抛 TypeError
+      //  → 音源列表全空、整个 init 失败。必须先校验类型再构造。
+      enabledSources = new Set(Array.isArray(hasChoice) ? hasChoice.filter((x) => typeof x === "string") : []);
     }
     renderSources();
     fillToplistSources();
@@ -806,7 +820,7 @@ async function doSearch(fresh = false) {
       saveJSON("mf_source_choice", [...enabledSources]);
     }
     renderSources();
-    if (!groups.length) return empty("😔", "没有找到结果", "试试其他关键词，或检查左侧音源筛选");
+    if (!groups.length) return emptyResult("😔", "没有找到结果", "试试其他关键词，或检查左侧音源筛选");
     let idx = 0;
     const failCount = groups.filter((g) => g.error && !g.data.length).length;
     $("content").innerHTML = `<div class="info-bar">搜索「<b>${esc(kw)}</b>」· ${groups.reduce((n, g) => n + g.data.length, 0)} 首结果${failCount ? ` · <span class="muted-note">${failCount} 个音源暂不可用</span>` : ""}</div>` +
@@ -890,7 +904,7 @@ async function loadRecommendTags(fresh = false) {
     if (isViewStale(vt)) return;
     const entry = (r.data || []).find((e) => e.platform === platform);
     const groups = entry?.groups || [];
-    if (!groups.length) return empty("✨", "该音源暂无推荐歌单", entry?.error || "试试其它音源");
+    if (!groups.length) return emptyResult("✨", "该音源暂无推荐歌单", entry?.error || "试试其它音源");
     $("content").innerHTML = groups.map((g, gi) => `<div class="source-group">
       <div class="source-group-header"><span>${esc(g.title)}</span><span class="source-badge">${g.data.length} 个分类</span></div>
       <div class="tag-grid">${g.data.map((t, ti) => `<button class="tag-chip" data-g="${gi}" data-t="${ti}">${esc(t.title)}</button>`).join("")}</div>
@@ -914,7 +928,7 @@ async function loadRecommendSheets(tag) {
     const r = await api(`/api/recommend-sheets?platform=${encodeURIComponent(platform)}&tag=${encodeURIComponent(JSON.stringify(tag))}&page=1`);
     if (isViewStale(vt)) return;
     const sheets = r.data || [];
-    if (!sheets.length) return empty("📭", "暂无歌单", r.error || "换个分类试试");
+    if (!sheets.length) return emptyResult("📭", "暂无歌单", r.error || "换个分类试试");
     $("content").innerHTML = `<div class="back-bar"><button class="text-btn" onclick="loadRecommendTags()">← 返回分类</button></div>
       <div class="sheet-grid">${sheets.map((s, i) => `<div class="sheet-card" data-i="${i}">
         ${s.artwork ? `<img class="sheet-cover" src="${proxy(s.artwork)}" loading="lazy" onerror="this.classList.add('art-failed')">` : `<div class="sheet-cover sheet-cover-ph">♪</div>`}
@@ -939,7 +953,7 @@ async function loadSheetSongs(sheet) {
     const r = await api(`/api/sheet?platform=${encodeURIComponent(platform)}&id=${encodeURIComponent(sheet.id)}&sheet=${encodeURIComponent(JSON.stringify(sheet))}&page=1`);
     if (isViewStale(vt)) return;
     const songs = r.data || [];
-    if (!songs.length) return empty("📭", "歌单暂无歌曲", "换个歌单试试");
+    if (!songs.length) return emptyResult("📭", "歌单暂无歌曲", "换个歌单试试");
     setCurrentList(songs);
     $("content").innerHTML = `<div class="back-bar"><button class="text-btn" onclick="loadRecommendTags()">← 返回推荐</button></div>
       <div class="source-group"><div class="source-group-header"><span>${esc(sheet.title)}</span><span class="source-badge">${songs.length} 首</span></div>
@@ -958,7 +972,7 @@ async function loadLatest(fresh = false) {
     const r = await api("/api/latest", undefined, { fresh });
     if (isViewStale(vt)) return;
     const groups = r.data || [];
-    if (!groups.length) return empty("🆕", "暂无最新歌曲", "音源榜单接口可能失效");
+    if (!groups.length) return emptyResult("🆕", "暂无最新歌曲", "音源榜单接口可能失效");
     let idx = 0;
     const flat = [];
     $("content").innerHTML = groups.map((g) => {
@@ -998,7 +1012,7 @@ async function loadToplists(fresh = false) {
   if (isViewStale(vt)) return;
   const filter = $("toplistSource").value;
     const sources = filter ? allToplistData.filter((s) => s.platform === filter) : allToplistData;
-    if (!sources.length) return empty("📊", "暂无榜单数据", "该音源榜单接口可能失效");
+    if (!sources.length) return emptyResult("📊", "暂无榜单数据", "该音源榜单接口可能失效");
     const total = sources.reduce((n, s) => n + (Number(s.total) || 0), 0);
     const usable = sources.reduce((n, s) => n + (Number(s.usable) || 0), 0);
     const icons = ["🔥", "🎵", "🌟", "📈", "🌏", "🇨🇳", "🎧", "💿"];
@@ -1041,7 +1055,7 @@ async function loadToplistDetail(list, platform) {
     const r = await api(`/api/toplist?platform=${encodeURIComponent(platform)}&id=${encodeURIComponent(JSON.stringify(list))}&page=1`);
     if (isViewStale(vt)) return;
     const songs = r.data || [];
-    if (!songs.length) return empty("📭", "榜单暂无歌曲", "该榜单接口可能已失效");
+    if (!songs.length) return emptyResult("📭", "榜单暂无歌曲", "该榜单接口可能已失效");
     setCurrentList(songs);
     $("content").innerHTML = `<div class="back-bar"><button class="text-btn" onclick="loadToplists()">← 返回榜单广场</button></div>
       <div class="source-group"><div class="source-group-header"><span>${esc(platform)} · ${esc(list.title || list.name || "榜单")}</span><span class="source-badge">${songs.length} 首</span></div>
@@ -1114,7 +1128,10 @@ async function playIndex(i, opt = {}) {
   updateFavBtn();
   stopHls();
   audio.pause();
-  audio.src = "";
+  // 必须 removeAttribute 而不是赋空串：src 是 URL 属性，赋 "" 会被解析成文档 URL，
+  // 浏览器会对自家首页发一次请求并因收到 HTML 触发 error 事件。
+  // removeAttribute 后 getAttribute 返回 null，onerror 的守卫（!getAttribute("src")）仍成立。
+  audio.removeAttribute("src");
   playRetryDone = false;
   setPlayLoading(true);
   toast(`解析音源：${song.platform}...`);
@@ -1308,7 +1325,9 @@ function switchAltSource(index) {
     const ref = (c.headers && c.headers.Referer) || (/\.m3u8/i.test(c.url) ? "https://www.missevan.com/" : "https://www.bilibili.com/");
     deferred = setAudioSource(c.url, ref);
     $("trackArtist").textContent = `${c.song.artist || ""} — ${c.platform}（完整版）`;
-    toast(`已切换：${c.platform} · ${c.song.title.slice(0, 20)}`);
+    // 候选 title 可能缺失（上游数据损坏）→ slice 会抛 TypeError，
+    // 中断后面的 activeAlt 赋值 / syncAltUi / 歌词加载，界面状态与实际播放源脱节。
+    toast(`已切换：${c.platform} · ${String(c.song.title || "未知歌曲").slice(0, 20)}`);
     // 自动模式：换源成功的音源标记为可用并纳入，完成自动切换闭环
     markSourceOk(c.platform);
     // 记录当前生效源：切音质时据此恢复，避免被悄悄切回原试听源

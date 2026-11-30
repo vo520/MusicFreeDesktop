@@ -442,7 +442,7 @@ app.get("/api/search", cachedList(LIST_TTL["/api/search"]), async (req, res) => 
             artist: item.artist || "未知歌手",
             album: item.album || "",
             artwork: item.artwork || item.picUrl || "",
-            duration: item.duration || 0,
+            duration: toSeconds(item.duration),
             _songId: item._songId,
           })),
         };
@@ -515,7 +515,16 @@ async function resolveMediaUrl(result) {
     // 逐个尝试候选：优先选白名单内、公网可达的真实地址，避免首个候选被拦截就放弃
     let real = null, realHost = "", blocked = [];
     for (const c of candidates) {
-      const host = new URL(c).hostname;
+      // 候选 URL 可能格式非法（如缺协议）→ new URL 会抛 SyntaxError。
+      // 这个 catch 在整个函数的外层 try 里，一旦抛出就会中断候选循环，
+      // 导致后面所有合法候选都被跳过 —— 必须逐个候选单独兜住。
+      let host;
+      try {
+        host = new URL(c).hostname;
+      } catch {
+        blocked.push("(URL 格式非法)");
+        continue;
+      }
       if (isPrivateAddress(host)) { blocked.push(host + "(内网)"); continue; }
       if (!isAllowedProxyHost(host)) { blocked.push(host); continue; }
       real = c; realHost = host; break;
@@ -582,10 +591,21 @@ function probeAudioSize(targetUrl, headers = {}) {
   });
 }
 
-/** 时长归一化：部分插件返回毫秒 */
+/**
+ * 时长归一化：部分插件返回毫秒（猫耳FM、Z·酷狗实测全是毫秒），部分返回秒。
+ *
+ * 判据不能用固定阈值（试过 10000 和 1000，都有副作用）：
+ *  - 阈值 10000 → 20 分钟以上的长音频（猫耳FM 的有声书约 2 小时）被当成毫秒折掉
+ *  - 阈值 1000  → 同样误伤长音频，界面显示成 7 秒、judgeTrial 还会误判成试听片段
+ * 正确做法是按数量级判定：毫秒值必然 ≥ 3 小时（10800000 毫秒），
+ * 而真实秒值再长也极少超过 6 小时（21600 秒）。取 100000 为界：
+ *  - 100000 以下 → 一定是秒（100000 秒 = 27.7 小时，不存在这种单曲）
+ *  - 100000 以上 → 按毫秒折算（100000 毫秒 = 100 秒，是合理的单曲下限）
+ */
 function toSeconds(value) {
-  const n = Number(value) || 0;
-  return n > 10000 ? n / 1000 : n;
+  const n = Number(value);
+  if (!Number.isFinite(n) || n <= 0) return 0;
+  return n > 100000 ? n / 1000 : n;
 }
 
 /**
@@ -601,6 +621,27 @@ function normalizePage(value) {
   if (!Number.isFinite(n) || n < 1) return 1;
   const i = Math.floor(n);
   return i > 100 ? 100 : i;
+}
+
+/**
+ * 安全解析 query 里的 JSON 参数。
+ * 直接 JSON.parse 的问题：
+ *  - 参数缺失 → JSON.parse(undefined) 抛 SyntaxError → 路由返回 500 + 内部错误信息
+ *  - 参数畸形 → 同样 500，用户看到的是 "Expected property name" 这类天书
+ *  - 参数超长 → 交给 JSON.parse 解析超大字符串，白耗 CPU
+ * 返回 null 表示解析失败，调用方据此回 400/空结果，而不是抛 500。
+ */
+function safeParseJsonParam(value, maxLen = 64 * 1024) {
+  if (typeof value !== "string" || !value) return null;
+  if (value.length > maxLen) return null;
+  try {
+    const parsed = JSON.parse(value);
+    // 必须是普通对象：数组/数字/布尔传给插件没有意义（插件期望 {id, title, ...} 这类对象）
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+    return parsed;
+  } catch {
+    return null;
+  }
 }
 
 /** 试听片段判定：网易云试听 CDN 路径，或字节数明显小于标称时长所需 */
@@ -707,7 +748,7 @@ app.post("/api/url-alt", async (req, res) => {
             artist: c.song.artist,
             album: c.song.album || "",
             artwork: c.song.artwork || "",
-            duration: c.song.duration || 0,
+            duration: toSeconds(c.song.duration),
             _songId: c.song._songId,
           },
           url: result.url,
@@ -799,12 +840,9 @@ app.get("/api/recommend-sheets", cachedList(LIST_TTL["/api/recommend-sheets"]), 
   if (!plugin || typeof plugin.instance.getRecommendSheetsByTag !== "function") {
     return res.json({ data: [] });
   }
-  let tagItem;
-  try {
-    tagItem = typeof tag === "string" ? JSON.parse(tag) : tag;
-  } catch (e) {
-    return res.json({ data: [], error: "tag 参数无效" });
-  }
+  // tag 缺失/畸形都要挡住：畸形 → JSON.parse 抛错；缺失 → undefined 传给插件同样无效
+  const tagItem = safeParseJsonParam(tag);
+  if (!tagItem) return res.json({ data: [], error: "tag 参数无效" });
   try {
     const r = await withTimeout(plugin.instance.getRecommendSheetsByTag(tagItem, normalizePage(page)));
     const data = Array.isArray(r)
@@ -848,7 +886,29 @@ app.get("/api/toplists", cachedList(LIST_TTL["/api/toplists"]), async (req, res)
   }
   try {
     const data = await withTimeout(plugin.instance.getTopLists());
-    res.json({ data: data || [] });
+    // 裁剪字段：与 /api/search 等接口保持一致，不把插件原始对象整体透传给前端。
+    // 各插件返回结构不一（musicSheets / data / list），统一拍平并只保留榜单必要字段。
+    const groups = Array.isArray(data) ? data : [];
+    res.json({
+      data: groups.map((g) => {
+        const sheets = Array.isArray(g?.musicSheets)
+          ? g.musicSheets
+          : Array.isArray(g?.data)
+            ? g.data
+            : [];
+        return {
+          title: g?.title || g?.name || "榜单",
+          data: sheets
+            .filter((s) => s && (s.id !== undefined || s._topId !== undefined))
+            .map((s) => ({
+              id: s.id,
+              title: s.title || s.name || "榜单",
+              description: s.description || "",
+              _topId: s._topId,
+            })),
+        };
+      }),
+    });
   } catch (e) {
     res.status(500).json({ error: e.message });
   }
@@ -862,7 +922,10 @@ app.get("/api/toplist", cachedList(LIST_TTL["/api/toplist"]), async (req, res) =
     return res.json({ data: [] });
   }
   try {
-    const r = await withTimeout(plugin.instance.getTopListDetail(JSON.parse(id), normalizePage(page)));
+    // id 缺失或畸形时不能 JSON.parse（会抛 → 500 + 内部错误信息），改回空结果
+    const listItem = safeParseJsonParam(id);
+    if (!listItem) return res.json({ data: [] });
+    const r = await withTimeout(plugin.instance.getTopListDetail(listItem, normalizePage(page)));
     // 不同插件返回字段不一：musicList / data / list
     const data = Array.isArray(r?.musicList)
       ? r.musicList
@@ -879,7 +942,7 @@ app.get("/api/toplist", cachedList(LIST_TTL["/api/toplist"]), async (req, res) =
         artist: item.artist || "未知歌手",
         album: item.album || "",
         artwork: item.artwork || item.picUrl || "",
-        duration: item.duration || 0,
+        duration: toSeconds(item.duration),
         _songId: item._songId,
       })),
     });
@@ -1008,13 +1071,10 @@ app.get("/api/all-toplists", cachedList(LIST_TTL["/api/all-toplists"]), async (r
 function sheetItemFromQuery(query) {
   const cached = sheetCache.get(sheetKey(query.platform, query.id));
   const base = cached ? { ...cached } : { id: query.id, platform: query.platform };
-  if (query.sheet) {
-    try {
-      const item = JSON.parse(query.sheet);
-      if (item && typeof item === "object") {
-        return { ...base, ...item, platform: item.platform || query.platform };
-      }
-    } catch (e) { /* 解析失败则回退 */ }
+  // safeParseJsonParam 内部有长度上限：防止超大 sheet JSON 白耗 CPU 解析
+  const item = safeParseJsonParam(query.sheet);
+  if (item) {
+    return { ...base, ...item, platform: item.platform || query.platform };
   }
   return base;
 }
@@ -1045,7 +1105,7 @@ app.get("/api/sheet", cachedList(LIST_TTL["/api/sheet"]), async (req, res) => {
         artist: item.artist || "未知歌手",
         album: item.album || "",
         artwork: item.artwork || item.picUrl || "",
-        duration: item.duration || 0,
+        duration: toSeconds(item.duration),
         _songId: item._songId,
       })),
     });
@@ -1062,7 +1122,7 @@ const normalizeSong = (item, platform) => ({
   artist: item.artist || "未知歌手",
   album: item.album || "",
   artwork: item.artwork || item.picUrl || "",
-  duration: item.duration || 0,
+  duration: toSeconds(item.duration),
   _songId: item._songId,
 });
 app.get("/api/latest", cachedList(LIST_TTL["/api/latest"]), async (req, res) => {
