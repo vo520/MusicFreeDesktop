@@ -51,14 +51,94 @@ function empty(icon, title, hint) {
   $("content").innerHTML = `<div class="empty-state"><div class="empty-icon">${icon}</div><div>${esc(title)}</div><div class="empty-hint">${esc(hint || "")}</div></div>`;
 }
 
-async function api(url, options) {
-  const res = await fetch(url, options);
+// ── API 本地缓存：避免重复请求音源后端 ─────────────────────
+// 每个接口的缓存时长（毫秒）。榜单探测慢、歌词不变 → 长；播放签名有时效 → 短。
+const API_TTL = {
+  "/api/plugins": 30 * 60 * 1000,
+  "/api/search": 10 * 60 * 1000,
+  "/api/recommend-tags": 60 * 60 * 1000,
+  "/api/recommend-sheets": 30 * 60 * 1000,
+  "/api/sheet": 30 * 60 * 1000,
+  "/api/latest": 10 * 60 * 1000,
+  "/api/all-toplists": 30 * 60 * 1000,
+  "/api/toplist": 30 * 60 * 1000,
+  "/api/url": 5 * 60 * 1000,          // 网易云签名约 20 分钟有效，留足余量
+  "/api/url-alt": 10 * 60 * 1000,
+  "/api/lyric": 24 * 60 * 60 * 1000,
+};
+const CACHE_PREFIX = "mf_api_";
+const CACHE_INDEX_KEY = "mf_api_index";
+const CACHE_MAX_ENTRIES = 120;
+function cachePath(url) { return url.split("?")[0]; }
+function cacheKey(url, options) {
+  return url + (options && options.body ? "::" + options.body : "");
+}
+function cacheRead(url, options) {
+  const ttl = API_TTL[cachePath(url)];
+  if (!ttl) return null;
+  try {
+    const raw = localStorage.getItem(CACHE_PREFIX + cacheKey(url, options));
+    if (!raw) return null;
+    const item = JSON.parse(raw);
+    if (Date.now() - item.t > ttl) {
+      localStorage.removeItem(CACHE_PREFIX + cacheKey(url, options));
+      return null;
+    }
+    return item.d;
+  } catch { return null; }
+}
+function cacheWrite(url, options, data) {
+  const ttl = API_TTL[cachePath(url)];
+  if (!ttl || data == null || data.error) return;
+  const key = CACHE_PREFIX + cacheKey(url, options);
+  try {
+    localStorage.setItem(key, JSON.stringify({ t: Date.now(), d: data }));
+    const idx = loadJSON(CACHE_INDEX_KEY, []).filter((k) => k !== key);
+    idx.push(key);
+    while (idx.length > CACHE_MAX_ENTRIES) {
+      localStorage.removeItem(idx.shift());
+    }
+    saveJSON(CACHE_INDEX_KEY, idx);
+  } catch (e) {
+    // localStorage 满：丢弃最旧的一半，保证后续缓存可用
+    try {
+      const idx = loadJSON(CACHE_INDEX_KEY, []);
+      idx.slice(0, Math.ceil(idx.length / 2)).forEach((k) => localStorage.removeItem(k));
+      saveJSON(CACHE_INDEX_KEY, idx.slice(Math.ceil(idx.length / 2)));
+    } catch { /* 隐私模式忽略 */ }
+  }
+}
+function clearApiCache() {
+  try {
+    (loadJSON(CACHE_INDEX_KEY, []) || []).forEach((k) => localStorage.removeItem(k));
+    localStorage.removeItem(CACHE_INDEX_KEY);
+  } catch { /* ignore */ }
+}
+
+async function api(url, options, opts = {}) {
+  const cacheUrl = url;       // 缓存 key 始终用原始 URL，刷新后覆盖旧值
+  const cacheOptions = options;
+  if (!opts.fresh) {
+    const hit = cacheRead(cacheUrl, cacheOptions);
+    if (hit !== null) return hit;
+  }
+  let fetchUrl = url;
+  let fetchOptions = options;
+  // 强制刷新：绕过浏览器 HTTP 缓存与 CDN（加时间戳让 URL 变化）
+  if (opts.fresh) {
+    const sep = fetchUrl.includes("?") ? "&" : "?";
+    fetchUrl = `${fetchUrl}${sep}_t=${Date.now()}`;
+    fetchOptions = { ...(fetchOptions || {}), cache: "no-store" };
+  }
+  const res = await fetch(fetchUrl, fetchOptions);
   if (!res.ok) {
     let msg = `HTTP ${res.status}`;
     try { const d = await res.json(); msg = d.error || msg; } catch { /* ignore */ }
     throw new Error(msg);
   }
-  return res.json();
+  const data = await res.json();
+  cacheWrite(cacheUrl, cacheOptions, data);
+  return data;
 }
 
 // ── 初始化 ─────────────────────────────────────────────
@@ -173,7 +253,7 @@ $("toplistSource").onchange = () => { if (currentView === "toplists") loadToplis
 $("menuBtn").onclick = () => $("sidebar").classList.toggle("open");
 
 // ── 搜索 ───────────────────────────────────────────────
-async function doSearch() {
+async function doSearch(fresh = false) {
   const kw = $("searchInput").value.trim();
   if (!kw) return toast("请输入关键词");
   $("searchHistory").classList.remove("show");
@@ -181,7 +261,7 @@ async function doSearch() {
   loading("正在搜索 " + kw + " ...");
   const sources = [...enabledSources].map(encodeURIComponent).join(",");
   try {
-    const r = await api(`/api/search?keyword=${encodeURIComponent(kw)}&page=1&platform=${sources}`);
+    const r = await api(`/api/search?keyword=${encodeURIComponent(kw)}&page=1&platform=${sources}`, undefined, { fresh });
     const groups = r.data || [];
     if (!groups.length) return empty("😔", "没有找到结果", "试试其他关键词，或检查左侧音源筛选");
     let idx = 0;
@@ -196,7 +276,7 @@ async function doSearch() {
     window.__songs = groups.flatMap((g) => g.data || []);
     bindSongRows();
   } catch (e) {
-    $("content").innerHTML = `<div class="error-state"><div>搜索失败</div><div class="empty-hint">${esc(e.message)}</div><button class="retry-btn" onclick="doSearch()">重试</button></div>`;
+    $("content").innerHTML = `<div class="error-state"><div>搜索失败</div><div class="empty-hint">${esc(e.message)}</div><button class="retry-btn" onclick="doSearch(true)">重试</button></div>`;
   }
 }
 $("searchBtn").onclick = doSearch;
@@ -254,12 +334,12 @@ function updateFavBtn() {
 $("favBtn").onclick = () => { if (playlist[currentIndex]) toggleFavorite(playlist[currentIndex]); };
 
 // ── 推荐歌单 ───────────────────────────────────────────
-async function loadRecommendTags() {
+async function loadRecommendTags(fresh = false) {
   const platform = $("recommendSource").value;
   if (!platform) return empty("✨", "暂无推荐音源", "当前音源不支持推荐歌单");
   loading("加载推荐分类...");
   try {
-    const r = await api(`/api/recommend-tags?platform=${encodeURIComponent(platform)}`);
+    const r = await api(`/api/recommend-tags?platform=${encodeURIComponent(platform)}`, undefined, { fresh });
     const entry = (r.data || []).find((e) => e.platform === platform);
     const groups = entry?.groups || [];
     if (!groups.length) return empty("✨", "该音源暂无推荐歌单", entry?.error || "试试其它音源");
@@ -272,7 +352,7 @@ async function loadRecommendTags() {
       chip.onclick = () => loadRecommendSheets(groups[+chip.dataset.g].data[+chip.dataset.t]);
     });
   } catch (e) {
-    $("content").innerHTML = `<div class="error-state"><div>加载失败</div><div class="empty-hint">${esc(e.message)}</div><button class="retry-btn" onclick="loadRecommendTags()">重试</button></div>`;
+    $("content").innerHTML = `<div class="error-state"><div>加载失败</div><div class="empty-hint">${esc(e.message)}</div><button class="retry-btn" onclick="loadRecommendTags(true)">重试</button></div>`;
   }
 }
 
@@ -317,10 +397,10 @@ async function loadSheetSongs(sheet) {
 }
 
 // ── 最新歌曲 ───────────────────────────────────────────
-async function loadLatest() {
+async function loadLatest(fresh = false) {
   loading("加载最新歌曲...");
   try {
-    const r = await api("/api/latest");
+    const r = await api("/api/latest", undefined, { fresh });
     const groups = r.data || [];
     if (!groups.length) return empty("🆕", "暂无最新歌曲", "音源榜单接口可能失效");
     let idx = 0;
@@ -332,17 +412,19 @@ async function loadLatest() {
     window.__songs = flat;
     bindSongRows();
   } catch (e) {
-    $("content").innerHTML = `<div class="error-state"><div>加载失败</div><div class="empty-hint">${esc(e.message)}</div><button class="retry-btn" onclick="loadLatest()">重试</button></div>`;
+    $("content").innerHTML = `<div class="error-state"><div>加载失败</div><div class="empty-hint">${esc(e.message)}</div><button class="retry-btn" onclick="loadLatest(true)">重试</button></div>`;
   }
 }
 
 // ── 榜单广场 ───────────────────────────────────────────
 let allToplistData = [];
-async function loadToplists() {
+async function loadToplists(fresh = false) {
   loading("加载榜单广场（首次需探测音源，约几秒）...");
   try {
     if (!allToplistData.length) {
-      const r = await api("/api/all-toplists");
+      const r = await api("/api/all-toplists", undefined, { fresh });
+    } else if (fresh) {
+      allToplistData = [];
       allToplistData = r.data || [];
     }
     const filter = $("toplistSource").value;
@@ -381,7 +463,7 @@ async function loadToplists() {
       };
     });
   } catch (e) {
-    $("content").innerHTML = `<div class="error-state"><div>加载失败</div><div class="empty-hint">${esc(e.message)}</div><button class="retry-btn" onclick="loadToplists()">重试</button></div>`;
+    $("content").innerHTML = `<div class="error-state"><div>加载失败</div><div class="empty-hint">${esc(e.message)}</div><button class="retry-btn" onclick="loadToplists(true)">重试</button></div>`;
   }
 }
 

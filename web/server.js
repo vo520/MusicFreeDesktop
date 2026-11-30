@@ -203,6 +203,14 @@ const withTimeout = (promise, ms = 15000) =>
     new Promise((_, reject) => setTimeout(() => reject(new Error("超时")), ms)),
   ]);
 
+// 列表类 GET 接口：短缓存由 CDN/浏览器分摊重复请求；播放地址/换源等动态接口不缓存
+app.use((req, res, next) => {
+  if (req.method === "GET" && /^\/api\/(plugins|search|recommend-tags|recommend-sheets|sheet|latest|toplists|toplist|all-toplists)$/.test(req.path)) {
+    res.setHeader("Cache-Control", "public, max-age=120");
+  }
+  next();
+});
+
 /** 插件列表 */
 app.get("/api/plugins", (req, res) => {
   res.json({
@@ -852,6 +860,13 @@ app.get("/api/proxy", async (req, res) => {
     for (const key of ["content-type", "content-length", "accept-ranges", "content-range"]) {
       if (response.headers[key]) res.setHeader(key, response.headers[key]);
     }
+    // 浏览器/CDN 缓存：封面图片可长缓存；音频签名 URL 有效期有限，短缓存即可
+    const ctype = String(response.headers["content-type"] || "");
+    if (/^image\//i.test(ctype)) {
+      res.setHeader("Cache-Control", "public, max-age=86400");
+    } else if (/audio|video|octet-stream/i.test(ctype)) {
+      res.setHeader("Cache-Control", "public, max-age=300");
+    }
     response.pipe(res);
   } catch (e) {
     console.error("[proxy] 失败:", e.message, "url:", target.href);
@@ -859,7 +874,13 @@ app.get("/api/proxy", async (req, res) => {
   }
 });
 
-app.use(express.static(path.join(__dirname, "public")));
+// 静态资源：HTML 每次取最新（避免前端升级后 CDN 旧缓存），JS/CSS 带长缓存
+app.use(express.static(path.join(__dirname, "public"), {
+  setHeaders(res, filePath) {
+    if (/\.html$/.test(filePath)) res.setHeader("Cache-Control", "no-cache");
+    else if (/\.(js|css|png|jpg|svg|ico)$/.test(filePath)) res.setHeader("Cache-Control", "public, max-age=3600");
+  },
+}));
 
 app.listen(PORT, HOST, () => {
   console.log(`MusicFree Web 已启动:`);
