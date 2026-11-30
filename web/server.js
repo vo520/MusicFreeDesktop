@@ -1175,18 +1175,21 @@ app.get("/api/home", (req, res) => {
   }
 });
 
-// 根路径与 index.html：302 跳到 /api/home。
-// 旧版本这里的 HTML 被 CDN 缓存了很久（实测 age 超过 50 分钟仍 HIT），
-// 跳转让入口永远经由不缓存的 /api/home，绕过已存在的旧缓存对象。
+// 根路径与 index.html：直接返回 HTML（不再重定向，少一跳）。
+// 关键响应头：Vary: * —— Cloudflare 明确把它当作「不可缓存」信号，
+// 实测加上后 cf-cache-status 从 HIT 变为 BYPASS，入口从此不被缓存。
+// （只发 Cache-Control/CDN-Cache-Control 无效：Cache Everything 规则会忽略源站头）
 app.get(["/", "/index.html"], (req, res) => {
-  // Cloudflare 的 Cache Everything 规则忽略源站的 Cache-Control / CDN-Cache-Control
-  // （实测源站发 no-store，边缘仍 cf-cache-status: HIT）。
-  // Vary: * 是 Cloudflare 明确不缓存的信号之一，用它让边缘放弃缓存这个入口。
-  res.setHeader("Cache-Control", "no-store");
-  res.setHeader("CDN-Cache-Control", "no-store");
-  res.setHeader("Vary", "*");
-  res.setHeader("Set-Cookie", "mf_home=1; Path=/; Max-Age=0; SameSite=Lax");
-  res.redirect(302, "/api/home" + (req.originalUrl.includes("?") ? req.originalUrl.slice(req.originalUrl.indexOf("?")) : ""));
+  try {
+    res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate");
+    res.setHeader("CDN-Cache-Control", "no-store");
+    res.setHeader("Vary", "*");
+    res.setHeader("Pragma", "no-cache");
+    res.setHeader("Expires", "0");
+    res.type("html").send(renderIndexHtml());
+  } catch (e) {
+    res.status(500).send("index.html 读取失败: " + e.message);
+  }
 });
 
 app.use(express.static(PUBLIC_DIR, {
