@@ -581,7 +581,11 @@ app.post("/api/url-alt", async (req, res) => {
   const checked = await Promise.all(
     candidates.map(async (c) => {
       try {
-        let result = await withTimeout(c.platform ? plugins.find((p) => p.name === c.platform).instance.getMediaSource(c.song, quality) : null, 12000);
+        // 插件可能在热重载后消失，find 返回 undefined → 直接 .instance 会抛 TypeError，
+        // 该候选被静默丢弃。这里显式取实例，取不到就跳过。
+        const p = c.platform ? plugins.find((x) => x.name === c.platform) : null;
+        if (!p || typeof p.instance.getMediaSource !== "function") return null;
+        let result = await withTimeout(p.instance.getMediaSource(c.song, quality), 12000);
         if (!result?.url) return null;
         result = await resolveMediaUrl(result);
         const size = await probeAudioSize(result.url, result.headers || {});
@@ -590,6 +594,9 @@ app.post("/api/url-alt", async (req, res) => {
           platform: c.platform,
           song: {
             id: c.song.id,
+            // song 内必须带 platform：前端切音质时用 song.platform 请求 /api/url，
+            // 缺失会传 platform=undefined → 后端返回「插件不支持播放」，换源后无法切音质。
+            platform: c.platform,
             title: c.song.title,
             artist: c.song.artist,
             album: c.song.album || "",

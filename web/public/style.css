@@ -55,7 +55,6 @@ body {
 .source-dot.dot-empty { background: #8e8e93; }
 .source-item.off .source-dot { background: #55555e; box-shadow: none; }
 .source-name { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.source-count { font-size: 11px; color: #666; }
 .source-noplay { font-size: 11px; color: #6a6a74; opacity: .6; flex-shrink: 0; }
 .source-star { font-size: 10px; color: #ffb340; flex-shrink: 0; }
 .section-title { display: flex; align-items: center; gap: 6px; }

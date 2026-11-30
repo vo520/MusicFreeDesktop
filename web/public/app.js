@@ -116,7 +116,14 @@ if ($("playGateBtn")) {
       hidePlayGate();
       toast("已开始播放");
     } catch (e) {
-      toast("仍无法播放：" + (e?.message || "未知错误"), "error");
+      // 遮罩是全屏固定层（inset:0），不隐藏会把整个页面锁死，用户点不到任何东西。
+      // 这里给出「关闭」出口：用户可关闭遮罩后自行换源/重试。
+      toast("仍无法播放：" + (e?.message || "未知错误") + "，可关闭遮罩后换源重试", "error");
+      const btn = $("playGateBtn");
+      if (btn) {
+        btn.textContent = "✕ 关闭遮罩";
+        btn.onclick = () => { hidePlayGate(); toast("已关闭遮罩，可点击歌曲重试或使用「换源」"); };
+      }
     }
   };
 }
@@ -764,19 +771,26 @@ async function doSearch(fresh = false) {
     const groups = r.data || [];
     // 记录各音源本次搜索状态：ok / fail / empty，用于左侧音源列表标记 + 结果分组提示
     const reqSources = new Set([...enabledSources, ...groups.map((g) => g.platform)]);
-    const failCounts = loadJSON("mf_source_fails", {});
-    let failChanged = false;
+    // 需要清零失败计数的音源（本次搜索有结果说明该源可用）
+    const resetFails = [];
     reqSources.forEach((name) => {
       const g = groups.find((x) => x.platform === name);
       const hasData = g && g.data.length > 0;
       sourceStatus[name] = !g || !hasData ? "empty" : "ok";
       // 单次搜索错误不等于音源失效：交给 markSourceFail 累计 3 次才剔除，避免瞬时抖动永久误杀
       if (g && g.error && !hasData) markSourceFail(name);
-      // 搜索有结果说明音源可用：清零历史播放失败计数，解除此前的误剔除
-      if (hasData && failCounts[name]) { delete failCounts[name]; failChanged = true; }
+      if (hasData) resetFails.push(name);
     });
     saveJSON("mf_source_status", sourceStatus);
-    if (failChanged) saveJSON("mf_source_fails", failCounts);
+    // 清零失败计数必须在 markSourceFail 写盘之后、基于最新值进行：
+    // 若沿用循环前读到的旧快照写回，会把 markSourceFail 刚累加的计数覆盖回旧值，
+    // 导致「累计 3 次才剔除」的容错永远达不到。
+    if (resetFails.length) {
+      const fails = loadJSON("mf_source_fails", {});
+      let changed = false;
+      resetFails.forEach((name) => { if (fails[name]) { delete fails[name]; changed = true; } });
+      if (changed) saveJSON("mf_source_fails", fails);
+    }
     // 自动模式：把本次实测结果反馈到启用列表（失效源剔除、新可用源纳入），下次搜索自动切换
     if (autoSourceMode) {
       const searchable = plugins.filter((p) => p.methods.includes("search"));
@@ -1060,12 +1074,28 @@ async function playIndex(i, opt = {}) {
   setTrialPanelTitle("trial"); // 面板标题复位：上一首是"播放失败"时不能沿用到新歌
   $("altList").innerHTML = "";
   $("altReset").style.display = "none";
-  altSources = [];
-  altIndex = -1;
-  originalSource = null; // 切歌必须清空，否则换源「切回原音源」会播放上一首的音频
-  failedAltUrls = new Set(); // 换源失败记录按歌隔离：切歌后重置
-  altFailTries = 0;           // 自动换源尝试次数按歌重置
-  activeAlt = opt.keepAlt ? activeAlt : null; // 切音质时保留已选中的换源源
+  // 切音质时保留候选列表：用户在完整版上换音质后仍应能点选其它候选，
+  // 否则候选被清空、activeAlt 却还在 —— 状态自相矛盾（只剩"当前在播"却无从更换）。
+  if (!opt.keepAlt) {
+    altSources = [];
+    altIndex = -1;
+    originalSource = null; // 切歌必须清空，否则换源「切回原音源」会播放上一首的音频
+    failedAltUrls = new Set(); // 换源失败记录按歌隔离：切歌后重置
+    altFailTries = 0;           // 自动换源尝试次数按歌重置
+    activeAlt = null;
+  } else if (altSources.length) {
+    // 候选列表内容保留，但 DOM 被上面的 altList.innerHTML="" 清空了 → 需要重建，
+    // 否则面板显示空列表而 altSources 有数据，用户点不到任何候选。
+    $("altBtn").style.display = "inline-block";
+    $("altList").innerHTML = altSources
+      .map((c, i) => `<button class="alt-item${i === altIndex ? " active" : ""}" data-i="${i}"><span class="alt-item-platform">${esc(c.platform)}</span><span class="alt-item-title">${esc(c.song.title)}</span><span class="alt-item-artist">${esc(c.song.artist || "")}</span></button>`)
+      .join("");
+    $("altList").querySelectorAll(".alt-item").forEach((btn) => {
+      btn.onclick = () => switchAltSource(Number(btn.dataset.i));
+    });
+    $("altReset").style.display = originalSource ? "block" : "none";
+    syncAltUi();
+  }
   stopMse();             // 释放上一首的 blob URL，并清除 msePending（否则 onerror 换源安全网永久失效）
   $("lyricSong").textContent = song.title;
   // 歌词面板先清空：解析失败时 loadLyric 不会执行，否则面板标题是新歌、内容却是上一首的歌词
@@ -1114,6 +1144,13 @@ async function playIndex(i, opt = {}) {
     const deferredPlay = setAudioSource(r.url, referer); // MSE 源返回 true（内部自行播放）
     if (!deferredPlay) safePlay();
     loadLyric(song, token);
+    // 切音质后重新解析成功 → 把"当前在播的完整版"状态补回来：
+    // activeAlt 在切音质入口被消费置空，若不重建，用户再切一次音质就会退回原试听源。
+    if (opt.keepAlt) {
+      activeAlt = opt.song && opt.song.platform
+        ? { platform: opt.song.platform, song: opt.song, index: altIndex }
+        : activeAlt;
+    }
     // 试听片段主动找完整版；同时给所有歌曲找一次，提高长按整首播放成功率
     if (r.isTrial) findAlternatives(song, token, false);
   } catch (e) {
@@ -1267,9 +1304,15 @@ function switchAltSource(index) {
     // 自动模式：换源成功的音源标记为可用并纳入，完成自动切换闭环
     markSourceOk(c.platform);
     // 记录当前生效源：切音质时据此恢复，避免被悄悄切回原试听源
-    activeAlt = { platform: c.platform, song: c.song, index: altIndex };
+    // song.platform 可能缺失（旧版服务端缓存的候选没有该字段），
+    // 缺失时用候选所属平台补齐，否则切音质会请求 platform=undefined 而失败。
+    activeAlt = {
+      platform: c.platform,
+      song: { ...c.song, platform: c.song.platform || c.platform },
+      index: altIndex,
+    };
     // 换源后加载该平台的歌词，避免面板里留着上一首歌的歌词
-    loadLyric(c.song, token);
+    loadLyric({ ...c.song, platform: c.song.platform || c.platform }, token);
   }
   syncAltUi();
   if (!deferred) safePlay();
