@@ -869,15 +869,22 @@ async function loadLatest(fresh = false) {
 let allToplistData = [];
 async function loadToplists(fresh = false) {
   saveNav({ view: "toplists", sub: { type: "toplistHome" } });
-  loading("加载榜单广场（首次需探测音源，约几秒）...");
-  try {
-    if (!allToplistData.length) {
+  // 内存缓存优先：页面内切视图往返不再重复请求/解析。
+  // 旧版这里 const r 从未赋给 allToplistData，且 fresh 分支引用作用域外的 r，导致缓存永远失效。
+  if (fresh || !allToplistData.length) {
+    loading(fresh ? "正在刷新榜单..." : "加载榜单广场...");
+    try {
       const r = await api("/api/all-toplists", undefined, { fresh });
-    } else if (fresh) {
-      allToplistData = [];
-      allToplistData = r.data || [];
+      if (r && Array.isArray(r.data)) allToplistData = r.data;
+    } catch (e) {
+      if (!allToplistData.length) {
+        $("content").innerHTML = `<div class="error-state"><div>加载失败</div><div class="empty-hint">${esc(e.message)}</div><button class="retry-btn" onclick="loadToplists(true)">重试</button></div>`;
+        return;
+      }
+      toast("榜单刷新失败，显示缓存数据", "error");
     }
-    const filter = $("toplistSource").value;
+  }
+  const filter = $("toplistSource").value;
     const sources = filter ? allToplistData.filter((s) => s.platform === filter) : allToplistData;
     if (!sources.length) return empty("📊", "暂无榜单数据", "该音源榜单接口可能失效");
     const total = sources.reduce((n, s) => n + s.total, 0);
@@ -912,9 +919,6 @@ async function loadToplists(fresh = false) {
         loadToplistDetail(ref.sheet, ref.platform);
       };
     });
-  } catch (e) {
-    $("content").innerHTML = `<div class="error-state"><div>加载失败</div><div class="empty-hint">${esc(e.message)}</div><button class="retry-btn" onclick="loadToplists(true)">重试</button></div>`;
-  }
 }
 
 async function loadToplistDetail(list, platform) {

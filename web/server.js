@@ -203,16 +203,74 @@ const withTimeout = (promise, ms = 15000) =>
     new Promise((_, reject) => setTimeout(() => reject(new Error("超时")), ms)),
   ]);
 
-// 列表类 GET 接口：短缓存由 CDN/浏览器分摊重复请求；播放地址/换源等动态接口不缓存
+// 列表类 GET 接口：CDN/浏览器可缓存；播放地址/换源等动态接口不缓存
 app.use((req, res, next) => {
   if (req.method === "GET" && /^\/api\/(plugins|search|recommend-tags|recommend-sheets|sheet|latest|toplists|toplist|all-toplists)$/.test(req.path)) {
-    res.setHeader("Cache-Control", "public, max-age=120");
+    res.setHeader("Cache-Control", "public, max-age=600");
   }
   next();
 });
 
+// ── 列表接口服务端结果缓存 ──────────────────────────────────────────
+// 榜单/推荐/歌单/搜索等Aggregate 接口每次都要打音源后端（榜单还要逐个探测可用性），
+// 冷启动代价高。这里统一缓存成功结果：命中即直接返回；过期则先返回旧数据（零等待），
+// 后台自请求静默刷新，下次请求即新数据（stale-while-revalidate）。
+// fresh（前端带 _t）时强制穿透并刷新缓存，供用户显式「重试」使用。
+const listCache = new Map();       // key -> { data, ts }
+const listRefreshing = new Set();  // 正在后台刷新的 key
+const LIST_TTL = {
+  "/api/plugins": 30 * 60 * 1000,
+  "/api/search": 10 * 60 * 1000,
+  "/api/recommend-tags": 30 * 60 * 1000,
+  "/api/recommend-sheets": 30 * 60 * 1000,
+  "/api/toplists": 30 * 60 * 1000,
+  "/api/toplist": 30 * 60 * 1000,
+  "/api/all-toplists": 30 * 60 * 1000,
+  "/api/sheet": 30 * 60 * 1000,
+  "/api/latest": 15 * 60 * 1000,
+};
+function cachedList(ttl) {
+  return (req, res, next) => {
+    const q = { ...req.query };
+    delete q._t; // fresh 的时间戳不参与缓存 key
+    const key = req.path + "?" + JSON.stringify(q);
+    const force = req.query._t !== undefined;
+    const hit = listCache.get(key);
+    const now = Date.now();
+
+    // 拦截 res.json，把成功结果写入缓存（错误结果不缓存）
+    const origJson = res.json.bind(res);
+    let returningCache = false;
+    res.json = (data) => {
+      if (!returningCache && data && !data.error) listCache.set(key, { data, ts: Date.now() });
+      return origJson(data);
+    };
+
+    if (hit && !force) {
+      if (now - hit.ts < ttl) {
+        returningCache = true;
+        return res.json(hit.data);
+      }
+      // 缓存过期：先返回旧数据，后台自请求刷新（带 _t 穿透，结果由上面的拦截写回）
+      if (!listRefreshing.has(key)) {
+        listRefreshing.add(key);
+        const sep = req.originalUrl.includes("?") ? "&" : "?";
+        const bg = http.get(`http://127.0.0.1:${PORT}${req.originalUrl}${sep}_t=bg${now}`, (r) => {
+          r.resume();
+          r.on("end", () => listRefreshing.delete(key));
+        });
+        bg.on("error", () => listRefreshing.delete(key));
+      }
+      returningCache = true;
+      return res.json(hit.data);
+    }
+    if (listCache.size > 800) listCache.clear(); // 防止公网滥用导致内存无限增长
+    next();
+  };
+}
+
 /** 插件列表 */
-app.get("/api/plugins", (req, res) => {
+app.get("/api/plugins", cachedList(LIST_TTL["/api/plugins"]), (req, res) => {
   res.json({
     plugins: plugins.map((p) => ({
       name: p.name,
@@ -224,7 +282,7 @@ app.get("/api/plugins", (req, res) => {
 });
 
 /** 搜索：并发调用所有支持 search 的插件 */
-app.get("/api/search", async (req, res) => {
+app.get("/api/search", cachedList(LIST_TTL["/api/search"]), async (req, res) => {
   const { keyword, platform, page = "1", type = "music" } = req.query;
   if (!keyword) return res.json({ data: [] });
   const allowed = platform ? String(platform).split(",").filter(Boolean) : null;
@@ -557,7 +615,7 @@ function cacheSet(map, key, value) {
 }
 
 /** 推荐歌单分类标签（分组结构）*/
-app.get("/api/recommend-tags", async (req, res) => {
+app.get("/api/recommend-tags", cachedList(LIST_TTL["/api/recommend-tags"]), async (req, res) => {
   const { platform } = req.query;
   const targets = platform
     ? plugins.filter((p) => p.name === platform && typeof p.instance.getRecommendSheetTags === "function")
@@ -589,7 +647,7 @@ app.get("/api/recommend-tags", async (req, res) => {
 });
 
 /** 按标签获取推荐歌单 */
-app.get("/api/recommend-sheets", async (req, res) => {
+app.get("/api/recommend-sheets", cachedList(LIST_TTL["/api/recommend-sheets"]), async (req, res) => {
   const { platform, tag, page = "1" } = req.query;
   const plugin = plugins.find((p) => p.name === platform);
   if (!plugin || typeof plugin.instance.getRecommendSheetsByTag !== "function") {
@@ -636,7 +694,7 @@ app.get("/api/recommend-sheets", async (req, res) => {
 });
 
 /** 榜单列表 */
-app.get("/api/toplists", async (req, res) => {
+app.get("/api/toplists", cachedList(LIST_TTL["/api/toplists"]), async (req, res) => {
   const { platform } = req.query;
   const plugin = plugins.find((p) => p.name === platform);
   if (!plugin || typeof plugin.instance.getTopLists !== "function") {
@@ -651,7 +709,7 @@ app.get("/api/toplists", async (req, res) => {
 });
 
 /** 榜单详情 */
-app.get("/api/toplist", async (req, res) => {
+app.get("/api/toplist", cachedList(LIST_TTL["/api/toplist"]), async (req, res) => {
   const { platform, id, page = "1" } = req.query;
   const plugin = plugins.find((p) => p.name === platform);
   if (!plugin || typeof plugin.instance.getTopListDetail !== "function") {
@@ -720,7 +778,7 @@ function probeTopList(platform, sheet) {
 }
 
 /** 榜单聚合广场：一次返回所有音源的榜单分组（含可用性探测） */
-app.get("/api/all-toplists", async (req, res) => {
+app.get("/api/all-toplists", cachedList(LIST_TTL["/api/all-toplists"]), async (req, res) => {
   const results = await Promise.all(
     plugins
       .filter((p) => typeof p.instance.getTopLists === "function")
@@ -778,7 +836,7 @@ function sheetItemFromQuery(query) {
 }
 
 /** 歌单详情 */
-app.get("/api/sheet", async (req, res) => {
+app.get("/api/sheet", cachedList(LIST_TTL["/api/sheet"]), async (req, res) => {
   const { platform, id, page = "1" } = req.query;
   const plugin = plugins.find((p) => p.name === platform);
   if (!plugin || typeof plugin.instance.getMusicSheetInfo !== "function") {
@@ -823,7 +881,7 @@ const normalizeSong = (item, platform) => ({
   duration: item.duration || 0,
   _songId: item._songId,
 });
-app.get("/api/latest", async (req, res) => {
+app.get("/api/latest", cachedList(LIST_TTL["/api/latest"]), async (req, res) => {
   const results = await Promise.all(
     plugins
       .filter((p) => typeof p.instance.getTopLists === "function" && typeof p.instance.getTopListDetail === "function")
