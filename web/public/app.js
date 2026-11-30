@@ -19,6 +19,8 @@ let originalSource = null;
 let playRetryDone = false;  // 当前歌曲是否因音频加载失败强制刷新过（防无限重试）
 let hlsInstance = null;     // m3u8 音源（如猫耳FM）的 HLS 实例
 let mseUrl = null;          // fMP4 音源（如B站）的 MediaSource blob URL
+let msePending = false;     // MSE 正在异步加载中：此时 audio.onerror 不得触发 setAudioSource 重解析
+                            // （setAudioSource 会 stopMse 移除 SourceBuffer，令进行中的 appendBuffer 抛错）
 let searchHistory = loadJSON("mf_history", []);
 let favorites = loadJSON("mf_favorites", []);
 const favKey = (s) => `${s.platform}::${s.id}`;
@@ -101,6 +103,31 @@ function loadJSON(key, fallback) {
 function saveJSON(key, value) {
   try { localStorage.setItem(key, JSON.stringify(value)); } catch { /* 隐私模式忽略 */ }
 }
+
+// ── 导航状态持久化：刷新后停留在上一个操作页面 ──────────────
+// 保存当前视图 + 子页面（榜单详情 / 歌单歌曲 / 推荐分类）+ 搜索关键词。
+// 刷新时由 restoreNav() 精确重建；恢复过程中用 navRestoring 抑制写回，避免覆盖。
+const NAV_KEY = "mf_nav_state";
+let navRestoring = false;
+function saveNav(state) {
+  if (navRestoring) return;
+  try { localStorage.setItem(NAV_KEY, JSON.stringify(state)); } catch { /* 隐私模式忽略 */ }
+}
+function getNav() {
+  try { return JSON.parse(localStorage.getItem(NAV_KEY)); } catch { return null; }
+}
+// 滚动位置随导航状态一起保存（节流），刷新后滚回原处
+let scrollSaveTimer = null;
+window.addEventListener("scroll", () => {
+  if (navRestoring) return;
+  clearTimeout(scrollSaveTimer);
+  scrollSaveTimer = setTimeout(() => {
+    const nav = getNav();
+    if (!nav) return;
+    nav.scrollY = window.scrollY;
+    try { localStorage.setItem(NAV_KEY, JSON.stringify(nav)); } catch { /* ignore */ }
+  }, 150);
+}, { passive: true });
 
 function toast(msg, type = "") {
   const t = $("toast");
@@ -235,17 +262,22 @@ async function playFmp4(url, referer) {
   const objUrl = URL.createObjectURL(ms);
   audio.src = objUrl;
   mseUrl = objUrl;
+  msePending = true; // 异步 fetch+append 期间置位，阻止 audio.onerror 重解析移除 SourceBuffer
   let settled = false; // 防止超时兜底与 catch 重复触发降级
+  const clearPending = () => { if (token === playToken) msePending = false; };
   // 兜底：8 秒内未完成数据装载（如 sourceopen 不触发、失效源无响应）→ 自动降级
   const timeout = setTimeout(() => {
     if (settled || token !== playToken) return;
     settled = true;
+    clearPending();
     degradeBiliToNormal(url, referer, "加载超时");
   }, 8000);
   ms.addEventListener("sourceopen", async () => {
     let buf = null;
     try {
       const sb = ms.addSourceBuffer('audio/mp4; codecs="mp4a.40.2"');
+      // 注意：msePending 必须保持到 appendBuffer 真正完成，期间 audio.onerror 若触发
+      // 重解析会调用 setAudioSource→stopMse→移除 SourceBuffer，令 appendBuffer 抛错。
       const resp = await fetch(proxy(url, referer));
       if (!resp.ok) throw new Error("HTTP " + resp.status);
       buf = await resp.arrayBuffer();
@@ -253,6 +285,7 @@ async function playFmp4(url, referer) {
       sb.addEventListener("updateend", () => {
         settled = true;
         clearTimeout(timeout);
+        clearPending(); // 数据已 append 完成，解除 onerror 屏蔽
         if (token !== playToken) return;
         try { if (ms.readyState === "open") ms.endOfStream(); } catch { /* ignore */ }
         safePlay(); // 数据就绪后再播放，避免空源 play() 报错
@@ -262,6 +295,7 @@ async function playFmp4(url, referer) {
       if (settled || token !== playToken) return;
       settled = true;
       clearTimeout(timeout);
+      clearPending();
       // B站高清源失败 → 弹窗明确告知 + 自动降级回普通播放
       degradeBiliToNormal(url, referer, e.message);
     }
@@ -299,6 +333,7 @@ function degradeBiliToNormal(url, referer, reason) {
 }
 
 function stopMse() {
+  msePending = false; // 切歌/换源/降级：一律解除 MSE 加载态
   if (mseUrl) {
     try { URL.revokeObjectURL(mseUrl); } catch { /* ignore */ }
     mseUrl = null;
@@ -611,7 +646,7 @@ $("searchInput").onblur = () => setTimeout(() => $("searchHistory").classList.re
 $("clearSearch").onclick = () => { $("searchInput").value = ""; $("searchInput").focus(); empty("🎵", "输入关键词开始搜索", "结果按音源分组，点击歌曲即可播放"); };
 
 // ── 导航 ───────────────────────────────────────────────
-function switchView(view) {
+function switchView(view, opt = {}) {
   document.querySelectorAll(".nav-item").forEach((b) => b.classList.toggle("active", b.dataset.view === view));
   currentView = view;
   $("searchBox").style.display = view === "search" ? "flex" : "none";
@@ -622,6 +657,14 @@ function switchView(view) {
     toplists: "排行榜", plugins: "音源管理",
   }[view];
   $("sidebar").classList.remove("open");
+  // 同步 URL hash（可分享、可后退），并持久化视图；opt.restore 时跳过避免覆盖子页面状态
+  if (!location.hash || location.hash.slice(1) !== view) history.replaceState(null, "", "#" + view);
+  if (!opt.restore) saveNav({ view });
+  // 恢复子页面时跳过默认加载，避免与子页面加载并发、互相覆盖
+  if (opt.skipLoad) {
+    if (view === "search") empty("🎵", "输入关键词开始搜索", "结果按音源分组，点击歌曲即可播放");
+    return;
+  }
   if (view === "toplists") loadToplists();
   else if (view === "recommend") loadRecommendTags();
   else if (view === "latest") loadLatest();
@@ -639,6 +682,7 @@ async function doSearch(fresh = false) {
   if (!kw) return toast("请输入关键词");
   $("searchHistory").classList.remove("show");
   addHistory(kw);
+  saveNav({ view: "search", keyword: kw });
   loading(`正在搜索「${kw}」· ${enabledSources.size} 个音源...`);
   const sources = [...enabledSources].map(encodeURIComponent).join(",");
   try {
@@ -739,6 +783,7 @@ $("favBtn").onclick = () => { if (playlist[currentIndex]) toggleFavorite(playlis
 async function loadRecommendTags(fresh = false) {
   const platform = $("recommendSource").value;
   if (!platform) return empty("✨", "暂无推荐音源", "当前音源不支持推荐歌单");
+  saveNav({ view: "recommend", sub: { type: "recommendHome", platform } });
   loading("加载推荐分类...");
   try {
     const r = await api(`/api/recommend-tags?platform=${encodeURIComponent(platform)}`, undefined, { fresh });
@@ -760,6 +805,7 @@ async function loadRecommendTags(fresh = false) {
 
 async function loadRecommendSheets(tag) {
   const platform = $("recommendSource").value;
+  saveNav({ view: "recommend", sub: { type: "recommendSheets", tag, platform } });
   loading(`加载「${tag.title}」歌单...`);
   try {
     const r = await api(`/api/recommend-sheets?platform=${encodeURIComponent(platform)}&tag=${encodeURIComponent(JSON.stringify(tag))}&page=1`);
@@ -782,6 +828,7 @@ async function loadRecommendSheets(tag) {
 
 async function loadSheetSongs(sheet) {
   const platform = $("recommendSource").value;
+  saveNav({ view: "recommend", sub: { type: "sheetSongs", sheet, platform } });
   loading("加载歌单歌曲...");
   try {
     const r = await api(`/api/sheet?platform=${encodeURIComponent(platform)}&id=${encodeURIComponent(sheet.id)}&sheet=${encodeURIComponent(JSON.stringify(sheet))}&page=1`);
@@ -821,6 +868,7 @@ async function loadLatest(fresh = false) {
 // ── 榜单广场 ───────────────────────────────────────────
 let allToplistData = [];
 async function loadToplists(fresh = false) {
+  saveNav({ view: "toplists", sub: { type: "toplistHome" } });
   loading("加载榜单广场（首次需探测音源，约几秒）...");
   try {
     if (!allToplistData.length) {
@@ -870,6 +918,7 @@ async function loadToplists(fresh = false) {
 }
 
 async function loadToplistDetail(list, platform) {
+  saveNav({ view: "toplists", sub: { type: "toplistDetail", list, platform } });
   loading("加载榜单内容...");
   try {
     const r = await api(`/api/toplist?platform=${encodeURIComponent(platform)}&id=${encodeURIComponent(JSON.stringify(list))}&page=1`);
@@ -892,7 +941,9 @@ async function playIndex(i) {
   const token = ++playToken;
   currentIndex = i;
   const song = playlist[i];
-  $("trackTitle").textContent = song.title;
+  // 只改标题文本节点：若对 #trackTitle 整体赋 textContent 会销毁其内嵌的 #trialBadge，
+  // 导致紧接着访问 trialBadge.style 抛 TypeError、整个播放流程在解析音源前就中断。
+  $("trackTitleText").textContent = song.title;
   $("trackArtist").textContent = `${song.artist} — ${song.platform}`;
   $("trackArt").src = song.artwork ? proxy(song.artwork) : "";
   $("trackArt").classList.remove("art-error");
@@ -967,7 +1018,7 @@ function showPlayError(msg) {
   if (badge) {
     badge.textContent = "播放失败";
     badge.style.display = "inline-block";
-    setTimeout(() => { if ($("trackTitle") && !$("trialBadge").dataset.sticky) badge.style.display = "none"; }, 4000);
+    setTimeout(() => { if ($("trialBadge") && !$("trialBadge").dataset.sticky) badge.style.display = "none"; }, 4000);
   }
 }
 
@@ -1053,7 +1104,7 @@ $("altBtn").onclick = () => switchAltSource();
 $("altReset").onclick = () => switchAltSource(-1);
 
 $("playBtn").onclick = () => {
-  if (!audio.src) return toast("请先选择歌曲");
+  if (!audio.getAttribute("src")) return toast("请先选择歌曲");
   if (audio.paused) safePlay();
   else audio.pause();
 };
@@ -1065,8 +1116,12 @@ audio.onended = () => playlist.length && playIndex((currentIndex + 1) % playlist
 audio.onloadedmetadata = () => updateTime();
 audio.ontimeupdate = () => { updateTime(); highlightLyric(audio.currentTime); };
 audio.onerror = () => {
-  if (!audio.src || currentIndex < 0) return;
-  if (hlsInstance || mseUrl) return; // HLS / MSE 的错误由各自模块处理
+  // 注意：audio.src getter 在无 src 时会返回 document URL（非空字符串），
+  // 必须用 getAttribute 判断真实属性，否则空 src 的 error 会误入重解析分支。
+  if (!audio.getAttribute("src") || currentIndex < 0) return;
+  // HLS / MSE 的错误由各自模块处理。MSE 异步加载期间尤其不能走重解析：
+  // setAudioSource 会 stopMse() 移除 SourceBuffer，令进行中的 appendBuffer 抛错并误触发降级弹窗。
+  if (hlsInstance || mseUrl || msePending) return;
   if (playRetryDone) {
     const plat = playlist[currentIndex]?.platform || "当前音源";
     toast(`${plat} 无法播放，正在为你寻找其他音源...`, "error");
@@ -1081,6 +1136,7 @@ audio.onerror = () => {
   playRetryDone = true;
   toast("音频链接可能已过期，正在重新解析...");
   const i = currentIndex;
+  const retryToken = playToken; // 捕获令牌：期间切歌/换源后丢弃过期结果
   const song = playlist[i];
   if (!song) return;
   api("/api/url", {
@@ -1088,10 +1144,10 @@ audio.onerror = () => {
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ platform: song.platform, song, quality: $("quality").value }),
   }, { fresh: true }).then((r) => {
-    if (currentIndex !== i || r.error || !r.url) return;
+    if (currentIndex !== i || retryToken !== playToken || r.error || !r.url) return;
     const deferred = setAudioSource(r.url, (r.headers && r.headers.Referer) || "https://music.163.com/");
     if (!deferred) safePlay();
-  }).catch(() => toast("重新解析失败，请点「换源」", "error"));
+  }).catch(() => { if (retryToken === playToken) toast("重新解析失败，请点「换源」", "error"); });
 };
 function updateTime() {
   $("timeInfo").textContent = `${fmtTime(audio.currentTime)} / ${fmtTime(audio.duration)}`;
@@ -1198,10 +1254,68 @@ document.addEventListener("keydown", (e) => {
   else if (e.key === "ArrowRight") { e.preventDefault(); $("nextBtn").click(); }
 });
 
-init();
-(function routeFromHash() {
-  const view = location.hash.replace("#", "");
-  if (!view) return;
-  const btn = document.querySelector(`.nav-item[data-view="${view}"]`);
-  if (btn) setTimeout(() => btn.click(), 300);
-})();
+/**
+ * 刷新后恢复上次页面：读取持久化导航状态，重建视图 + 子页面 + 搜索关键词。
+ * 整个恢复过程置 navRestoring=true，抑制 saveNav 写回，避免中途覆盖最终状态。
+ */
+function restoreNav() {
+  const nav = getNav();
+  if (!nav || !nav.view) return;
+  navRestoring = true;
+  const done = () => {
+    setTimeout(() => { navRestoring = false; }, 0);
+  };
+  const view = nav.view;
+  const sub = nav.sub;
+  try {
+    if (view === "search") {
+      switchView("search", { restore: true, skipLoad: true });
+      if (nav.keyword) {
+        $("searchInput").value = nav.keyword;
+        doSearch();
+      }
+    } else if (view === "toplists") {
+      switchView("toplists", { restore: true, skipLoad: true });
+      if ($("toplistSource") && sub?.platform) $("toplistSource").value = sub.platform;
+      if (sub?.type === "toplistDetail" && sub.list) loadToplistDetail(sub.list, sub.platform);
+      else loadToplists();
+    } else if (view === "recommend") {
+      switchView("recommend", { restore: true, skipLoad: true });
+      if ($("recommendSource") && sub?.platform) $("recommendSource").value = sub.platform;
+      if (sub?.type === "sheetSongs" && sub.sheet) loadSheetSongs(sub.sheet);
+      else if (sub?.type === "recommendSheets" && sub.tag) loadRecommendSheets(sub.tag);
+      else loadRecommendTags();
+    } else if (view === "latest") {
+      switchView("latest", { restore: true, skipLoad: true });
+      loadLatest();
+    } else if (view === "plugins") {
+      switchView("plugins", { restore: true, skipLoad: true });
+      renderPluginList();
+    }
+  } finally {
+    // 子页面加载函数是异步的，用宏任务延迟解除抑制，确保它们内部的 saveNav 被忽略
+    done();
+  }
+  // 列表异步渲染后再滚回原位置：等 loading 态消失，最多重试约 4 秒
+  if (nav.scrollY > 0) {
+    let tries = 0;
+    const scrollBack = () => {
+      const stillLoading = $("content").querySelector(".loading-state");
+      if (stillLoading && tries++ < 40) { setTimeout(scrollBack, 100); return; }
+      window.scrollTo(0, nav.scrollY);
+    };
+    setTimeout(scrollBack, 150);
+  }
+}
+
+init().then(() => {
+  // 优先用持久化状态恢复；无状态时兼容旧的 URL hash 直达
+  if (getNav()) restoreNav();
+  else {
+    const view = location.hash.replace("#", "");
+    if (view) {
+      const btn = document.querySelector(`.nav-item[data-view="${view}"]`);
+      if (btn) btn.click();
+    }
+  }
+});
