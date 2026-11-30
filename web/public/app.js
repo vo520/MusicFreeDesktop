@@ -414,6 +414,9 @@ async function playIndex(i) {
   $("trackArt").classList.remove("art-error");
   $("trialBadge").style.display = "none";
   $("altBtn").style.display = "none";
+  $("trialPanel").style.display = "none";
+  $("altList").innerHTML = "";
+  $("altReset").style.display = "none";
   altSources = [];
   altIndex = -1;
   $("lyricSong").textContent = song.title;
@@ -433,6 +436,8 @@ async function playIndex(i) {
     originalSource = { url: r.url, headers: r.headers || {} };
     if (r.isTrial) {
       $("trialBadge").style.display = "inline-block";
+      $("trialPanel").style.display = "block";
+      $("trialPanelSub").textContent = "正在搜索其他音源的完整版...";
       toast("当前音源仅提供试听片段（约 30 秒），正在寻找完整版...");
     }
     audio.src = proxy(r.url, (r.headers && r.headers.Referer) || "https://music.163.com/");
@@ -458,8 +463,17 @@ async function findAlternatives(song, token) {
     if (altSources.length) {
       $("altBtn").style.display = "inline-block";
       $("altBtn").textContent = `换源 (${altSources.length})`;
-      toast(`找到 ${altSources.length} 个完整版候选，点「换源」切换（可能是翻唱或现场版）`);
+      $("trialPanelSub").textContent = `找到 ${altSources.length} 个完整版候选（可能是翻唱或现场版，点选即切换）：`;
+      $("altList").innerHTML = altSources
+        .map((c, i) => `<button class="alt-item" data-i="${i}"><span class="alt-item-platform">${esc(c.platform)}</span><span class="alt-item-title">${esc(c.song.title)}</span><span class="alt-item-artist">${esc(c.song.artist || "")}</span></button>`)
+        .join("");
+      $("altReset").style.display = "block";
+      $("altList").querySelectorAll(".alt-item").forEach((btn) => {
+        btn.onclick = () => switchAltSource(Number(btn.dataset.i));
+      });
+      toast(`找到 ${altSources.length} 个完整版候选，可在歌词面板中直接点选`);
     } else {
+      $("trialPanelSub").textContent = "其他音源暂无完整版，该平台可能需要 VIP 才能听全曲。";
       toast("其他音源暂无完整版，该平台可能需 VIP 才可听全曲", "error");
     }
   } catch (e) {
@@ -467,12 +481,16 @@ async function findAlternatives(song, token) {
   }
 }
 
-/** 循环切换音源：候选 → 原音源 → 候选 */
-function switchAltSource() {
+/** 切换音源：传索引切到指定候选；不传则在候选与原音源间循环 */
+function switchAltSource(index) {
   if (!altSources.length) return;
   const token = ++playToken;
-  altIndex++;
-  if (altIndex >= altSources.length) altIndex = -1; // 回到原音源
+  if (index === undefined) {
+    altIndex++;
+    if (altIndex >= altSources.length) altIndex = -1; // 回到原音源
+  } else {
+    altIndex = index;
+  }
   if (altIndex === -1) {
     if (!originalSource) return;
     audio.src = proxy(originalSource.url, originalSource.headers.Referer || "https://music.163.com/");
@@ -484,10 +502,16 @@ function switchAltSource() {
     $("trackArtist").textContent = `${c.song.artist || ""} — ${c.platform}（完整版）`;
     toast(`已切换：${c.platform} · ${c.song.title.slice(0, 20)}`);
   }
+  // 同步高亮：歌词面板列表 + 底部换源按钮
+  $("altList").querySelectorAll(".alt-item").forEach((el, i) => el.classList.toggle("active", i === altIndex));
+  $("altBtn").textContent = altIndex === -1
+    ? `换源 (${altSources.length})`
+    : `原音源 (${altIndex + 1}/${altSources.length})`;
   audio.play().catch(() => toast("点击播放按钮开始播放"));
   $("playBtn").textContent = "⏸";
 }
-$("altBtn").onclick = switchAltSource;
+$("altBtn").onclick = () => switchAltSource();
+$("altReset").onclick = () => switchAltSource(-1);
 
 $("playBtn").onclick = () => {
   if (!audio.src) return toast("请先选择歌曲");
