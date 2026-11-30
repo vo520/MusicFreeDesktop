@@ -106,6 +106,16 @@
   <div class="lyric-content" id="lyricContent"><div class="loading">暂无歌词</div></div>
 </div>
 
+<!-- 浏览器拦截自动播放时的显式放行：用户点一次即可 -->
+<div class="play-gate" id="playGate" style="display:none">
+  <div class="play-gate-card">
+    <div class="play-gate-icon">🔇</div>
+    <div class="play-gate-title">浏览器阻止了自动播放</div>
+    <div class="play-gate-hint">点击下方按钮允许播放音乐</div>
+    <button id="playGateBtn">▶ 允许播放</button>
+  </div>
+</div>
+
 <div class="toast" id="toast"></div>
 <script src="app.js"></script>
 </body>

@@ -282,6 +282,24 @@ body {
 .lyric-line { padding: 3px 0; }
 .lyric-line.active { color: var(--primary); font-weight: 600; }
 
+/* 浏览器阻止自动播放时的放行遮罩 */
+.play-gate {
+  position: fixed; inset: 0; z-index: 100; background: rgba(20,20,28,.45);
+  display: flex; align-items: center; justify-content: center; backdrop-filter: blur(2px);
+}
+.play-gate-card {
+  background: var(--panel); border-radius: 16px; padding: 32px 40px; text-align: center;
+  box-shadow: 0 20px 60px rgba(0,0,0,.18); max-width: 320px;
+}
+.play-gate-icon { font-size: 40px; margin-bottom: 12px; }
+.play-gate-title { font-size: 17px; font-weight: 700; color: #333; margin-bottom: 6px; }
+.play-gate-hint { font-size: 13px; color: var(--muted); margin-bottom: 20px; }
+.play-gate-card button {
+  border: none; background: var(--primary); color: #fff; border-radius: 10px;
+  padding: 11px 30px; font-size: 15px; font-weight: 600; cursor: pointer;
+}
+.play-gate-card button:hover { background: #e85d2a; }
+
 .toast {
   position: fixed; bottom: 92px; left: 50%; transform: translateX(-50%) translateY(12px);
   background: #24242a; color: #fff; padding: 10px 20px; border-radius: 8px; font-size: 13px;

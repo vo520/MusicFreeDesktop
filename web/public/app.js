@@ -14,6 +14,78 @@ let searchHistory = loadJSON("mf_history", []);
 let favorites = loadJSON("mf_favorites", []);
 const favKey = (s) => `${s.platform}::${s.id}`;
 
+// ── 自动播放解锁：必须在用户手势中同步执行 ─────────────────
+// 浏览器（尤其 Safari/Chrome）只允许在用户手势上下文中调用 play()。
+// 点击歌曲后要异步解析音源，等 play() 时手势已失效 → 被拦截。
+// 解法：在任意点击/按键的第一时间用静音音频解锁，之后异步 play() 即可通过。
+let audioUnlocked = false;
+let unlockCtx = null;
+function unlockAudio() {
+  if (audioUnlocked) return;
+  audioUnlocked = true;
+  // 用 data URI 的极短静音 WAV，避免网络请求；muted 保证用户听不到
+  const silentSrc = "data:audio/wav;base64,UklGRiQAAABXQVZFZm10IBAAAAABAAEARKwAAIhYAQACABAAZGF0YQAAAAA=";
+  try {
+    const tmp = new Audio(silentSrc);
+    tmp.muted = true;
+    tmp.volume = 0;
+    tmp.play().catch(() => {});
+  } catch (e) { /* 不支持时降级：靠显式按钮放行 */ }
+  // Safari/iOS 还需要 AudioContext 在手势中 resume 一次（只建一次，避免累积）
+  try {
+    const Ctx = window.AudioContext || window.webkitAudioContext;
+    if (Ctx) {
+      unlockCtx = unlockCtx || new Ctx();
+      if (unlockCtx.state === "suspended") unlockCtx.resume().catch(() => {});
+    }
+  } catch (e) { /* ignore */ }
+}
+// 捕获阶段监听，保证在任何业务逻辑（含异步前的同步代码）之前执行
+["pointerdown", "keydown", "touchstart"].forEach((evt) => {
+  document.addEventListener(evt, unlockAudio, { capture: true, passive: true });
+});
+
+/** 统一的播放入口：先确保已解锁，再 play；被拦截则显示显式放行按钮 */
+async function safePlay(el) {
+  // 注意：不要 await 解锁过程 —— 等待会让 play() 脱离手势上下文，反而被拦截
+  unlockAudio();
+  try {
+    await (el || audio).play();
+    hidePlayGate();
+    return true;
+  } catch (e) {
+    // 自动播放被浏览器策略拦截 → 显示遮罩让用户点一次（这次是真实手势）
+    if (e && e.name === "NotAllowedError") showPlayGate(el || audio);
+    else toast("播放失败：" + (e?.message || "未知错误"), "error");
+    return false;
+  }
+}
+
+function showPlayGate(el) {
+  const gate = $("playGate");
+  if (!gate) return;
+  gate._target = el || audio;
+  gate.style.display = "flex";
+}
+function hidePlayGate() {
+  const gate = $("playGate");
+  if (gate) gate.style.display = "none";
+}
+// 遮罩按钮：这次点击是真实手势，直接对目标播放
+if ($("playGateBtn")) {
+  $("playGateBtn").onclick = async () => {
+    unlockAudio();
+    const target = $("playGate")._target || audio;
+    try {
+      await target.play();
+      hidePlayGate();
+      toast("已开始播放");
+    } catch (e) {
+      toast("仍无法播放：" + (e?.message || "未知错误"), "error");
+    }
+  };
+}
+
 function loadJSON(key, fallback) {
   try { return JSON.parse(localStorage.getItem(key)) || fallback; } catch { return fallback; }
 }
@@ -536,7 +608,7 @@ async function playIndex(i) {
       toast("当前音源仅提供约 30 秒试听，正在自动寻找完整版...");
     }
     audio.src = proxy(r.url, (r.headers && r.headers.Referer) || "https://music.163.com/");
-    audio.play().catch(() => toast("点底部播放按钮开始播放"));
+    safePlay();
     loadLyric(song);
     // 试听片段主动找完整版；同时给所有歌曲找一次，提高长按整首播放成功率
     if (r.isTrial) findAlternatives(song, token, false);
@@ -631,7 +703,7 @@ function switchAltSource(index) {
   $("altBtn").textContent = altIndex === -1
     ? `换源 (${altSources.length})`
     : `原音源 (${altIndex + 1}/${altSources.length})`;
-  audio.play().catch(() => toast("点击播放按钮开始播放"));
+  safePlay();
   $("playBtn").textContent = "⏸";
 }
 $("altBtn").onclick = () => switchAltSource();
@@ -639,7 +711,7 @@ $("altReset").onclick = () => switchAltSource(-1);
 
 $("playBtn").onclick = () => {
   if (!audio.src) return toast("请先选择歌曲");
-  if (audio.paused) audio.play().catch(() => toast("播放失败，请重试"));
+  if (audio.paused) safePlay();
   else audio.pause();
 };
 $("prevBtn").onclick = () => playlist.length && playIndex((currentIndex - 1 + playlist.length) % playlist.length);
