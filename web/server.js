@@ -235,7 +235,8 @@ app.get("/api/search", async (req, res) => {
   const results = await Promise.all(
     targets.map(async (p) => {
       try {
-        const r = await withTimeout(p.instance.search(keyword, Number(page), type));
+        // 单源搜索 8s 超时：正常源 2s 内返回，失效源不必让用户等满 15s
+        const r = await withTimeout(p.instance.search(keyword, Number(page), type), 8000);
         const data = Array.isArray(r?.data) ? r.data : [];
         // 归一化为播放器需要的字段
         return {
@@ -427,6 +428,11 @@ function titleScore(candidate, title, artist) {
   if (!score) return 0;
   const na = String(artist || "").split(/[\/、,，]/)[0].toLowerCase();
   if (na && String(candidate.artist || "").toLowerCase().includes(na)) score += 20;
+  // 原唱完整版优先：伴奏/纯音乐/翻唱/live/现场 等派生版本降权，避免自动换源切到伴奏
+  const raw = String(candidate.title || "");
+  if (/伴奏|纯音乐|纯伴奏|inst\.?|翻唱|cover|live|现场|ktv|DJ|remix/i.test(raw)) score -= 45;
+  // 标题越接近原曲名越优先（"稻香" > "稻香 周杰伦 纯伴奏"）
+  if (nc.length > nt.length * 1.8) score -= 15;
   return score;
 }
 app.post("/api/url-alt", async (req, res) => {
@@ -936,6 +942,12 @@ app.get("/api/proxy", async (req, res) => {
     res.status(response.statusCode);
     for (const key of ["content-type", "content-length", "accept-ranges", "content-range"]) {
       if (response.headers[key]) res.setHeader(key, response.headers[key]);
+    }
+    // B站/猫耳等的音频是 DASH 分段流（.m4s），上游错误地标为 video/mp4。
+    // 浏览器 <audio> 对 video/mp4 的兼容性差，改写为 audio/mp4 让音频元素正确解码。
+    const isAudioM4s = /\.(m4s|m4a)(\?|$|%3F|%26)/i.test(target.pathname + target.search);
+    if (isAudioM4s && /video\/mp4|application\/octet-stream/i.test(String(response.headers["content-type"] || ""))) {
+      res.setHeader("Content-Type", "audio/mp4");
     }
     // 浏览器/CDN 缓存：封面图片可长缓存；音频签名 URL 有效期有限，短缓存即可
     const ctype = String(response.headers["content-type"] || "");

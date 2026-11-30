@@ -57,6 +57,11 @@ body {
 .source-name { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .source-count { font-size: 11px; color: #666; }
 .source-noplay { font-size: 11px; color: #6a6a74; opacity: .6; flex-shrink: 0; }
+.source-star { font-size: 10px; color: #ffb340; flex-shrink: 0; }
+.section-title { display: flex; align-items: center; gap: 6px; }
+.section-title > span { flex: 1; }
+.mini-btn { background: #33333c; color: #b8b8c0; border: 1px solid #404049; border-radius: 5px; font-size: 10px; padding: 3px 7px; cursor: pointer; }
+.mini-btn:hover { background: var(--primary); color: #fff; border-color: var(--primary); }
 .sidebar-footer { font-size: 11px; color: #5a5a63; padding: 16px 8px 0; border-top: 1px solid #2e2e36; margin-top: 16px; }
 .loading { color: var(--muted); padding: 14px; text-align: center; font-size: 13px; }
 

@@ -3,6 +3,9 @@ const audio = $("audio");
 let plugins = [];
 let enabledSources = new Set();
 let sourceStatus = loadJSON("mf_source_status", {}); // 音源实测状态：ok / fail / empty
+// 实测稳定的音源（2026-11）：首屏默认只启用这些，避免失效源拖慢搜索 15s。
+// 其余源仍可手动勾选尝试；搜索后 sourceStatus 会按实际结果更新。
+const PREFERRED_SOURCES = ["Z·网易云", "Z·哔哩哔哩", "好听轻音乐", "猫耳FM"];
 let playlist = [];
 let currentIndex = -1;
 let lrcLines = [];
@@ -13,6 +16,7 @@ let altIndex = -1;     // -1 = 当前原音源
 let originalSource = null;
 let playRetryDone = false;  // 当前歌曲是否因音频加载失败强制刷新过（防无限重试）
 let hlsInstance = null;     // m3u8 音源（如猫耳FM）的 HLS 实例
+let mseUrl = null;          // fMP4 音源（如B站）的 MediaSource blob URL
 let searchHistory = loadJSON("mf_history", []);
 let favorites = loadJSON("mf_favorites", []);
 const favKey = (s) => `${s.platform}::${s.id}`;
@@ -136,10 +140,18 @@ class ProxyHlsLoader extends (window.Hls ? Hls.DefaultConfig.loader : class {}) 
 }
 ProxyHlsLoader.referer = "https://www.missevan.com/";
 
-/** 统一设置音频源：m3u8 流用 hls.js 播放，其余走原生 audio */
+/** 统一设置音频源：m3u8 用 hls.js，fMP4(m4s) 用 MSE，其余走原生 audio */
 function setAudioSource(url, referer) {
   stopHls();
+  stopMse();
   const isM3U8 = /\.m3u8(\?|$|#)/i.test(url);
+  const isM4S = /\.m4s(\?|$|#)/i.test(url);
+  if (isM4S && window.MediaSource && MediaSource.isTypeSupported('audio/mp4; codecs="mp4a.40.2"')) {
+    // B站等 DASH 音频：用 MSE 拼接 fMP4，绕过 <audio src> 对分段 MP4 的兼容问题
+    // playFmp4 内部在数据就绪后自行调用 safePlay()
+    playFmp4(url, referer);
+    return true;
+  }
   if (isM3U8 && window.Hls) {
     if (Hls.isSupported()) {
       ProxyHlsLoader.referer = referer || "https://www.missevan.com/";
@@ -170,6 +182,39 @@ function stopHls() {
   if (hlsInstance) {
     try { hlsInstance.destroy(); } catch { /* ignore */ }
     hlsInstance = null;
+  }
+}
+
+/** 用 MediaSource 播放 fragmented MP4（B站 m4s 音频流） */
+async function playFmp4(url, referer) {
+  const ms = new MediaSource();
+  const objUrl = URL.createObjectURL(ms);
+  audio.src = objUrl;
+  mseUrl = objUrl;
+  ms.addEventListener("sourceopen", async () => {
+    try {
+      const sb = ms.addSourceBuffer('audio/mp4; codecs="mp4a.40.2"');
+      const resp = await fetch(proxy(url, referer));
+      if (!resp.ok) throw new Error("HTTP " + resp.status);
+      const buf = await resp.arrayBuffer();
+      sb.addEventListener("updateend", () => {
+        try { if (ms.readyState === "open") ms.endOfStream(); } catch { /* ignore */ }
+        safePlay(); // 数据就绪后再播放，避免空源 play() 报错
+      }, { once: true });
+      sb.appendBuffer(buf);
+    } catch (e) {
+      toast("fMP4 播放失败，尝试直接播放：" + e.message, "error");
+      stopMse();
+      audio.src = proxy(url, referer);
+      audio.play().catch(() => {});
+    }
+  }, { once: true });
+}
+
+function stopMse() {
+  if (mseUrl) {
+    try { URL.revokeObjectURL(mseUrl); } catch { /* ignore */ }
+    mseUrl = null;
   }
 }
 
@@ -277,7 +322,14 @@ async function init() {
     const r = await api("/api/plugins");
     plugins = r.plugins || [];
     const searchable = plugins.filter((p) => p.methods.includes("search"));
-    enabledSources = new Set(searchable.map((p) => p.name));
+    const hasChoice = loadJSON("mf_source_choice", null); // null=首次访问
+    if (hasChoice === null) {
+      // 首次访问：只启用实测稳定的源，避免全源搜索卡 15 秒
+      enabledSources = new Set(searchable.filter((p) => PREFERRED_SOURCES.includes(p.name)).map((p) => p.name));
+      if (!enabledSources.size) enabledSources = new Set(searchable.map((p) => p.name));
+    } else {
+      enabledSources = new Set(hasChoice);
+    }
     renderSources();
     fillToplistSources();
     fillRecommendSources();
@@ -291,14 +343,18 @@ async function init() {
 function renderSources() {
   const box = $("sourceList");
   const searchable = plugins.filter((p) => p.methods.includes("search"));
+  // 推荐源排前面
+  searchable.sort((a, b) => (PREFERRED_SOURCES.includes(b.name) ? 1 : 0) - (PREFERRED_SOURCES.includes(a.name) ? 1 : 0));
   box.innerHTML = searchable
     .map((p) => {
       const canPlay = p.methods.includes("getMediaSource");
+      const preferred = PREFERRED_SOURCES.includes(p.name);
       const st = sourceStatus[p.name];
       const stLabel = st === "ok" ? " · 实测有结果" : st === "fail" ? " · 实测失效" : st === "empty" ? " · 该关键词无结果" : "";
       const dotClass = st === "ok" ? " dot-ok" : st === "fail" ? " dot-fail" : st === "empty" ? " dot-empty" : "";
-      return `<div class="source-item ${enabledSources.has(p.name) ? "" : "off"}" data-name="${esc(p.name)}" title="${esc(p.name)} · ${canPlay ? "支持播放" : "仅搜索/歌词，无播放源"}${stLabel}">
+      return `<div class="source-item ${enabledSources.has(p.name) ? "" : "off"}" data-name="${esc(p.name)}" title="${esc(p.name)}${preferred ? " · 推荐（实测稳定）" : canPlay ? " · 支持播放" : " · 仅搜索/歌词，无播放源"}${stLabel}">
       <span class="source-dot${dotClass}"></span><span class="source-name">${esc(p.name)}</span>
+      ${preferred ? '<span class="source-star" title="实测稳定">★</span>' : ""}
       ${st === "fail" ? '<span class="source-noplay" title="实测失效">⚠</span>' : canPlay ? "" : '<span class="source-noplay" title="无播放能力">♪̸</span>'}
     </div>`;
     })
@@ -308,16 +364,26 @@ function renderSources() {
       const name = el.dataset.name;
       if (enabledSources.has(name)) enabledSources.delete(name);
       else enabledSources.add(name);
+      saveJSON("mf_source_choice", [...enabledSources]);
       el.classList.toggle("off");
       if (currentView === "search" && $("searchInput").value.trim()) doSearch();
     };
   });
   $("toggleAllSources").textContent = enabledSources.size === searchable.length ? "全不选" : "全选";
 }
+$("resetSources").onclick = () => {
+  const searchable = plugins.filter((p) => p.methods.includes("search"));
+  enabledSources = new Set(searchable.filter((p) => PREFERRED_SOURCES.includes(p.name)).map((p) => p.name));
+  saveJSON("mf_source_choice", [...enabledSources]);
+  renderSources();
+  toast("已切换到推荐音源（实测稳定）");
+  if (currentView === "search" && $("searchInput").value.trim()) doSearch();
+};
 $("toggleAllSources").onclick = () => {
   const searchable = plugins.filter((p) => p.methods.includes("search"));
   if (enabledSources.size === searchable.length) enabledSources.clear();
   else enabledSources = new Set(searchable.map((p) => p.name));
+  saveJSON("mf_source_choice", [...enabledSources]);
   renderSources();
   if (currentView === "search" && $("searchInput").value.trim()) doSearch();
 };
@@ -395,7 +461,7 @@ async function doSearch(fresh = false) {
   if (!kw) return toast("请输入关键词");
   $("searchHistory").classList.remove("show");
   addHistory(kw);
-  loading("正在搜索 " + kw + " ...");
+  loading(`正在搜索「${kw}」· ${enabledSources.size} 个音源...`);
   const sources = [...enabledSources].map(encodeURIComponent).join(",");
   try {
     const r = await api(`/api/search?keyword=${encodeURIComponent(kw)}&page=1&platform=${sources}`, undefined, { fresh });
@@ -681,8 +747,8 @@ async function playIndex(i) {
       toast("当前音源仅提供约 30 秒试听，正在自动寻找完整版...");
     }
     const referer = (r.headers && r.headers.Referer) || (/\.m3u8/i.test(r.url) ? "https://www.missevan.com/" : "https://music.163.com/");
-    setAudioSource(r.url, referer);
-    safePlay();
+    const deferredPlay = setAudioSource(r.url, referer); // MSE 源返回 true（内部自行播放）
+    if (!deferredPlay) safePlay();
     loadLyric(song);
     // 试听片段主动找完整版；同时给所有歌曲找一次，提高长按整首播放成功率
     if (r.isTrial) findAlternatives(song, token, false);
@@ -731,18 +797,24 @@ async function findAlternatives(song, token, forceOpen = false) {
       if (forceOpen) {
         // 当前音源失败：直接打开歌词面板并把候选推到用户面前
         $("trialPanel").style.display = "block";
-        $("trialBadge").textContent = "需要换源";
+        $("trialBadge").textContent = "已自动换源";
         $("trialBadge").style.display = "inline-block";
         openLyric();
       }
       $("altList").innerHTML = altSources
-        .map((c, i) => `<button class="alt-item" data-i="${i}"><span class="alt-item-platform">${esc(c.platform)}</span><span class="alt-item-title">${esc(c.song.title)}</span><span class="alt-item-artist">${esc(c.song.artist || "")}</span></button>`)
+        .map((c, i) => `<button class="alt-item${i === 0 ? " active" : ""}" data-i="${i}"><span class="alt-item-platform">${esc(c.platform)}</span><span class="alt-item-title">${esc(c.song.title)}</span><span class="alt-item-artist">${esc(c.song.artist || "")}</span></button>`)
         .join("");
       $("altReset").style.display = "block";
       $("altList").querySelectorAll(".alt-item").forEach((btn) => {
         btn.onclick = () => switchAltSource(Number(btn.dataset.i));
       });
-      toast(`找到 ${altSources.length} 个完整版候选，可在歌词面板中直接点选`);
+      if (forceOpen) {
+        // 自动切到第一个候选播放，用户无需手动点
+        toast(`当前音源失败，已自动切换到 ${altSources[0].platform}`);
+        switchAltSource(0);
+      } else {
+        toast(`找到 ${altSources.length} 个完整版候选，可在歌词面板中直接点选`);
+      }
     } else {
       $("trialPanelSub").textContent = "其他音源暂无完整版，该平台可能需要 VIP 才能听全曲。";
       toast("其他音源暂无完整版，该平台可能需 VIP 才可听全曲", "error");
@@ -762,15 +834,16 @@ function switchAltSource(index) {
   } else {
     altIndex = index;
   }
+  let deferred = false;
   if (altIndex === -1) {
     if (!originalSource) return;
-    setAudioSource(originalSource.url, originalSource.headers.Referer || "https://music.163.com/");
+    deferred = setAudioSource(originalSource.url, originalSource.headers.Referer || "https://music.163.com/");
     $("trackArtist").textContent = `${playlist[currentIndex]?.artist || ""} — ${playlist[currentIndex]?.platform || ""}（试听）`;
     toast("已切回原音源（试听片段）");
   } else {
     const c = altSources[altIndex];
     const ref = (c.headers && c.headers.Referer) || (/\.m3u8/i.test(c.url) ? "https://www.missevan.com/" : "https://www.bilibili.com/");
-    setAudioSource(c.url, ref);
+    deferred = setAudioSource(c.url, ref);
     $("trackArtist").textContent = `${c.song.artist || ""} — ${c.platform}（完整版）`;
     toast(`已切换：${c.platform} · ${c.song.title.slice(0, 20)}`);
   }
@@ -779,7 +852,7 @@ function switchAltSource(index) {
   $("altBtn").textContent = altIndex === -1
     ? `换源 (${altSources.length})`
     : `原音源 (${altIndex + 1}/${altSources.length})`;
-  safePlay();
+  if (!deferred) safePlay();
   $("playBtn").textContent = "⏸";
 }
 $("altBtn").onclick = () => switchAltSource();
@@ -799,9 +872,13 @@ audio.onloadedmetadata = () => updateTime();
 audio.ontimeupdate = () => { updateTime(); highlightLyric(audio.currentTime); };
 audio.onerror = () => {
   if (!audio.src || currentIndex < 0) return;
-  if (hlsInstance) return; // HLS 的错误由 hls.js 自己处理
+  if (hlsInstance || mseUrl) return; // HLS / MSE 的错误由各自模块处理
   if (playRetryDone) {
-    toast("音频加载失败，该音源可能已失效或需 VIP，试试「换源」", "error");
+    const plat = playlist[currentIndex]?.platform || "当前音源";
+    toast(`${plat} 无法播放，正在为你寻找其他音源...`, "error");
+    showPlayError(`${plat} 无法播放，正在自动换源`);
+    // 自动在其他音源找同一首歌，找到就直接播放（真兜底）
+    findAlternatives(playlist[currentIndex], playToken, true);
     return;
   }
   // 首次失败：极可能是缓存的签名 URL 过期，强制重新解析一次
@@ -816,8 +893,8 @@ audio.onerror = () => {
     body: JSON.stringify({ platform: song.platform, song, quality: $("quality").value }),
   }, { fresh: true }).then((r) => {
     if (currentIndex !== i || r.error || !r.url) return;
-    setAudioSource(r.url, (r.headers && r.headers.Referer) || "https://music.163.com/");
-    safePlay();
+    const deferred = setAudioSource(r.url, (r.headers && r.headers.Referer) || "https://music.163.com/");
+    if (!deferred) safePlay();
   }).catch(() => toast("重新解析失败，请点「换源」", "error"));
 };
 function updateTime() {
