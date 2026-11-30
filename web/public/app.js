@@ -1619,6 +1619,34 @@ function restoreNav() {
   }
 }
 
+/**
+ * 前端版本自检：与服务器比对资源 hash，不一致则强制刷新。
+ * 背景：Cloudflare 面板的 Cache Everything 规则会缓存 HTML，源站的
+ * Cache-Control / CDN-Cache-Control 都被忽略 —— 用户可能长时间加载到旧前端。
+ * /api/version 在 Cloudflare 侧是 DYNAMIC（永不缓存），用它做运行时兜底。
+ * 刷新用 cache-busting 查询参数，绕开 CDN 的旧缓存对象。
+ */
+async function checkFrontendVersion() {
+  const KEY = "mf_ver_checked";
+  // 同一会话只强制刷新一次，避免刷新后仍不匹配导致无限刷新循环
+  const alreadyChecked = sessionStorage.getItem(KEY);
+  try {
+    const res = await fetch("/api/version", { cache: "no-store" });
+    if (!res.ok) return;
+    const v = await res.json();
+    if (!v || !v.version) return;
+    const cur = `${window.__MF_VER__ || ""}`;
+    if (!cur) return; // 版本号没注入（如本地 file:// 打开）→ 跳过
+    if (cur === v.version) { sessionStorage.setItem(KEY, "1"); return; }
+    if (alreadyChecked === v.version) return; // 刷新过仍不一致 → 不再刷
+    sessionStorage.setItem(KEY, v.version);
+    const url = location.pathname + "?_r=" + Date.now() + location.hash;
+    location.replace(url);
+  } catch {
+    /* 网络异常：忽略，页面照常使用旧版本 */
+  }
+}
+
 init().then(() => {
   // URL hash 深链优先：带 #latest 打开的分享链接不能被本地 nav 状态覆盖掉
   // （否则 hash 会被 replaceState 静默改写，分享链接实际不可用）
@@ -1630,4 +1658,6 @@ init().then(() => {
   }
   // 无有效 hash 时才用持久化状态恢复
   if (getNav()) restoreNav();
+  // 启动后异步校验前端版本，不阻塞首屏
+  checkFrontendVersion();
 });

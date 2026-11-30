@@ -314,6 +314,52 @@ function clearApiCaches() {
 }
 
 /** 插件列表 */
+/**
+ * 前端版本校验端点。
+ * Cloudflare 面板上配置了 Cache Everything，会把 HTML 也缓存住，源站的
+ * Cache-Control / CDN-Cache-Control 全部被忽略 —— 用户可能长时间拿到旧前端。
+ * /api/* 路径在 Cloudflare 侧是 DYNAMIC（永不缓存），所以用这个接口做运行时校验：
+ * 前端启动时比对本地版本号与服务器版本号，不一致就强制刷新一次，
+ * 从根上摆脱「CDN 缓存旧前端」的问题。
+ */
+/**
+ * 静态资源「永不缓存」通道（走 /api/ 前缀，路径不带扩展名）。
+ * 实测 Cloudflare 的缓存规则只覆盖含扩展名的路径（*.js/*.css/HTML），
+ * 不含扩展名的 /api/xxx 一律是 DYNAMIC（永不缓存）。
+ * 所以版本自检脚本用 /api/ver 这种无扩展名路径，保证即便页面本身是旧版本，
+ * 注入的自检脚本也一定是最新的，能可靠发现问题并触发刷新。
+ */
+const NEVER_CACHED_FILES = { ver: "ver.js", app: "app.js", style: "style.css", hls: "hls.min.js" };
+app.get("/api/static/:file", (req, res) => {
+  // 只接受不带扩展名的 key：带扩展名的路径会命中 Cloudflare 的缓存规则，
+  // 那样就失去「永不缓存」的意义了。
+  const key = String(req.params.file || "");
+  const file = NEVER_CACHED_FILES[key];
+  if (!file) return res.status(404).send("not found");
+  const filePath = path.join(PUBLIC_DIR, file);
+  if (!filePath.startsWith(PUBLIC_DIR)) return res.status(403).send("forbidden");
+  try {
+    const buf = fs.readFileSync(filePath);
+    res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate");
+    res.setHeader("CDN-Cache-Control", "no-store");
+    res.setHeader("Pragma", "no-cache");
+    res.setHeader("Expires", "0");
+    res.type(file.endsWith(".css") ? "css" : "js").send(buf);
+  } catch {
+    res.status(404).send("not found");
+  }
+});
+
+app.get("/api/version", (req, res) => {
+  res.setHeader("Cache-Control", "no-store");
+  res.json({
+    version: contentVersion("app.js") + "-" + contentVersion("style.css"),
+    appJs: contentVersion("app.js"),
+    styleCss: contentVersion("style.css"),
+    buildAt: new Date().toISOString(),
+  });
+});
+
 app.get("/api/plugins", cachedList(LIST_TTL["/api/plugins"]), (req, res) => {
   res.json({
     plugins: plugins.map((p) => ({
@@ -1089,17 +1135,58 @@ function contentVersion(file) {
     return crypto.createHash("md5").update(fs.readFileSync(path.join(PUBLIC_DIR, file))).digest("hex").slice(0, 8);
   } catch { return "0"; }
 }
-app.get(["/", "/index.html"], (req, res) => {
+/**
+ * 渲染首页 HTML：注入资源版本号 + 把 JS/CSS 引用改到永不缓存的 /api/static/xxx。
+ */
+function renderIndexHtml() {
+  let html = fs.readFileSync(path.join(PUBLIC_DIR, "index.html"), "utf8");
+  // 关键：JS/CSS 引用改走 /api/static/xxx。
+  // 实测 Cloudflare 的缓存规则只覆盖非 /api/ 路径（/api/* 一律 DYNAMIC，永不缓存），
+  // 这样即使 HTML 被 CDN 缓存住，它引用的 app.js 也会每次回源拿最新文件 ——
+  // 用户拿到的旧 HTML 依然运行最新前端代码，从根上消除「CDN 钉死旧前端」。
+  // 注意：必须先替换路径再注入版本号，否则 app.js?v=xxx 不再匹配 app\.js 正则。
+  html = html.replace(/(["'])app\.js\1/g, (m, q) => `${q}/api/static/app${q}`);
+  html = html.replace(/(["'])hls\.min\.js\1/g, (m, q) => `${q}/api/static/hls${q}`);
+  html = html.replace(/(["'])style\.css\1/g, (m, q) => `${q}/api/static/style${q}`);
+  // 注入当前资源版本号：前端启动时与 /api/version 比对，
+  // 发现 CDN 缓存了旧 HTML 就自动刷新一次（绕过 CDN 旧缓存对象）。
+  const ver = `${contentVersion("app.js")}-${contentVersion("style.css")}`;
+  // ver.js 同样走 /api/static/ver（永不缓存）：
+  // 即使 HTML 是旧版本，注入的 ver.js 也一定是最新的，能可靠自检并触发刷新。
+  html = html.replace(
+    "</head>",
+    `<script>window.__MF_VER__=${JSON.stringify(ver)};</script>\n` +
+    `<script src="/api/static/ver"></script>\n</head>`,
+  );
+  return html;
+}
+
+// 真正的入口放在 /api/home：Cloudflare 对 /api/* 一律 DYNAMIC（永不缓存），
+// 所以首页 HTML 永远是最新的，不会被 CDN 钉死。
+app.get("/api/home", (req, res) => {
   try {
-    let html = fs.readFileSync(path.join(PUBLIC_DIR, "index.html"), "utf8");
-    html = html.replace(/(["'])((?:app|hls\.min)\.js|style\.css)\1/g, (m, q, file) => {
-      return `${q}${file}?v=${contentVersion(file)}${q}`;
-    });
-    res.setHeader("Cache-Control", "no-cache");
-    res.type("html").send(html);
+    res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate");
+    res.setHeader("CDN-Cache-Control", "no-store");
+    res.setHeader("Pragma", "no-cache");
+    res.setHeader("Expires", "0");
+    res.type("html").send(renderIndexHtml());
   } catch (e) {
     res.status(500).send("index.html 读取失败: " + e.message);
   }
+});
+
+// 根路径与 index.html：302 跳到 /api/home。
+// 旧版本这里的 HTML 被 CDN 缓存了很久（实测 age 超过 50 分钟仍 HIT），
+// 跳转让入口永远经由不缓存的 /api/home，绕过已存在的旧缓存对象。
+app.get(["/", "/index.html"], (req, res) => {
+  // Cloudflare 的 Cache Everything 规则忽略源站的 Cache-Control / CDN-Cache-Control
+  // （实测源站发 no-store，边缘仍 cf-cache-status: HIT）。
+  // Vary: * 是 Cloudflare 明确不缓存的信号之一，用它让边缘放弃缓存这个入口。
+  res.setHeader("Cache-Control", "no-store");
+  res.setHeader("CDN-Cache-Control", "no-store");
+  res.setHeader("Vary", "*");
+  res.setHeader("Set-Cookie", "mf_home=1; Path=/; Max-Age=0; SameSite=Lax");
+  res.redirect(302, "/api/home" + (req.originalUrl.includes("?") ? req.originalUrl.slice(req.originalUrl.indexOf("?")) : ""));
 });
 
 app.use(express.static(PUBLIC_DIR, {
