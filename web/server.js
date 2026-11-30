@@ -316,14 +316,20 @@ async function resolveMediaUrl(result) {
       data?.data?.backupUrls?.[0],
     ].filter((x) => typeof x === "string" && /^https?:\/\//.test(x));
     if (!candidates.length) return { ...result, resolveNote: "解析 API 未返回音频地址" };
-    const real = candidates[0];
-    const realHost = new URL(real).hostname;
-    if (isPrivateAddress(realHost) || !isAllowedProxyHost(realHost)) {
-      return { ...result, resolveNote: `真实音频域名 ${realHost} 不在白名单` };
+    // 逐个尝试候选：优先选白名单内、公网可达的真实地址，避免首个候选被拦截就放弃
+    let real = null, realHost = "", blocked = [];
+    for (const c of candidates) {
+      const host = new URL(c).hostname;
+      if (isPrivateAddress(host)) { blocked.push(host + "(内网)"); continue; }
+      if (!isAllowedProxyHost(host)) { blocked.push(host); continue; }
+      real = c; realHost = host; break;
+    }
+    if (!real) {
+      return { ...result, resolveNote: `真实音频域名均不在白名单: ${blocked.join(", ")}` };
     }
     // 合并 headers：优先保留解析 API 给的 Referer，但 B站 CDN 通常需要 bilibili Referer
     const headers = { ...(result.headers || {}) };
-    if (/bilivideo\.com|bilibili/.test(realHost) && !headers.Referer) {
+    if (/bilivideo\.|bilibili/.test(realHost) && !headers.Referer) {
       headers.Referer = "https://www.bilibili.com/";
     }
     return { ...result, url: real, headers, resolvedFromApi: true };
@@ -858,7 +864,7 @@ const PROXY_ALLOWED_HOSTS = new Set(
 const DEFAULT_PROXY_HOSTS = [
   // 音乐平台与 CDN
   "music.163.com", "126.net", "kugou.com", "kuwo.cn", "qq.com", "qpic.cn", "gtimg.cn",
-  "bilibili.com", "hdslb.com", "biliimg.com", "bilivideo.com", "missevan.com", "yinyuetai.com",
+  "bilibili.com", "hdslb.com", "biliimg.com", "bilivideo.com", "bilivideo.cn", "biliapi.net", "bilibili.cn", "missevan.com", "yinyuetai.com",
   "5sing.com", "htqyy.com", "gequbao.com", "shuyinfm.com", "lrcgc.com", "followlyrics.com",
   "kugou.com", "music.126.net", "suol.cc",
   "youtube.com", "ytimg.com", "googlevideo.com", "audiomack.com", "suno.ai", "udio.com",
@@ -964,10 +970,36 @@ app.get("/api/proxy", async (req, res) => {
 });
 
 // 静态资源：HTML 每次取最新（避免前端升级后 CDN 旧缓存），JS/CSS 带长缓存
-app.use(express.static(path.join(__dirname, "public"), {
+const PUBLIC_DIR = path.join(__dirname, "public");
+
+// 缓存穿透：给 HTML 里的 JS/CSS 引用注入「内容 hash」版本号（?v=xxxx）。
+// 这样前端文件一改动，URL 随之变化，浏览器与 Cloudflare CDN 都会自动取新版本，
+// 无需手动清缓存。文件未变时 hash 稳定，长缓存照常生效。
+function contentVersion(file) {
+  try {
+    return crypto.createHash("md5").update(fs.readFileSync(path.join(PUBLIC_DIR, file))).digest("hex").slice(0, 8);
+  } catch { return "0"; }
+}
+app.get(["/", "/index.html"], (req, res) => {
+  try {
+    let html = fs.readFileSync(path.join(PUBLIC_DIR, "index.html"), "utf8");
+    html = html.replace(/(["'])((?:app|hls\.min)\.js|style\.css)\1/g, (m, q, file) => {
+      return `${q}${file}?v=${contentVersion(file)}${q}`;
+    });
+    res.setHeader("Cache-Control", "no-cache");
+    res.type("html").send(html);
+  } catch (e) {
+    res.status(500).send("index.html 读取失败: " + e.message);
+  }
+});
+
+app.use(express.static(PUBLIC_DIR, {
   setHeaders(res, filePath) {
     if (/\.html$/.test(filePath)) res.setHeader("Cache-Control", "no-cache");
-    else if (/\.(js|css|png|jpg|svg|ico)$/.test(filePath)) res.setHeader("Cache-Control", "public, max-age=3600");
+    // JS/CSS 走 HTML 注入的内容 hash 版本号（?v=），URL 随内容变化 → 可长缓存
+    else if (/\.(js|css|png|jpg|svg|ico)$/.test(filePath)) {
+      res.setHeader("Cache-Control", "public, max-age=31536000, immutable");
+    }
   },
 }));
 

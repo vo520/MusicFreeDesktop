@@ -410,7 +410,10 @@ body { background: linear-gradient(180deg, #fdfdfd 0%, #f7f7f9 100%); }
   width: 10px; height: 10px; border-radius: 50%; background: var(--primary);
   box-shadow: 0 0 0 3px rgba(255,107,53,.2); opacity: 0; transition: opacity .12s;
 }
-.player-progress:hover .player-progress-fill::after { opacity: 1; }
+.player-progress:hover .player-progress-fill::after,
+.player-progress.seeking .player-progress-fill::after { opacity: 1; }
+.player-progress.seeking { height: 6px; }
+.player-progress.seeking .player-progress-fill { transition: none; }
 
 /* 试听/失败徽章更醒目 */
 .trial-badge { animation: badgeIn .2s ease; }
