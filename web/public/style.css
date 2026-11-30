@@ -50,7 +50,10 @@ body {
 .source-item:hover { background: #2b2b33; }
 .source-item.off { opacity: .42; }
 .source-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--primary); flex-shrink: 0; }
-.source-item.off .source-dot { background: #55555e; }
+.source-dot.dot-ok { background: #34c759; box-shadow: 0 0 0 2px rgba(52,199,89,.18); }
+.source-dot.dot-fail { background: #ff453a; box-shadow: 0 0 0 2px rgba(255,69,58,.15); }
+.source-dot.dot-empty { background: #8e8e93; }
+.source-item.off .source-dot { background: #55555e; box-shadow: none; }
 .source-name { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .source-count { font-size: 11px; color: #666; }
 .source-noplay { font-size: 11px; color: #6a6a74; opacity: .6; flex-shrink: 0; }
@@ -137,6 +140,10 @@ body {
   padding: 2px 8px; border-radius: 20px; font-weight: 600;
 }
 .source-error { color: #c33; font-size: 12px; font-weight: 400; }
+.source-group-failed { opacity: .72; padding: 10px 14px; background: #fafafa; border-radius: 8px; border: 1px dashed var(--border); margin-bottom: 10px; }
+.source-group-failed .source-group-header { margin-bottom: 0; font-size: 13px; }
+.source-state-badge { background: #ffeceb; color: #c0392b; font-size: 10px; font-weight: 600; padding: 2px 6px; border-radius: 4px; margin-left: 4px; vertical-align: middle; }
+.muted-note { color: #a04a20; opacity: .75; font-weight: 400; }
 .song-list { display: flex; flex-direction: column; gap: 2px; }
 .song-row {
   display: flex; align-items: center; gap: 12px; padding: 9px 12px;
