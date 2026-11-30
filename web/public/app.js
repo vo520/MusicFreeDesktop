@@ -98,7 +98,12 @@ if ($("playGateBtn")) {
 }
 
 function loadJSON(key, fallback) {
-  try { return JSON.parse(localStorage.getItem(key)) || fallback; } catch { return fallback; }
+  // 不能用 `|| fallback`：会把 false / 0 / "" 这些合法值误判为缺失
+  // （mf_auto_sources=false、volume=0 曾被吞掉，刷新后强制复原）
+  try {
+    const raw = localStorage.getItem(key);
+    return raw === null ? fallback : JSON.parse(raw);
+  } catch { return fallback; }
 }
 function saveJSON(key, value) {
   try { localStorage.setItem(key, JSON.stringify(value)); } catch { /* 隐私模式忽略 */ }
@@ -229,16 +234,23 @@ function setAudioSource(url, referer) {
       // m3u8 与分片都经自定义 loader 走代理，保证同源、带 Referer、可缓存
       hls.loadSource(proxy(url, referer));
       hls.attachMedia(audio);
-      hls.on(Hls.Events.MANIFEST_PARSED, () => audio.play().catch(() => {}));
+      const myToken = playToken; // 旧实例的延迟事件不得污染切歌后的新实例
+      hls.on(Hls.Events.MANIFEST_PARSED, () => {
+        if (myToken !== playToken) return;
+        safePlay(); // 统一走 safePlay（含解锁逻辑），避免与 playIndex 的 safePlay 重复触发
+      });
       hls.on(Hls.Events.ERROR, (_evt, data) => {
+        if (myToken !== playToken) return;
         if (data.fatal) {
           hls.destroy();
-          hlsInstance = null;
+          if (hlsInstance === hls) hlsInstance = null; // 只清自己，避免误清新实例
           toast("HLS 音源加载失败：" + (data.details || "未知错误"), "error");
+          showPlayError("HLS 音源加载失败，正在自动换源");
+          findAlternatives(playlist[currentIndex], playToken, true); // 与其它播放路径一致的兜底
         }
       });
       hlsInstance = hls;
-      return;
+      return; // 由 MANIFEST_PARSED 触发播放，playIndex 不再重复 safePlay
     }
     if (audio.canPlayType("application/vnd.apple.mpegurl")) {
       audio.src = url; // Safari 原生支持 m3u8
@@ -481,8 +493,12 @@ function markSourceFail(platform) {
   const fails = loadJSON("mf_source_fails", {});
   fails[platform] = (fails[platform] || 0) + 1;
   saveJSON("mf_source_fails", fails);
-  sourceStatus[platform] = "fail";
-  saveJSON("mf_source_status", sourceStatus);
+  // 累计 3 次才判定失效：首次失败就写 fail 会让 autoPickSources 立即剔除该源，
+  // 3 次容错形同虚设（VIP/下架/网络抖动都可能让单曲失败）。
+  if (fails[platform] >= 3) {
+    sourceStatus[platform] = "fail";
+    saveJSON("mf_source_status", sourceStatus);
+  }
   if (autoSourceMode && fails[platform] >= 3) {
     enabledSources.delete(platform);
     saveJSON("mf_source_choice", [...enabledSources]);
@@ -725,7 +741,7 @@ async function doSearch(fresh = false) {
     $("content").innerHTML = `<div class="error-state"><div>搜索失败</div><div class="empty-hint">${esc(e.message)}</div><button class="retry-btn" onclick="doSearch(true)">重试</button></div>`;
   }
 }
-$("searchBtn").onclick = doSearch;
+$("searchBtn").onclick = () => doSearch(); // 不能直接绑定：事件对象会被当成 fresh 参数，导致每次都绕过缓存
 $("searchInput").onkeydown = (e) => { if (e.key === "Enter") doSearch(); };
 
 function songRow(s, i) {
@@ -887,15 +903,15 @@ async function loadToplists(fresh = false) {
   const filter = $("toplistSource").value;
     const sources = filter ? allToplistData.filter((s) => s.platform === filter) : allToplistData;
     if (!sources.length) return empty("📊", "暂无榜单数据", "该音源榜单接口可能失效");
-    const total = sources.reduce((n, s) => n + s.total, 0);
-    const usable = sources.reduce((n, s) => n + (s.usable || 0), 0);
+    const total = sources.reduce((n, s) => n + (Number(s.total) || 0), 0);
+    const usable = sources.reduce((n, s) => n + (Number(s.usable) || 0), 0);
     const icons = ["🔥", "🎵", "🌟", "📈", "🌏", "🇨🇳", "🎧", "💿"];
     const refs = [];
     let gi = 0;
     $("content").innerHTML = `<div class="toplist-summary">共 <b>${total}</b> 个榜单 · ${sources.length} 个音源 · <span class="usable-count">${usable} 个可播放</span></div>` +
       sources.map((s) => {
-        const groupsHtml = s.groups.map((g) => {
-          const cards = g.sheets.map((t) => {
+        const groupsHtml = (s.groups || []).map((g) => {
+          const cards = (g.sheets || []).map((t) => {
             const ref = { platform: s.platform, sheet: t };
             const idx = gi++;
             refs[idx] = ref;
@@ -951,6 +967,7 @@ async function playIndex(i) {
   $("trackArtist").textContent = `${song.artist} — ${song.platform}`;
   $("trackArt").src = song.artwork ? proxy(song.artwork) : "";
   $("trackArt").classList.remove("art-error");
+  $("trialBadge").textContent = "试听片段"; // 恢复默认文案，避免沿用上一首的「播放失败/已自动换源」
   $("trialBadge").style.display = "none";
   $("altBtn").style.display = "none";
   $("trialPanel").style.display = "none";
@@ -958,6 +975,8 @@ async function playIndex(i) {
   $("altReset").style.display = "none";
   altSources = [];
   altIndex = -1;
+  originalSource = null; // 切歌必须清空，否则换源「切回原音源」会播放上一首的音频
+  stopMse();             // 释放上一首的 blob URL，并清除 msePending（否则 onerror 换源安全网永久失效）
   $("lyricSong").textContent = song.title;
   document.querySelectorAll(".song-row").forEach((r, idx) => r.classList.toggle("playing", idx === i));
   updateFavBtn();
@@ -996,7 +1015,7 @@ async function playIndex(i) {
     const referer = (r.headers && r.headers.Referer) || (/\.m3u8/i.test(r.url) ? "https://www.missevan.com/" : "https://music.163.com/");
     const deferredPlay = setAudioSource(r.url, referer); // MSE 源返回 true（内部自行播放）
     if (!deferredPlay) safePlay();
-    loadLyric(song);
+    loadLyric(song, token);
     // 试听片段主动找完整版；同时给所有歌曲找一次，提高长按整首播放成功率
     if (r.isTrial) findAlternatives(song, token, false);
   } catch (e) {
@@ -1020,14 +1039,20 @@ function showPlayError(msg) {
   toast(msg, "error");
   const badge = $("trialBadge");
   if (badge) {
+    const token = playToken; // 4 秒内切歌则放弃隐藏，避免误隐藏新歌的徽标
     badge.textContent = "播放失败";
     badge.style.display = "inline-block";
-    setTimeout(() => { if ($("trialBadge") && !$("trialBadge").dataset.sticky) badge.style.display = "none"; }, 4000);
+    setTimeout(() => {
+      if (token !== playToken) return;
+      const b = $("trialBadge");
+      if (b && !b.dataset.sticky) b.style.display = "none";
+    }, 4000);
   }
 }
 
 /** 试听片段或播放失败时，异步搜索其他音源的完整版。forceOpen=true 时自动打开换源面板 */
 async function findAlternatives(song, token, forceOpen = false) {
+  if (!song) return; // playlist 被替换后旧索引可能已越界，避免访问 song.title 抛错
   try {
     // 换源候选带 10 分钟本地缓存：同一首歌重试不再反复扫全部音源
     const r = await api("/api/url-alt", {
@@ -1196,7 +1221,7 @@ $("volume").value = audio.volume;
 $("quality").onchange = () => { if (currentIndex >= 0) playIndex(currentIndex); };
 
 // ── 歌词 ───────────────────────────────────────────────
-async function loadLyric(song) {
+async function loadLyric(song, token) {
   $("lyricContent").innerHTML = `<div class="loading-state"><div class="spinner"></div><div>加载歌词...</div></div>`;
   try {
     const r = await api("/api/lyric", {
@@ -1204,13 +1229,16 @@ async function loadLyric(song) {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ platform: song.platform, song }),
     });
+    if (token !== undefined && token !== playToken) return; // 快切歌时丢弃旧歌词
     parseLyric(r.lyric || "");
   } catch {
+    if (token !== undefined && token !== playToken) return;
     $("lyricContent").innerHTML = `<div class="loading">暂无歌词</div>`;
   }
 }
 function parseLyric(text) {
   lrcLines = [];
+  lastLyric = -1; // 新歌歌词行已重建，强制重新计算高亮，避免沿用上一首的索引而漏高亮
   const regex = /\[(\d{2}):(\d{2}(?:\.\d+)?)\](.*)/g;
   let m;
   while ((m = regex.exec(text)) !== null) {

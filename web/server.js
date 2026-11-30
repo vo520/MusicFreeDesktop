@@ -89,18 +89,24 @@ function loadStorage() {
   }
   return storageCache;
 }
+// 原子写入：先写临时文件再 rename，避免写入中断导致 JSON 损坏、下次加载静默丢失全部数据
+function saveStorage(s) {
+  fs.mkdirSync(path.dirname(storageFile), { recursive: true });
+  const tmp = storageFile + ".tmp";
+  fs.writeFileSync(tmp, JSON.stringify(s));
+  fs.renameSync(tmp, storageFile);
+}
 const pluginStorage = {
   getItem: async (key) => loadStorage()[key],
   setItem: async (key, value) => {
     const s = loadStorage();
     s[key] = typeof value === "string" ? value : JSON.stringify(value);
-    fs.mkdirSync(path.dirname(storageFile), { recursive: true });
-    fs.writeFileSync(storageFile, JSON.stringify(s));
+    saveStorage(s);
   },
   removeItem: async (key) => {
     const s = loadStorage();
     delete s[key];
-    fs.writeFileSync(storageFile, JSON.stringify(s));
+    saveStorage(s); // 补齐 mkdir：全新安装下 data/ 尚不存在时 removeItem 曾抛 ENOENT
   },
 };
 packages["musicfree/storage"] = pluginStorage;
@@ -154,11 +160,19 @@ function loadAllPlugins() {
   console.log(`已加载 ${plugins.length} 个插件:`, plugins.map((p) => p.name).join(", "));
 }
 loadAllPlugins();
-// 插件文件变化时热重载
-fs.watch(PLUGIN_DIR, () => {
-  clearTimeout(loadAllPlugins._t);
-  loadAllPlugins._t = setTimeout(loadAllPlugins, 500);
-});
+// 插件文件变化时热重载。注意 fs.watch 对不存在的目录会同步抛 ENOENT，
+// 若插件目录未安装（如首次部署/非 macOS 未设环境变量）不能让整个服务启动失败。
+try {
+  fs.watch(PLUGIN_DIR, () => {
+    clearTimeout(loadAllPlugins._t);
+    loadAllPlugins._t = setTimeout(() => {
+      loadAllPlugins();
+      clearApiCaches(); // 插件变更使旧结果缓存失效，避免最长 30 分钟仍返回旧插件行为
+    }, 500);
+  });
+} catch (e) {
+  console.warn(`插件目录无法监听（${PLUGIN_DIR}）：${e.message}。服务仍将启动，但插件变更需重启生效。`);
+}
 
 const app = express();
 app.disable("x-powered-by");
@@ -197,11 +211,13 @@ app.use((req, res, next) => {
   next();
 });
 
-const withTimeout = (promise, ms = 15000) =>
-  Promise.race([
+const withTimeout = (promise, ms = 15000) => {
+  let timer;
+  return Promise.race([
     promise,
-    new Promise((_, reject) => setTimeout(() => reject(new Error("超时")), ms)),
-  ]);
+    new Promise((_, reject) => { timer = setTimeout(() => reject(new Error("超时")), ms); }),
+  ]).finally(() => clearTimeout(timer)); // 主 Promise 先完成时清掉悬挂定时器，避免高并发下堆积
+};
 
 // 列表类 GET 接口：CDN/浏览器可缓存；播放地址/换源等动态接口不缓存
 app.use((req, res, next) => {
@@ -233,7 +249,9 @@ function cachedList(ttl) {
   return (req, res, next) => {
     const q = { ...req.query };
     delete q._t; // fresh 的时间戳不参与缓存 key
-    const key = req.path + "?" + JSON.stringify(q);
+    // 键名排序：?a=1&b=2 与 ?b=2&a=1 应命中同一缓存
+    const stable = Object.keys(q).sort().map((k) => k + "=" + JSON.stringify(q[k])).join("&");
+    const key = req.path + "?" + stable;
     const force = req.query._t !== undefined;
     const hit = listCache.get(key);
     const now = Date.now();
@@ -259,6 +277,8 @@ function cachedList(ttl) {
           r.resume();
           r.on("end", () => listRefreshing.delete(key));
         });
+        // 自请求若挂起（如音源无响应），必须超时释放刷新标记，否则缓存永久陈旧
+        bg.setTimeout(20000, () => { bg.destroy(); listRefreshing.delete(key); });
         bg.on("error", () => listRefreshing.delete(key));
       }
       returningCache = true;
@@ -267,6 +287,12 @@ function cachedList(ttl) {
     if (listCache.size > 800) listCache.clear(); // 防止公网滥用导致内存无限增长
     next();
   };
+}
+
+// 插件变更时清空所有派生缓存，避免旧插件行为被缓存最长 30 分钟。
+// 用函数声明提升，fs.watch 回调在模块初始化完成后才可能触发，届时各 Map 均已定义。
+function clearApiCaches() {
+  [listCache, altCache, sheetCache, topListProbe].forEach((m) => { try { m.clear(); } catch { /* ignore */ } });
 }
 
 /** 插件列表 */
@@ -323,8 +349,9 @@ app.get("/api/search", cachedList(LIST_TTL["/api/search"]), async (req, res) => 
  * 抓取 URL 文本（最多 limit 字节），用于探测「二次解析 API」。
  * 只放行白名单域名 + 拦截内网，语义与代理一致，避免引入 SSRF。
  */
-function fetchText(targetUrl, limit = 512 * 1024) {
+function fetchText(targetUrl, limit = 512 * 1024, redirects = 5) {
   return new Promise((resolve) => {
+    if (redirects <= 0) return resolve(null); // 防止自环/互环重定向无限占用 socket
     let u;
     try { u = new URL(targetUrl); } catch { return resolve(null); }
     if (!/^https?:$/.test(u.protocol) || isPrivateAddress(u.hostname) || !isAllowedProxyHost(u.hostname)) {
@@ -337,7 +364,7 @@ function fetchText(targetUrl, limit = 512 * 1024) {
         let next;
         try { next = new URL(r.headers.location, u); } catch { return resolve(null); }
         if (isPrivateAddress(next.hostname) || !isAllowedProxyHost(next.hostname)) return resolve(null);
-        return resolve(fetchText(next.href, limit));
+        return resolve(fetchText(next.href, limit, redirects - 1));
       }
       let buf = "";
       r.setEncoding("utf8");
@@ -404,10 +431,12 @@ function probeAudioSize(targetUrl, headers = {}) {
     if (!/^https?:$/.test(target.protocol) || isPrivateAddress(target.hostname) || !isAllowedProxyHost(target.hostname)) {
       return resolve(null);
     }
-    const mod = target.protocol === "https:" ? https : http;
     const done = (size) => resolve(size || null);
     const fetchSize = (urlObj, redirects, useRange) =>
       new Promise((r) => {
+        // 必须按当前 URL 选协议模块：跨 http/https 重定向时沿用初始 mod 会同步抛
+        // ERR_INVALID_PROTOCOL，且 rejection 未被捕获会让 /api/url 永久挂起。
+        const mod = urlObj.protocol === "https:" ? https : http;
         const reqHeaders = { ...headers, "User-Agent": headers["User-Agent"] || "Mozilla/5.0" };
         if (useRange) reqHeaders.Range = "bytes=0-0";
         const req = mod.request(urlObj, { method: useRange ? "GET" : "HEAD", headers: reqHeaders }, (response) => {
@@ -434,7 +463,11 @@ function probeAudioSize(targetUrl, headers = {}) {
         req.on("error", () => r(null));
         req.end();
       });
-    fetchSize(target, 3, false).then((size) => (size ? size : fetchSize(target, 3, true))).then(done);
+    // catch 兜底：任何异常都必须 resolve，否则外层 await probeAudioSize 永久挂起
+    fetchSize(target, 3, false)
+      .then((size) => (size ? size : fetchSize(target, 3, true)))
+      .then(done)
+      .catch(() => resolve(null));
   });
 }
 
@@ -584,7 +617,11 @@ app.post("/api/lyric", async (req, res) => {
               if (r.statusCode >= 300 && r.statusCode < 400 && r.headers.location) { r.resume(); return reject(new Error("歌词重定向")); }
               let buf = "";
               r.setEncoding("utf8");
-              r.on("data", (c) => (buf += c));
+              r.on("data", (c) => {
+                buf += c;
+                // 歌词正常仅几十 KB，限制 1MB 防止恶意/异常大响应耗尽内存
+                if (buf.length > 1024 * 1024) { lr.destroy(); resolve(buf.slice(0, 1024 * 1024)); }
+              });
               r.on("end", () => resolve(buf));
             });
             lr.setTimeout(10000, () => lr.destroy(new Error("歌词抓取超时")));
@@ -756,7 +793,8 @@ function extractSongs(r) {
 /** 榜单可用性探测缓存（5 分钟），避免前端点到失效榜单 */
 const topListProbe = new Map();
 function probeTopList(platform, sheet) {
-  const key = `${platform}::${sheet.id}`;
+  // 部分插件榜单只有 _topId 没有 id；都用 id 会让它们统一变成 ::undefined 互相污染探测结果
+  const key = `${platform}::${sheet.id ?? sheet._topId}`;
   const cached = topListProbe.get(key);
   if (cached && Date.now() - cached.ts < 5 * 60 * 1000) return Promise.resolve(cached);
   const plugin = plugins.find((p) => p.name === platform);
@@ -956,7 +994,10 @@ app.get("/api/proxy", async (req, res) => {
   const raw = req.originalUrl.split("?")[1] || "";
   const getParam = (key) => {
     const m = raw.match(new RegExp("(?:^|&)" + key + "=([^&]*)"));
-    return m ? decodeURIComponent(m[1]) : undefined;
+    if (!m) return undefined;
+    // 畸形百分号编码（如 %ZZ）会让 decodeURIComponent 抛 URIError；
+    // 在 async handler 顶层抛出会被全局吞掉、客户端永远收不到响应。
+    try { return decodeURIComponent(m[1]); } catch { return undefined; }
   };
   let target;
   try {
