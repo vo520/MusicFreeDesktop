@@ -21,9 +21,28 @@ let hlsInstance = null;     // m3u8 音源（如猫耳FM）的 HLS 实例
 let mseUrl = null;          // fMP4 音源（如B站）的 MediaSource blob URL
 let msePending = false;     // MSE 正在异步加载中：此时 audio.onerror 不得触发 setAudioSource 重解析
                             // （setAudioSource 会 stopMse 移除 SourceBuffer，令进行中的 appendBuffer 抛错）
+let mseReady = false;       // MSE 数据已 append 完成：此后播放期错误应交回 onerror 自动换源
+let searchSeq = 0;          // 搜索请求序号：旧响应不得覆盖新关键词结果
+let listSeq = 0;            // 列表加载序号：快切视图后旧响应不得覆盖新页面
 let searchHistory = loadJSON("mf_history", []);
 let favorites = loadJSON("mf_favorites", []);
 const favKey = (s) => `${s.platform}::${s.id}`;
+
+/** 统一切换当前歌曲列表：playlist 必须与界面展示的 __songs 同步，否则"下一首"会播放上一个视图的歌 */
+function setCurrentList(songs) {
+  const prev = playlist[currentIndex];
+  playlist = Array.isArray(songs) ? songs : [];
+  window.__songs = playlist;
+  if (prev) {
+    const idx = playlist.findIndex((s) => String(s.id) === String(prev.id) && s.platform === prev.platform);
+    currentIndex = idx; // 当前歌不在新列表时置 -1，下次点"下一首"从新列表第 1 首开始
+  } else {
+    currentIndex = -1;
+  }
+}
+/** 视图内异步加载的过期校验：切了视图或有更新的请求发出后，旧响应一律丢弃 */
+function viewToken() { return { view: currentView, seq: ++listSeq }; }
+function isViewStale(t) { return t.view !== currentView || t.seq !== listSeq; }
 
 // ── 自动播放解锁：必须在用户手势中同步执行 ─────────────────
 // 浏览器（尤其 Safari/Chrome）只允许在用户手势上下文中调用 play()。
@@ -250,7 +269,7 @@ function setAudioSource(url, referer) {
         }
       });
       hlsInstance = hls;
-      return; // 由 MANIFEST_PARSED 触发播放，playIndex 不再重复 safePlay
+      return true; // 由 MANIFEST_PARSED 触发播放；返回 true 让调用方跳过外层 safePlay，避免重复 play()
     }
     if (audio.canPlayType("application/vnd.apple.mpegurl")) {
       audio.src = url; // Safari 原生支持 m3u8
@@ -270,6 +289,7 @@ function stopHls() {
 /** 用 MediaSource 播放 fragmented MP4（B站 m4s 音频流） */
 async function playFmp4(url, referer) {
   const token = playToken; // 捕获发起时的播放令牌：切歌/换源后丢弃过期回调，避免污染新歌
+  mseReady = false;
   const ms = new MediaSource();
   const objUrl = URL.createObjectURL(ms);
   audio.src = objUrl;
@@ -297,8 +317,9 @@ async function playFmp4(url, referer) {
       sb.addEventListener("updateend", () => {
         settled = true;
         clearTimeout(timeout);
-        clearPending(); // 数据已 append 完成，解除 onerror 屏蔽
+        clearPending(); // 数据已 append 完成，解除加载期 onerror 屏蔽
         if (token !== playToken) return;
+        mseReady = true; // 装载完成：此后播放期错误必须交回 onerror 自动换源，不能永久屏蔽
         try { if (ms.readyState === "open") ms.endOfStream(); } catch { /* ignore */ }
         safePlay(); // 数据就绪后再播放，避免空源 play() 报错
       }, { once: true });
@@ -346,6 +367,7 @@ function degradeBiliToNormal(url, referer, reason) {
 
 function stopMse() {
   msePending = false; // 切歌/换源/降级：一律解除 MSE 加载态
+  mseReady = false;
   if (mseUrl) {
     try { URL.revokeObjectURL(mseUrl); } catch { /* ignore */ }
     mseUrl = null;
@@ -389,7 +411,7 @@ function cacheRead(url, options) {
     const raw = localStorage.getItem(CACHE_PREFIX + cacheKey(url, options));
     if (!raw) return null;
     const item = JSON.parse(raw);
-    if (Date.now() - item.t > ttl) {
+    if (!Number.isFinite(item?.t) || Date.now() - item.t > ttl) {
       localStorage.removeItem(CACHE_PREFIX + cacheKey(url, options));
       return null;
     }
@@ -694,6 +716,7 @@ $("menuBtn").onclick = () => $("sidebar").classList.toggle("open");
 
 // ── 搜索 ───────────────────────────────────────────────
 async function doSearch(fresh = false) {
+  const seq = ++searchSeq; // 并发搜索时只让最后一次的结果落盘
   const kw = $("searchInput").value.trim();
   if (!kw) return toast("请输入关键词");
   $("searchHistory").classList.remove("show");
@@ -703,6 +726,7 @@ async function doSearch(fresh = false) {
   const sources = [...enabledSources].map(encodeURIComponent).join(",");
   try {
     const r = await api(`/api/search?keyword=${encodeURIComponent(kw)}&page=1&platform=${sources}`, undefined, { fresh });
+    if (seq !== searchSeq) return;
     const groups = r.data || [];
     // 记录各音源本次搜索状态：ok / fail / empty，用于左侧音源列表标记 + 结果分组提示
     const reqSources = new Set([...enabledSources, ...groups.map((g) => g.platform)]);
@@ -711,7 +735,9 @@ async function doSearch(fresh = false) {
     reqSources.forEach((name) => {
       const g = groups.find((x) => x.platform === name);
       const hasData = g && g.data.length > 0;
-      sourceStatus[name] = !g ? "empty" : (g.error && !hasData) ? "fail" : hasData ? "ok" : "empty";
+      sourceStatus[name] = !g || !hasData ? "empty" : "ok";
+      // 单次搜索错误不等于音源失效：交给 markSourceFail 累计 3 次才剔除，避免瞬时抖动永久误杀
+      if (g && g.error && !hasData) markSourceFail(name);
       // 搜索有结果说明音源可用：清零历史播放失败计数，解除此前的误剔除
       if (hasData && failCounts[name]) { delete failCounts[name]; failChanged = true; }
     });
@@ -735,9 +761,10 @@ async function doSearch(fresh = false) {
           <div class="song-list">${g.data.map((s) => songRow(s, idx++)).join("")}</div>
         </div>`;
       }).join("");
-    window.__songs = groups.flatMap((g) => g.data || []);
+    setCurrentList(groups.flatMap((g) => g.data || []));
     bindSongRows();
   } catch (e) {
+    if (seq !== searchSeq) return;
     $("content").innerHTML = `<div class="error-state"><div>搜索失败</div><div class="empty-hint">${esc(e.message)}</div><button class="retry-btn" onclick="doSearch(true)">重试</button></div>`;
   }
 }
@@ -797,12 +824,14 @@ $("favBtn").onclick = () => { if (playlist[currentIndex]) toggleFavorite(playlis
 
 // ── 推荐歌单 ───────────────────────────────────────────
 async function loadRecommendTags(fresh = false) {
+  const vt = viewToken();
   const platform = $("recommendSource").value;
   if (!platform) return empty("✨", "暂无推荐音源", "当前音源不支持推荐歌单");
   saveNav({ view: "recommend", sub: { type: "recommendHome", platform } });
   loading("加载推荐分类...");
   try {
     const r = await api(`/api/recommend-tags?platform=${encodeURIComponent(platform)}`, undefined, { fresh });
+    if (isViewStale(vt)) return;
     const entry = (r.data || []).find((e) => e.platform === platform);
     const groups = entry?.groups || [];
     if (!groups.length) return empty("✨", "该音源暂无推荐歌单", entry?.error || "试试其它音源");
@@ -815,16 +844,19 @@ async function loadRecommendTags(fresh = false) {
       chip.onclick = () => loadRecommendSheets(groups[+chip.dataset.g].data[+chip.dataset.t]);
     });
   } catch (e) {
+    if (isViewStale(vt)) return;
     $("content").innerHTML = `<div class="error-state"><div>加载失败</div><div class="empty-hint">${esc(e.message)}</div><button class="retry-btn" onclick="loadRecommendTags(true)">重试</button></div>`;
   }
 }
 
 async function loadRecommendSheets(tag) {
+  const vt = viewToken();
   const platform = $("recommendSource").value;
   saveNav({ view: "recommend", sub: { type: "recommendSheets", tag, platform } });
   loading(`加载「${tag.title}」歌单...`);
   try {
     const r = await api(`/api/recommend-sheets?platform=${encodeURIComponent(platform)}&tag=${encodeURIComponent(JSON.stringify(tag))}&page=1`);
+    if (isViewStale(vt)) return;
     const sheets = r.data || [];
     if (!sheets.length) return empty("📭", "暂无歌单", r.error || "换个分类试试");
     $("content").innerHTML = `<div class="back-bar"><button class="text-btn" onclick="loadRecommendTags()">← 返回分类</button></div>
@@ -838,34 +870,37 @@ async function loadRecommendSheets(tag) {
       card.onclick = () => loadSheetSongs(sheets[+card.dataset.i]);
     });
   } catch (e) {
-    toast("加载歌单失败：" + e.message, "error");
+    if (!isViewStale(vt)) toast("加载歌单失败：" + e.message, "error");
   }
 }
 
 async function loadSheetSongs(sheet) {
+  const vt = viewToken();
   const platform = $("recommendSource").value;
   saveNav({ view: "recommend", sub: { type: "sheetSongs", sheet, platform } });
   loading("加载歌单歌曲...");
   try {
     const r = await api(`/api/sheet?platform=${encodeURIComponent(platform)}&id=${encodeURIComponent(sheet.id)}&sheet=${encodeURIComponent(JSON.stringify(sheet))}&page=1`);
+    if (isViewStale(vt)) return;
     const songs = r.data || [];
     if (!songs.length) return empty("📭", "歌单暂无歌曲", "换个歌单试试");
-    playlist = songs;
+    setCurrentList(songs);
     $("content").innerHTML = `<div class="back-bar"><button class="text-btn" onclick="loadRecommendTags()">← 返回推荐</button></div>
       <div class="source-group"><div class="source-group-header"><span>${esc(sheet.title)}</span><span class="source-badge">${songs.length} 首</span></div>
       <div class="song-list">${songs.map((s, i) => songRow(s, i)).join("")}</div></div>`;
-    window.__songs = songs;
     bindSongRows();
   } catch (e) {
-    toast("加载失败：" + e.message, "error");
+    if (!isViewStale(vt)) toast("加载失败：" + e.message, "error");
   }
 }
 
 // ── 最新歌曲 ───────────────────────────────────────────
 async function loadLatest(fresh = false) {
+  const vt = viewToken();
   loading("加载最新歌曲...");
   try {
     const r = await api("/api/latest", undefined, { fresh });
+    if (isViewStale(vt)) return;
     const groups = r.data || [];
     if (!groups.length) return empty("🆕", "暂无最新歌曲", "音源榜单接口可能失效");
     let idx = 0;
@@ -874,9 +909,10 @@ async function loadLatest(fresh = false) {
       const rows = g.data.map((s) => { const i = idx++; flat.push(s); return songRow(s, i); }).join("");
       return `<div class="source-group"><div class="source-group-header"><span>${esc(g.platform)} · ${esc(g.listTitle)}</span><span class="source-badge">${g.data.length} 首</span></div><div class="song-list">${rows}</div></div>`;
     }).join("");
-    window.__songs = flat;
+    setCurrentList(flat);
     bindSongRows();
   } catch (e) {
+    if (isViewStale(vt)) return;
     $("content").innerHTML = `<div class="error-state"><div>加载失败</div><div class="empty-hint">${esc(e.message)}</div><button class="retry-btn" onclick="loadLatest(true)">重试</button></div>`;
   }
 }
@@ -884,6 +920,7 @@ async function loadLatest(fresh = false) {
 // ── 榜单广场 ───────────────────────────────────────────
 let allToplistData = [];
 async function loadToplists(fresh = false) {
+  const vt = viewToken();
   saveNav({ view: "toplists", sub: { type: "toplistHome" } });
   // 内存缓存优先：页面内切视图往返不再重复请求/解析。
   // 旧版这里 const r 从未赋给 allToplistData，且 fresh 分支引用作用域外的 r，导致缓存永远失效。
@@ -891,8 +928,10 @@ async function loadToplists(fresh = false) {
     loading(fresh ? "正在刷新榜单..." : "加载榜单广场...");
     try {
       const r = await api("/api/all-toplists", undefined, { fresh });
+      if (isViewStale(vt)) return;
       if (r && Array.isArray(r.data)) allToplistData = r.data;
     } catch (e) {
+      if (isViewStale(vt)) return;
       if (!allToplistData.length) {
         $("content").innerHTML = `<div class="error-state"><div>加载失败</div><div class="empty-hint">${esc(e.message)}</div><button class="retry-btn" onclick="loadToplists(true)">重试</button></div>`;
         return;
@@ -900,6 +939,7 @@ async function loadToplists(fresh = false) {
       toast("榜单刷新失败，显示缓存数据", "error");
     }
   }
+  if (isViewStale(vt)) return;
   const filter = $("toplistSource").value;
     const sources = filter ? allToplistData.filter((s) => s.platform === filter) : allToplistData;
     if (!sources.length) return empty("📊", "暂无榜单数据", "该音源榜单接口可能失效");
@@ -938,20 +978,21 @@ async function loadToplists(fresh = false) {
 }
 
 async function loadToplistDetail(list, platform) {
+  const vt = viewToken();
   saveNav({ view: "toplists", sub: { type: "toplistDetail", list, platform } });
   loading("加载榜单内容...");
   try {
     const r = await api(`/api/toplist?platform=${encodeURIComponent(platform)}&id=${encodeURIComponent(JSON.stringify(list))}&page=1`);
+    if (isViewStale(vt)) return;
     const songs = r.data || [];
     if (!songs.length) return empty("📭", "榜单暂无歌曲", "该榜单接口可能已失效");
-    playlist = songs;
+    setCurrentList(songs);
     $("content").innerHTML = `<div class="back-bar"><button class="text-btn" onclick="loadToplists()">← 返回榜单广场</button></div>
       <div class="source-group"><div class="source-group-header"><span>${esc(platform)} · ${esc(list.title || list.name || "榜单")}</span><span class="source-badge">${songs.length} 首</span></div>
       <div class="song-list">${songs.map((s, i) => songRow(s, i)).join("")}</div></div>`;
-    window.__songs = songs;
     bindSongRows();
   } catch (e) {
-    toast("加载失败：" + e.message, "error");
+    if (!isViewStale(vt)) toast("加载失败：" + e.message, "error");
   }
 }
 
@@ -1100,6 +1141,8 @@ async function findAlternatives(song, token, forceOpen = false) {
 function switchAltSource(index) {
   if (!altSources.length) return;
   const token = ++playToken;
+  // 候选源若偶发失效，onerror 不应再用原歌曲/原平台重解析（会把用户切好的源悄悄换回去）
+  playRetryDone = true;
   if (index === undefined) {
     altIndex++;
     if (altIndex >= altSources.length) altIndex = -1; // 回到原音源
@@ -1150,7 +1193,7 @@ audio.onerror = () => {
   if (!audio.getAttribute("src") || currentIndex < 0) return;
   // HLS / MSE 的错误由各自模块处理。MSE 异步加载期间尤其不能走重解析：
   // setAudioSource 会 stopMse() 移除 SourceBuffer，令进行中的 appendBuffer 抛错并误触发降级弹窗。
-  if (hlsInstance || mseUrl || msePending) return;
+  if (hlsInstance || msePending || (mseUrl && !mseReady)) return;
   if (playRetryDone) {
     const plat = playlist[currentIndex]?.platform || "当前音源";
     toast(`${plat} 无法播放，正在为你寻找其他音源...`, "error");

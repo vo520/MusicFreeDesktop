@@ -198,6 +198,9 @@ const rateLimit = new Map();
 const RATE_MAX = Number(process.env.RATE_MAX || 40);
 const RATE_WINDOW = 1000;
 app.use((req, res, next) => {
+  // 缓存 stale-while-revalidate 的内部自请求带此标记：它不消耗用户配额，
+  // 也不该被限流挡住（否则 429 被当成失败，缓存永远无法刷新）。
+  if (req.headers["x-mf-bg"] === "1") return next();
   const ip = req.headers["cf-connecting-ip"] || req.headers["x-forwarded-for"]?.split(",")[0] || req.ip;
   const now = Date.now();
   let bucket = rateLimit.get(ip);
@@ -234,6 +237,7 @@ app.use((req, res, next) => {
 // fresh（前端带 _t）时强制穿透并刷新缓存，供用户显式「重试」使用。
 const listCache = new Map();       // key -> { data, ts }
 const listRefreshing = new Set();  // 正在后台刷新的 key
+const listFailCooldown = new Map(); // key -> 冷却截止时间；上游持续失败时暂停派生后台刷新，防放大风暴
 const LIST_TTL = {
   "/api/plugins": 30 * 60 * 1000,
   "/api/search": 10 * 60 * 1000,
@@ -260,7 +264,8 @@ function cachedList(ttl) {
     const origJson = res.json.bind(res);
     let returningCache = false;
     res.json = (data) => {
-      if (!returningCache && data && !data.error) listCache.set(key, { data, ts: Date.now() });
+      // 全源失败的结果（_allFailed）不写缓存：短暂网络故障不该被放大成 10 分钟"无结果"
+      if (!returningCache && data && !data.error && !data._allFailed) listCache.set(key, { data, ts: Date.now() });
       return origJson(data);
     };
 
@@ -270,13 +275,19 @@ function cachedList(ttl) {
         return res.json(hit.data);
       }
       // 缓存过期：先返回旧数据，后台自请求刷新（带 _t 穿透，结果由上面的拦截写回）
-      if (!listRefreshing.has(key)) {
+      // 上游持续失败时进入 10s 冷却，避免每个用户请求都派生一次自请求、把短暂故障放大成风暴
+      if (now >= (listFailCooldown.get(key) || 0) && !listRefreshing.has(key)) {
         listRefreshing.add(key);
         const sep = req.originalUrl.includes("?") ? "&" : "?";
-        const bg = http.get(`http://127.0.0.1:${PORT}${req.originalUrl}${sep}_t=bg${now}`, (r) => {
-          r.resume();
-          r.on("end", () => listRefreshing.delete(key));
-        });
+        const bg = http.get(
+          `http://127.0.0.1:${PORT}${req.originalUrl}${sep}_t=bg${now}`,
+          { headers: { "x-mf-bg": "1" } }, // 内部自请求不占用户限流配额
+          (r) => {
+            if (r.statusCode >= 500) listFailCooldown.set(key, Date.now() + 10000);
+            r.resume();
+            r.on("end", () => listRefreshing.delete(key));
+          },
+        );
         // 自请求若挂起（如音源无响应），必须超时释放刷新标记，否则缓存永久陈旧
         bg.setTimeout(20000, () => { bg.destroy(); listRefreshing.delete(key); });
         bg.on("error", () => listRefreshing.delete(key));
@@ -292,7 +303,9 @@ function cachedList(ttl) {
 // 插件变更时清空所有派生缓存，避免旧插件行为被缓存最长 30 分钟。
 // 用函数声明提升，fs.watch 回调在模块初始化完成后才可能触发，届时各 Map 均已定义。
 function clearApiCaches() {
-  [listCache, altCache, sheetCache, topListProbe].forEach((m) => { try { m.clear(); } catch { /* ignore */ } });
+  [listCache, altCache, sheetCache, topListProbe, listFailCooldown].forEach((m) => { try { m.clear(); } catch { /* ignore */ } });
+  // 插件热重载时，正在飞行的旧后台刷新若写回缓存会覆盖新插件的数据；一并清掉刷新标记
+  listRefreshing.clear();
 }
 
 /** 插件列表 */
@@ -342,7 +355,9 @@ app.get("/api/search", cachedList(LIST_TTL["/api/search"]), async (req, res) => 
       }
     }),
   );
-  res.json({ data: results.filter((r) => r.data.length || r.error) });
+  const visible = results.filter((r) => r.data.length || r.error);
+  // 全源失败时打标记：cachedList 不缓存这种结果，避免短暂网络故障被缓存成 10 分钟"无结果"
+  res.json({ data: visible, _allFailed: visible.length > 0 && visible.every((r) => r.error) });
 });
 
 /**
@@ -606,34 +621,10 @@ app.post("/api/lyric", async (req, res) => {
     else if (result?.rawLrc) lyric = result.rawLrc;
     else if (result?.lyric) lyric = result.lyric;
     else if (result?.lrc) lyric = result.lrc;
-    // 如果是 URL，抓取内容（同样做白名单 + 内网拦截）
+    // 如果是 URL，复用 fetchText 抓取：白名单 + 内网拦截 + 安全重定向跟随 + 1MB 上限
+    // 之前遇到 301/302 直接 reject，导致返回跳转链接的音源歌词永远为空
     if (/^https?:\/\//.test(lyric)) {
-      try {
-        const lu = new URL(lyric);
-        if (/^https?:$/.test(lu.protocol) && !isPrivateAddress(lu.hostname) && isAllowedProxyHost(lu.hostname)) {
-          const text = await new Promise((resolve, reject) => {
-            const mod = lu.protocol === "https:" ? https : http;
-            const lr = mod.get(lu, { headers: { "User-Agent": "Mozilla/5.0" } }, (r) => {
-              if (r.statusCode >= 300 && r.statusCode < 400 && r.headers.location) { r.resume(); return reject(new Error("歌词重定向")); }
-              let buf = "";
-              r.setEncoding("utf8");
-              r.on("data", (c) => {
-                buf += c;
-                // 歌词正常仅几十 KB，限制 1MB 防止恶意/异常大响应耗尽内存
-                if (buf.length > 1024 * 1024) { lr.destroy(); resolve(buf.slice(0, 1024 * 1024)); }
-              });
-              r.on("end", () => resolve(buf));
-            });
-            lr.setTimeout(10000, () => lr.destroy(new Error("歌词抓取超时")));
-            lr.on("error", reject);
-          });
-          lyric = text;
-        } else {
-          lyric = "";
-        }
-      } catch {
-        lyric = "";
-      }
+      lyric = (await fetchText(lyric, 1024 * 1024)) || "";
     }
     res.json({ lyric });
   } catch (e) {
@@ -769,7 +760,7 @@ app.get("/api/toplist", cachedList(LIST_TTL["/api/toplist"]), async (req, res) =
         title: item.title || item.name || "未知",
         artist: item.artist || "未知歌手",
         album: item.album || "",
-        artwork: item.artwork || "",
+        artwork: item.artwork || item.picUrl || "",
         duration: item.duration || 0,
         _songId: item._songId,
       })),
@@ -898,7 +889,7 @@ app.get("/api/sheet", cachedList(LIST_TTL["/api/sheet"]), async (req, res) => {
         title: item.title || item.name || "未知",
         artist: item.artist || "未知歌手",
         album: item.album || "",
-        artwork: item.artwork || "",
+        artwork: item.artwork || item.picUrl || "",
         duration: item.duration || 0,
         _songId: item._songId,
       })),
@@ -1044,6 +1035,13 @@ app.get("/api/proxy", async (req, res) => {
         r.on("error", reject);
       });
     const response = await doRequest(target);
+    // ClientRequest 的 error 只覆盖连接阶段；响应体传输途中上游断开（CDN 限流/移动网络）
+    // 会以 IncomingMessage 的 'error' 事件抛出，未监听会直接崩掉整个进程。
+    response.on("error", (err) => {
+      console.error("[proxy] 上游响应流中断:", err.message, "url:", target.href);
+      if (!res.headersSent) res.status(502).send("上游响应流中断");
+      else res.destroy();
+    });
     res.status(response.statusCode);
     for (const key of ["content-type", "content-length", "accept-ranges", "content-range"]) {
       if (response.headers[key]) res.setHeader(key, response.headers[key]);
