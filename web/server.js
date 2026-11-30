@@ -197,10 +197,15 @@ app.use((req, res, next) => {
 const rateLimit = new Map();
 const RATE_MAX = Number(process.env.RATE_MAX || 40);
 const RATE_WINDOW = 1000;
+// 内部自请求令牌：缓存的 stale-while-revalidate 后台刷新需要绕过用户限流，
+// 但这个标记必须不可伪造——否则任何客户端带上同名头即可让限流完全失效。
+// 每次进程启动随机生成，仅在本进程内使用，不出现在任何响应里。
+const BG_TOKEN = crypto.randomBytes(24).toString("hex");
 app.use((req, res, next) => {
-  // 缓存 stale-while-revalidate 的内部自请求带此标记：它不消耗用户配额，
-  // 也不该被限流挡住（否则 429 被当成失败，缓存永远无法刷新）。
-  if (req.headers["x-mf-bg"] === "1") return next();
+  const bg = req.headers["x-mf-bg"];
+  if (bg && bg.length === BG_TOKEN.length && crypto.timingSafeEqual(Buffer.from(bg), Buffer.from(BG_TOKEN))) {
+    return next();
+  }
   const ip = req.headers["cf-connecting-ip"] || req.headers["x-forwarded-for"]?.split(",")[0] || req.ip;
   const now = Date.now();
   let bucket = rateLimit.get(ip);
@@ -281,7 +286,7 @@ function cachedList(ttl) {
         const sep = req.originalUrl.includes("?") ? "&" : "?";
         const bg = http.get(
           `http://127.0.0.1:${PORT}${req.originalUrl}${sep}_t=bg${now}`,
-          { headers: { "x-mf-bg": "1" } }, // 内部自请求不占用户限流配额
+          { headers: { "x-mf-bg": BG_TOKEN } }, // 内部自请求不占用户限流配额（令牌不可伪造）
           (r) => {
             if (r.statusCode >= 500) listFailCooldown.set(key, Date.now() + 10000);
             r.resume();

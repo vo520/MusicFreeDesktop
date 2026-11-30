@@ -11,6 +11,7 @@ let autoSourceMode = loadJSON("mf_auto_sources", true); // 自动音源模式，
 let playlist = [];
 let currentIndex = -1;
 let lrcLines = [];
+let lastLyric = -1;   // 当前高亮的歌词行索引：-1 = 未高亮
 let currentView = "search";
 let playToken = 0; // 防止并发播放解析竞态
 let altSources = [];   // 试听片段的换源候选
@@ -22,6 +23,10 @@ let mseUrl = null;          // fMP4 音源（如B站）的 MediaSource blob URL
 let msePending = false;     // MSE 正在异步加载中：此时 audio.onerror 不得触发 setAudioSource 重解析
                             // （setAudioSource 会 stopMse 移除 SourceBuffer，令进行中的 appendBuffer 抛错）
 let mseReady = false;       // MSE 数据已 append 完成：此后播放期错误应交回 onerror 自动换源
+let failedAltUrls = new Set(); // 已试失败的换源候选 URL：避免自动换源反复选中同一个坏源
+let altFailTries = 0;       // 同一首歌的自动换源尝试次数：超过上限说明整条链路都不通，停止重试
+let activeAlt = null;       // 当前实际在播的换源候选 {platform, song}：切音质时据此恢复，避免被悄悄切回原试听源
+const ALT_MAX_TRIES = 3;
 let searchSeq = 0;          // 搜索请求序号：旧响应不得覆盖新关键词结果
 let listSeq = 0;            // 列表加载序号：快切视图后旧响应不得覆盖新页面
 let searchHistory = loadJSON("mf_history", []);
@@ -125,7 +130,18 @@ function loadJSON(key, fallback) {
   } catch { return fallback; }
 }
 function saveJSON(key, value) {
-  try { localStorage.setItem(key, JSON.stringify(value)); } catch { /* 隐私模式忽略 */ }
+  try {
+    localStorage.setItem(key, JSON.stringify(value));
+  } catch (e) {
+    // 配额写满（多由 API 缓存占满）时，先清掉 API 缓存再重试一次，
+    // 否则收藏/历史会静默丢失，用户却看到"已收藏"提示。
+    if (e && (e.name === "QuotaExceededError" || e.code === 22)) {
+      try {
+        clearApiCache();
+        localStorage.setItem(key, JSON.stringify(value));
+      } catch { /* 隐私模式忽略 */ }
+    }
+  }
 }
 
 // ── 导航状态持久化：刷新后停留在上一个操作页面 ──────────────
@@ -135,12 +151,21 @@ const NAV_KEY = "mf_nav_state";
 let navRestoring = false;
 function saveNav(state) {
   if (navRestoring) return;
-  try { localStorage.setItem(NAV_KEY, JSON.stringify(state)); } catch { /* 隐私模式忽略 */ }
+  try {
+    // 合并写：整体覆盖会丢掉子页面状态（榜单详情/歌单歌曲），
+    // 且新视图渲染完触发 scroll 时会把上一个视图的滚动位置写进来。
+    const old = getNav() || {};
+    const next = { ...old, ...state };
+    // 显式置 null 才能覆盖掉旧值（JSON.stringify 会丢掉 undefined）
+    for (const k of Object.keys(state)) if (state[k] === undefined) next[k] = null;
+    localStorage.setItem(NAV_KEY, JSON.stringify(next));
+  } catch { /* 隐私模式忽略 */ }
 }
 function getNav() {
   try { return JSON.parse(localStorage.getItem(NAV_KEY)); } catch { return null; }
 }
 // 滚动位置随导航状态一起保存（节流），刷新后滚回原处
+// 按视图分别记录：单一 scrollY 会被上一个视图的位置污染，刷新后恢复到错误位置
 let scrollSaveTimer = null;
 window.addEventListener("scroll", () => {
   if (navRestoring) return;
@@ -149,6 +174,7 @@ window.addEventListener("scroll", () => {
     const nav = getNav();
     if (!nav) return;
     nav.scrollY = window.scrollY;
+    nav.scrollByView = { ...(nav.scrollByView || {}), [currentView]: window.scrollY };
     try { localStorage.setItem(NAV_KEY, JSON.stringify(nav)); } catch { /* ignore */ }
   }, 150);
 }, { passive: true });
@@ -664,24 +690,32 @@ function fillRecommendSources() {
 }
 
 // ── 搜索历史 ───────────────────────────────────────────
+const HISTORY_MAX = 20; // 存储与展示使用同一上限，避免存了却点不到
 function renderSearchHistory() {
   const box = $("searchHistory");
   if (!searchHistory.length) { box.innerHTML = ""; return; }
   box.innerHTML = `<div class="history-title">最近搜索 <button id="clearHistory">清空</button></div>` +
-    searchHistory.slice(0, 8).map((k) => `<button class="history-item" data-k="${esc(k)}">${esc(k)}</button>`).join("");
+    // 展示上限与存储上限保持一致：存 20 条只显示 8 条时，第 9~20 条永远点不到
+    searchHistory.slice(0, HISTORY_MAX).map((k) => `<button class="history-item" data-k="${esc(k)}">${esc(k)}</button>`).join("");
   box.querySelectorAll(".history-item").forEach((el) => {
     el.onclick = () => { $("searchInput").value = el.dataset.k; box.classList.remove("show"); doSearch(); };
   });
   $("clearHistory").onclick = (e) => { e.stopPropagation(); searchHistory = []; saveJSON("mf_history", []); renderSearchHistory(); };
 }
 function addHistory(kw) {
-  searchHistory = [kw, ...searchHistory.filter((k) => k !== kw)].slice(0, 20);
+  searchHistory = [kw, ...searchHistory.filter((k) => k !== kw)].slice(0, HISTORY_MAX);
   saveJSON("mf_history", searchHistory);
   renderSearchHistory();
 }
 $("searchInput").onfocus = () => { if (searchHistory.length) $("searchHistory").classList.add("show"); };
 $("searchInput").onblur = () => setTimeout(() => $("searchHistory").classList.remove("show"), 150);
-$("clearSearch").onclick = () => { $("searchInput").value = ""; $("searchInput").focus(); empty("🎵", "输入关键词开始搜索", "结果按音源分组，点击歌曲即可播放"); };
+$("clearSearch").onclick = () => {
+  $("searchInput").value = "";
+  $("searchInput").focus();
+  // focus 会触发 onfocus 重新弹出历史下拉，这里再关掉
+  $("searchHistory").classList.remove("show");
+  empty("🎵", "输入关键词开始搜索", "结果按音源分组，点击歌曲即可播放");
+};
 
 // ── 导航 ───────────────────────────────────────────────
 function switchView(view, opt = {}) {
@@ -997,28 +1031,47 @@ async function loadToplistDetail(list, platform) {
 }
 
 // ── 播放 ───────────────────────────────────────────────
-async function playIndex(i) {
+/**
+ * 播放列表第 i 首。
+ * opt.keepAlt：切音质时保留已选中的换源候选（否则用户挑好的完整版会被悄悄换回 30 秒试听）。
+ * opt.platform/song：直接按指定音源解析（用于换源后按新音质重新解析）。
+ */
+async function playIndex(i, opt = {}) {
   if (i < 0 || i >= playlist.length) return;
   const token = ++playToken;
   currentIndex = i;
-  const song = playlist[i];
+  const song = opt.song || playlist[i];
   // 只改标题文本节点：若对 #trackTitle 整体赋 textContent 会销毁其内嵌的 #trialBadge，
   // 导致紧接着访问 trialBadge.style 抛 TypeError、整个播放流程在解析音源前就中断。
   $("trackTitleText").textContent = song.title;
   $("trackArtist").textContent = `${song.artist} — ${song.platform}`;
-  $("trackArt").src = song.artwork ? proxy(song.artwork) : "";
-  $("trackArt").classList.remove("art-error");
+  // 无封面时必须 removeAttribute("src")：赋空串会被解析成当前文档 URL，
+  // 触发一次无意义请求 + error 事件，把封面标成"加载失败"。
+  if (song.artwork) {
+    $("trackArt").src = proxy(song.artwork);
+    $("trackArt").classList.remove("art-error");
+  } else {
+    $("trackArt").removeAttribute("src");
+  }
   $("trialBadge").textContent = "试听片段"; // 恢复默认文案，避免沿用上一首的「播放失败/已自动换源」
   $("trialBadge").style.display = "none";
   $("altBtn").style.display = "none";
   $("trialPanel").style.display = "none";
+  setTrialPanelTitle("trial"); // 面板标题复位：上一首是"播放失败"时不能沿用到新歌
   $("altList").innerHTML = "";
   $("altReset").style.display = "none";
   altSources = [];
   altIndex = -1;
   originalSource = null; // 切歌必须清空，否则换源「切回原音源」会播放上一首的音频
+  failedAltUrls = new Set(); // 换源失败记录按歌隔离：切歌后重置
+  altFailTries = 0;           // 自动换源尝试次数按歌重置
+  activeAlt = opt.keepAlt ? activeAlt : null; // 切音质时保留已选中的换源源
   stopMse();             // 释放上一首的 blob URL，并清除 msePending（否则 onerror 换源安全网永久失效）
   $("lyricSong").textContent = song.title;
+  // 歌词面板先清空：解析失败时 loadLyric 不会执行，否则面板标题是新歌、内容却是上一首的歌词
+  lrcLines = [];
+  lastLyric = -1;
+  $("lyricContent").innerHTML = `<div class="loading">暂无歌词</div>`;
   document.querySelectorAll(".song-row").forEach((r, idx) => r.classList.toggle("playing", idx === i));
   updateFavBtn();
   stopHls();
@@ -1041,6 +1094,9 @@ async function playIndex(i) {
       showPlayError(r.error || "该音源未提供可用地址，试试点「换源」或切换其他音源搜索");
       // 自动模式：该音源实测失效，下次搜索自动剔除
       markSourceFail(song.platform);
+      // 原音源根本没解析出来 → 面板标题要说"播放失败"而不是"试听片段"
+      setTrialPanelTitle("failed");
+      $("trialPanel").style.display = "block";
       // 当前音源失败时，主动尝试其他音源
       findAlternatives(song, token, true);
       return;
@@ -1049,6 +1105,7 @@ async function playIndex(i) {
     if (r.resolvedFromApi) console.log("已从解析 API 提取真实音频地址");
     if (r.isTrial) {
       $("trialBadge").style.display = "inline-block";
+      setTrialPanelTitle("trial");
       $("trialPanel").style.display = "block";
       $("trialPanelSub").textContent = "正在搜索其他音源的完整版...";
       toast("当前音源仅提供约 30 秒试听，正在自动寻找完整版...");
@@ -1063,6 +1120,8 @@ async function playIndex(i) {
     if (token !== playToken) return;
     setPlayLoading(false);
     showPlayError("播放失败：" + e.message);
+    setTrialPanelTitle("failed");
+    $("trialPanel").style.display = "block";
     findAlternatives(song, token, true);
   }
 }
@@ -1091,6 +1150,21 @@ function showPlayError(msg) {
   }
 }
 
+/** 设置试听/换源面板的标题文案：试听与播放失败是两种场景，写死在 HTML 会自相矛盾 */
+function setTrialPanelTitle(kind) {
+  const badge = $("trialPanelBadge");
+  const title = $("trialPanelTitle");
+  if (badge && title) {
+    if (kind === "failed") {
+      badge.textContent = "播放失败";
+      title.textContent = "当前音源无法播放，正在寻找其他音源";
+    } else {
+      badge.textContent = "试听片段";
+      title.textContent = "当前音源只提供约 30 秒片段，不是完整歌曲";
+    }
+  }
+}
+
 /** 试听片段或播放失败时，异步搜索其他音源的完整版。forceOpen=true 时自动打开换源面板 */
 async function findAlternatives(song, token, forceOpen = false) {
   if (!song) return; // playlist 被替换后旧索引可能已越界，避免访问 song.title 抛错
@@ -1102,10 +1176,16 @@ async function findAlternatives(song, token, forceOpen = false) {
       body: JSON.stringify({ title: song.title, artist: song.artist, platform: song.platform, quality: $("quality").value }),
     });
     if (token !== playToken) return;
-    altSources = r.data || [];
+    // 过滤掉已试失败的候选：否则自动换源会反复选中同一个坏源，形成死循环
+    const all = r.data || [];
+    const fresh = all.filter((c) => !failedAltUrls.has(c.url));
+    // 用户手动选中的候选要保留高亮位置，不能因为重建列表就跳回第 1 项
+    const curUrl = altIndex >= 0 && altSources[altIndex] ? altSources[altIndex].url : "";
+    altSources = fresh;
+    const keepIndex = curUrl ? altSources.findIndex((c) => c.url === curUrl) : -1;
+    altIndex = keepIndex;
     if (altSources.length) {
       $("altBtn").style.display = "inline-block";
-      $("altBtn").textContent = `换源 (${altSources.length})`;
       $("trialPanelSub").textContent = `找到 ${altSources.length} 个完整版候选（可能是翻唱或现场版，点选即切换）：`;
       if (forceOpen) {
         // 当前音源失败：直接打开歌词面板并把候选推到用户面前
@@ -1115,26 +1195,41 @@ async function findAlternatives(song, token, forceOpen = false) {
         openLyric();
       }
       $("altList").innerHTML = altSources
-        .map((c, i) => `<button class="alt-item${i === 0 ? " active" : ""}" data-i="${i}"><span class="alt-item-platform">${esc(c.platform)}</span><span class="alt-item-title">${esc(c.song.title)}</span><span class="alt-item-artist">${esc(c.song.artist || "")}</span></button>`)
+        .map((c, i) => `<button class="alt-item${i === altIndex ? " active" : ""}" data-i="${i}"><span class="alt-item-platform">${esc(c.platform)}</span><span class="alt-item-title">${esc(c.song.title)}</span><span class="alt-item-artist">${esc(c.song.artist || "")}</span></button>`)
         .join("");
-      $("altReset").style.display = "block";
+      $("altReset").style.display = originalSource ? "block" : "none";
       $("altList").querySelectorAll(".alt-item").forEach((btn) => {
         btn.onclick = () => switchAltSource(Number(btn.dataset.i));
       });
+      syncAltUi();
       if (forceOpen) {
-        // 自动切到第一个候选播放，用户无需手动点
-        toast(`当前音源失败，已自动切换到 ${altSources[0].platform}`);
-        switchAltSource(0);
+        // 自动切到第一个候选播放，用户无需手动点（已在播某个候选时不要打断）
+        if (altIndex < 0) {
+          toast(`当前音源失败，已自动切换到 ${altSources[0].platform}`);
+          switchAltSource(0);
+        }
       } else {
         toast(`找到 ${altSources.length} 个完整版候选，可在歌词面板中直接点选`);
       }
     } else {
+      // 无可用候选：隐藏换源按钮，避免留一个点了没反应的死按钮
+      $("altBtn").style.display = "none";
+      $("altReset").style.display = "none";
+      $("altList").innerHTML = "";
       $("trialPanelSub").textContent = "其他音源暂无完整版，该平台可能需要 VIP 才能听全曲。";
       toast("其他音源暂无完整版，该平台可能需 VIP 才可听全曲", "error");
     }
   } catch (e) {
     if (token === playToken) toast("换源搜索失败：" + e.message, "error");
   }
+}
+
+/** 同步换源相关的 UI（按钮文案 + 列表高亮）：文案必须由 altIndex 单一来源推导，避免三处各写一份 */
+function syncAltUi() {
+  $("altList").querySelectorAll(".alt-item").forEach((el, i) => el.classList.toggle("active", i === altIndex));
+  $("altBtn").textContent = altIndex === -1
+    ? `换源 (${altSources.length})`
+    : `候选 ${altIndex + 1}/${altSources.length}`;
 }
 
 /** 切换音源：传索引切到指定候选；不传则在候选与原音源间循环 */
@@ -1151,24 +1246,32 @@ function switchAltSource(index) {
   }
   let deferred = false;
   if (altIndex === -1) {
-    if (!originalSource) return;
+    // 原音源可能根本没解析成功（解析失败时 originalSource 始终为 null）。
+    // 此时不能静默 return —— 那会让按钮文案与高亮停在候选上，与实际播放源脱节。
+    if (!originalSource) {
+      toast("原音源不可用，无法切回", "error");
+      syncAltUi();
+      return;
+    }
     deferred = setAudioSource(originalSource.url, originalSource.headers.Referer || "https://music.163.com/");
     $("trackArtist").textContent = `${playlist[currentIndex]?.artist || ""} — ${playlist[currentIndex]?.platform || ""}（试听）`;
+    activeAlt = null;
     toast("已切回原音源（试听片段）");
   } else {
     const c = altSources[altIndex];
+    if (!c) { altIndex = -1; syncAltUi(); return; }
     const ref = (c.headers && c.headers.Referer) || (/\.m3u8/i.test(c.url) ? "https://www.missevan.com/" : "https://www.bilibili.com/");
     deferred = setAudioSource(c.url, ref);
     $("trackArtist").textContent = `${c.song.artist || ""} — ${c.platform}（完整版）`;
     toast(`已切换：${c.platform} · ${c.song.title.slice(0, 20)}`);
     // 自动模式：换源成功的音源标记为可用并纳入，完成自动切换闭环
     markSourceOk(c.platform);
+    // 记录当前生效源：切音质时据此恢复，避免被悄悄切回原试听源
+    activeAlt = { platform: c.platform, song: c.song, index: altIndex };
+    // 换源后加载该平台的歌词，避免面板里留着上一首歌的歌词
+    loadLyric(c.song, token);
   }
-  // 同步高亮：歌词面板列表 + 底部换源按钮
-  $("altList").querySelectorAll(".alt-item").forEach((el, i) => el.classList.toggle("active", i === altIndex));
-  $("altBtn").textContent = altIndex === -1
-    ? `换源 (${altSources.length})`
-    : `原音源 (${altIndex + 1}/${altSources.length})`;
+  syncAltUi();
   if (!deferred) safePlay();
   $("playBtn").textContent = "⏸";
 }
@@ -1196,6 +1299,27 @@ audio.onerror = () => {
   if (hlsInstance || msePending || (mseUrl && !mseReady)) return;
   if (playRetryDone) {
     const plat = playlist[currentIndex]?.platform || "当前音源";
+    // 自动换源尝试次数超限：说明这条链路整体不通，继续重试只会形成热循环（反复请求 /api/url-alt、
+    // 反复弹 toast、把上游打满）。此时停止自动兜底，改为把候选列表摆给用户手动选。
+    if (altFailTries >= ALT_MAX_TRIES) {
+      showPlayError(`${plat} 多次播放失败，已停止自动换源，请手动选择其他音源`);
+      toast("多次播放失败，请从歌词面板手动选择其他音源", "error");
+      $("trialPanel").style.display = "block";
+      $("trialPanelSub").textContent = "自动换源已停止（多次失败），请手动点选候选音源：";
+      openLyric();
+      return;
+    }
+    altFailTries++;
+    // 正在播的正是某个换源候选：把这个候选标记为失败，避免下一轮又选中同一个坏源
+    if (altIndex >= 0 && altSources[altIndex]) {
+      failedAltUrls.add(altSources[altIndex].url);
+      const badPlatform = altSources[altIndex].platform;
+      markSourceFail(badPlatform);
+      toast(`${plat} 无法播放，正在为你寻找其他音源...`, "error");
+      showPlayError(`${plat} 无法播放，正在自动换源`);
+      findAlternatives(playlist[currentIndex], playToken, true);
+      return;
+    }
     toast(`${plat} 无法播放，正在为你寻找其他音源...`, "error");
     showPlayError(`${plat} 无法播放，正在自动换源`);
     // 自动模式：该音源实测失效，下次搜索自动剔除
@@ -1221,47 +1345,78 @@ audio.onerror = () => {
     if (!deferred) safePlay();
   }).catch(() => { if (retryToken === playToken) toast("重新解析失败，请点「换源」", "error"); });
 };
-function updateTime() {
-  $("timeInfo").textContent = `${fmtTime(audio.currentTime)} / ${fmtTime(audio.duration)}`;
-  $("progressFill").style.width = audio.duration ? (audio.currentTime / audio.duration) * 100 + "%" : "0";
-}
 // 进度条：支持点击跳转 + 按住拖动预览，松开才真正 seek（避免拖动时反复 seek 卡顿）
 let seeking = false;
+function updateTime() {
+  // 拖动预览期间不要被 timeupdate 覆盖，否则进度条与时间会来回抖动
+  if (seeking) return;
+  $("timeInfo").textContent = `${fmtTime(audio.currentTime)} / ${fmtTime(audio.duration)}`;
+  const d = audio.duration;
+  $("progressFill").style.width = Number.isFinite(d) && d > 0 ? (audio.currentTime / d) * 100 + "%" : "0";
+}
+// 直播/电台流的 duration 是 Infinity，此时不能按比例换算（会得到 NaN，赋给 currentTime 直接抛 TypeError）
+function playableDuration() {
+  const d = audio.duration;
+  return Number.isFinite(d) && d > 0 ? d : 0;
+}
 function seekAt(clientX) {
-  if (!audio.duration) return 0;
+  const d = playableDuration();
+  if (!d) return 0;
   const rect = $("progressWrap").getBoundingClientRect();
   const ratio = Math.max(0, Math.min(1, (clientX - rect.left) / rect.width));
-  return ratio * audio.duration;
+  return ratio * d;
 }
 $("progressWrap").addEventListener("pointerdown", (e) => {
-  if (!audio.duration) return;
+  const d = playableDuration();
+  if (!d) return;
   seeking = true;
   $("progressWrap").classList.add("seeking");
   $("progressWrap").setPointerCapture(e.pointerId);
   const t = seekAt(e.clientX);
-  $("progressFill").style.width = (t / audio.duration * 100) + "%";
-  $("timeInfo").textContent = `${fmtTime(t)} / ${fmtTime(audio.duration)}`;
+  $("progressFill").style.width = (t / d * 100) + "%";
+  $("timeInfo").textContent = `${fmtTime(t)} / ${fmtTime(d)}`;
 });
 $("progressWrap").addEventListener("pointermove", (e) => {
-  if (!seeking || !audio.duration) return;
+  const d = playableDuration();
+  if (!seeking || !d) return;
   const t = seekAt(e.clientX);
-  $("progressFill").style.width = (t / audio.duration * 100) + "%";
-  $("timeInfo").textContent = `${fmtTime(t)} / ${fmtTime(audio.duration)}`;
+  $("progressFill").style.width = (t / d * 100) + "%";
+  $("timeInfo").textContent = `${fmtTime(t)} / ${fmtTime(d)}`;
 });
-$("progressWrap").addEventListener("pointerup", (e) => {
+const endSeek = () => {
   if (!seeking) return;
   seeking = false;
   $("progressWrap").classList.remove("seeking");
-  audio.currentTime = seekAt(e.clientX);
+};
+$("progressWrap").addEventListener("pointerup", (e) => {
+  if (!seeking) return;
+  const t = seekAt(e.clientX);
+  endSeek();
+  audio.currentTime = t;
 });
-$("progressWrap").addEventListener("pointercancel", () => {
-  seeking = false;
-  $("progressWrap").classList.remove("seeking");
-});
+$("progressWrap").addEventListener("pointercancel", endSeek);
+// 指针在窗口外释放时不会触发 pointerup，必须靠 lostpointercapture 复位，否则进度条停在预览态
+$("progressWrap").addEventListener("lostpointercapture", endSeek);
 $("volume").oninput = (e) => { audio.volume = parseFloat(e.target.value); saveJSON("mf_volume", audio.volume); };
-audio.volume = loadJSON("mf_volume", 0.8);
+// 音量做数值域校验：localStorage 里被写成 "abc" 或 5 时，赋值会抛 IndexSizeError，
+// 而这行在顶层，异常会中断后面所有初始化（音质、歌词、快捷键、导航恢复全部失效）。
+const savedVolume = Number(loadJSON("mf_volume", 0.8));
+audio.volume = Number.isFinite(savedVolume) ? Math.min(1, Math.max(0, savedVolume)) : 0.8;
 $("volume").value = audio.volume;
-$("quality").onchange = () => { if (currentIndex >= 0) playIndex(currentIndex); };
+$("quality").value = loadJSON("mf_quality", "standard");
+$("quality").onchange = () => {
+  saveJSON("mf_quality", $("quality").value);
+  if (currentIndex < 0) return;
+  // 用户若已手动切到某个换源候选，切音质不能把他悄悄切回原平台的 30 秒试听：
+  // 直接按候选平台 + 新音质重新解析。
+  if (activeAlt && activeAlt.song) {
+    const keep = activeAlt;
+    activeAlt = null;
+    playIndex(currentIndex, { song: keep.song, platform: keep.platform, keepAlt: true });
+    return;
+  }
+  playIndex(currentIndex);
+};
 
 // ── 歌词 ───────────────────────────────────────────────
 async function loadLyric(song, token) {
@@ -1282,18 +1437,26 @@ async function loadLyric(song, token) {
 function parseLyric(text) {
   lrcLines = [];
   lastLyric = -1; // 新歌歌词行已重建，强制重新计算高亮，避免沿用上一首的索引而漏高亮
-  const regex = /\[(\d{2}):(\d{2}(?:\.\d+)?)\](.*)/g;
+  // 一行可能有多个时间戳（副歌重复写法：[00:10.00][00:30.00]同样的词），
+  // 每个时间戳都要生成一行；正文取最后一个时间戳之后的内容。
+  const lineRegex = /((?:\[\d{1,3}:\d{1,2}(?:\.\d+)?\])+)(.*)/g;
+  const tsRegex = /\[(\d{1,3}):(\d{1,2}(?:\.\d+)?)\]/g;
   let m;
-  while ((m = regex.exec(text)) !== null) {
-    const time = parseInt(m[1]) * 60 + parseFloat(m[2]);
-    const content = m[3].trim();
-    if (content) lrcLines.push({ time, content });
+  while ((m = lineRegex.exec(text)) !== null) {
+    const stamps = [];
+    let ts;
+    tsRegex.lastIndex = 0;
+    while ((ts = tsRegex.exec(m[1])) !== null) {
+      stamps.push(parseInt(ts[1]) * 60 + parseFloat(ts[2]));
+    }
+    const content = m[2].trim();
+    if (!content) continue;
+    for (const time of stamps) lrcLines.push({ time, content });
   }
   lrcLines.sort((a, b) => a.time - b.time);
   if (!lrcLines.length) { $("lyricContent").innerHTML = `<div class="loading">暂无歌词</div>`; return; }
   $("lyricContent").innerHTML = lrcLines.map((l, i) => `<div class="lyric-line" data-i="${i}">${esc(l.content)}</div>`).join("");
 }
-let lastLyric = -1;
 function highlightLyric(t) {
   let active = -1;
   for (let i = 0; i < lrcLines.length; i++) {
@@ -1315,15 +1478,27 @@ $("lyricClose").onclick = () => $("lyricPanel").classList.remove("open");
 
 // ── 键盘快捷键 ─────────────────────────────────────────
 document.addEventListener("keydown", (e) => {
+  // 长按不放会持续触发 keydown（key repeat）：空格反复切换播放/暂停，方向键连续切歌跳过一整张列表
+  if (e.repeat) return;
   const typing = /INPUT|TEXTAREA|SELECT/.test(document.activeElement.tagName);
-  if (e.key === "/" && !typing) { e.preventDefault(); $("searchInput").focus(); return; }
+  if (e.key === "/" && !typing) {
+    e.preventDefault();
+    // 非搜索视图下搜索框是隐藏的，focus 无效 —— 先切到搜索视图
+    if (currentView !== "search") switchView("search");
+    $("searchInput").focus();
+    return;
+  }
   if (e.key === "Escape") {
     hideModal();
     $("lyricPanel").classList.remove("open");
     $("sidebar").classList.remove("open");
+    $("searchHistory").classList.remove("show");
+    hidePlayGate();
     return;
   }
   if (typing) return;
+  // 弹窗打开时不能响应播放/切歌快捷键：否则空格会触发弹窗背后开始/停止播放
+  if ($("modal") && $("modal").style.display !== "none") return;
   if (e.code === "Space") { e.preventDefault(); $("playBtn").click(); }
   else if (e.key === "ArrowLeft") { e.preventDefault(); $("prevBtn").click(); }
   else if (e.key === "ArrowRight") { e.preventDefault(); $("nextBtn").click(); }
@@ -1336,6 +1511,13 @@ document.addEventListener("keydown", (e) => {
 function restoreNav() {
   const nav = getNav();
   if (!nav || !nav.view) return;
+  // 未知视图：五个分支全不命中会让页面停在初始空状态、导航高亮仍是"搜索"。
+  // 直接回落到搜索视图，保证界面与状态一致。
+  const knownViews = ["search", "recommend", "latest", "toplists", "plugins"];
+  if (!knownViews.includes(nav.view)) {
+    switchView("search");
+    return;
+  }
   navRestoring = true;
   const done = () => {
     setTimeout(() => { navRestoring = false; }, 0);
@@ -1372,25 +1554,37 @@ function restoreNav() {
     done();
   }
   // 列表异步渲染后再滚回原位置：等 loading 态消失，最多重试约 4 秒
-  if (nav.scrollY > 0) {
+  // 优先用按视图记录的位置（旧数据只有单一 scrollY）
+  const targetY = (nav.scrollByView && nav.scrollByView[nav.view] != null)
+    ? nav.scrollByView[nav.view]
+    : (nav.scrollY || 0);
+  if (targetY > 0) {
     let tries = 0;
+    let aborted = false;
+    // 用户一旦自己滚动/操作就放弃回滚，否则会把页面从用户当前位置拽回去
+    const abort = () => { aborted = true; };
+    window.addEventListener("wheel", abort, { passive: true, once: true });
+    window.addEventListener("touchstart", abort, { passive: true, once: true });
+    window.addEventListener("pointerdown", abort, { once: true });
     const scrollBack = () => {
+      if (aborted) return;
       const stillLoading = $("content").querySelector(".loading-state");
       if (stillLoading && tries++ < 40) { setTimeout(scrollBack, 100); return; }
-      window.scrollTo(0, nav.scrollY);
+      window.scrollTo(0, targetY);
     };
     setTimeout(scrollBack, 150);
   }
 }
 
 init().then(() => {
-  // 优先用持久化状态恢复；无状态时兼容旧的 URL hash 直达
-  if (getNav()) restoreNav();
-  else {
-    const view = location.hash.replace("#", "");
-    if (view) {
-      const btn = document.querySelector(`.nav-item[data-view="${view}"]`);
-      if (btn) btn.click();
-    }
+  // URL hash 深链优先：带 #latest 打开的分享链接不能被本地 nav 状态覆盖掉
+  // （否则 hash 会被 replaceState 静默改写，分享链接实际不可用）
+  const hashView = location.hash.replace("#", "");
+  const hashBtn = hashView ? document.querySelector(`.nav-item[data-view="${hashView}"]`) : null;
+  if (hashBtn) {
+    hashBtn.click();
+    return;
   }
+  // 无有效 hash 时才用持久化状态恢复
+  if (getNav()) restoreNav();
 });
