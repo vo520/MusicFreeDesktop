@@ -7,6 +7,9 @@ let currentIndex = -1;
 let lrcLines = [];
 let currentView = "search";
 let playToken = 0; // 防止并发播放解析竞态
+let altSources = [];   // 试听片段的换源候选
+let altIndex = -1;     // -1 = 当前原音源
+let originalSource = null;
 let searchHistory = loadJSON("mf_history", []);
 let favorites = loadJSON("mf_favorites", []);
 const favKey = (s) => `${s.platform}::${s.id}`;
@@ -409,6 +412,10 @@ async function playIndex(i) {
   $("trackArtist").textContent = `${song.artist} — ${song.platform}`;
   $("trackArt").src = song.artwork ? proxy(song.artwork) : "";
   $("trackArt").classList.remove("art-error");
+  $("trialBadge").style.display = "none";
+  $("altBtn").style.display = "none";
+  altSources = [];
+  altIndex = -1;
   $("lyricSong").textContent = song.title;
   document.querySelectorAll(".song-row").forEach((r, idx) => r.classList.toggle("playing", idx === i));
   updateFavBtn();
@@ -423,14 +430,64 @@ async function playIndex(i) {
     });
     if (token !== playToken) return; // 已切歌，丢弃过期结果
     if (r.error || !r.url) return toast(r.error || "无法播放", "error");
+    originalSource = { url: r.url, headers: r.headers || {} };
+    if (r.isTrial) {
+      $("trialBadge").style.display = "inline-block";
+      toast("当前音源仅提供试听片段（约 30 秒），正在寻找完整版...");
+    }
     audio.src = proxy(r.url, (r.headers && r.headers.Referer) || "https://music.163.com/");
     audio.play().catch(() => toast("点击播放按钮开始播放"));
     loadLyric(song);
+    if (r.isTrial) findAlternatives(song, token);
   } catch (e) {
     if (token !== playToken) return;
     toast("播放失败：" + e.message, "error");
   }
 }
+
+/** 试听片段时，异步搜索其他音源的完整版 */
+async function findAlternatives(song, token) {
+  try {
+    const r = await api("/api/url-alt", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ title: song.title, artist: song.artist, platform: song.platform, quality: $("quality").value }),
+    });
+    if (token !== playToken) return;
+    altSources = r.data || [];
+    if (altSources.length) {
+      $("altBtn").style.display = "inline-block";
+      $("altBtn").textContent = `换源 (${altSources.length})`;
+      toast(`找到 ${altSources.length} 个完整版候选，点「换源」切换（可能是翻唱或现场版）`);
+    } else {
+      toast("其他音源暂无完整版，该平台可能需 VIP 才可听全曲", "error");
+    }
+  } catch (e) {
+    if (token === playToken) toast("换源搜索失败：" + e.message, "error");
+  }
+}
+
+/** 循环切换音源：候选 → 原音源 → 候选 */
+function switchAltSource() {
+  if (!altSources.length) return;
+  const token = ++playToken;
+  altIndex++;
+  if (altIndex >= altSources.length) altIndex = -1; // 回到原音源
+  if (altIndex === -1) {
+    if (!originalSource) return;
+    audio.src = proxy(originalSource.url, originalSource.headers.Referer || "https://music.163.com/");
+    $("trackArtist").textContent = `${playlist[currentIndex]?.artist || ""} — ${playlist[currentIndex]?.platform || ""}（试听）`;
+    toast("已切回原音源（试听片段）");
+  } else {
+    const c = altSources[altIndex];
+    audio.src = proxy(c.url, (c.headers && c.headers.Referer) || "https://www.bilibili.com/");
+    $("trackArtist").textContent = `${c.song.artist || ""} — ${c.platform}（完整版）`;
+    toast(`已切换：${c.platform} · ${c.song.title.slice(0, 20)}`);
+  }
+  audio.play().catch(() => toast("点击播放按钮开始播放"));
+  $("playBtn").textContent = "⏸";
+}
+$("altBtn").onclick = switchAltSource;
 
 $("playBtn").onclick = () => {
   if (!audio.src) return toast("请先选择歌曲");

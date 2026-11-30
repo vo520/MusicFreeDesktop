@@ -223,6 +223,9 @@ body {
 .track-art[src=""], .track-art:not([src]) { background: var(--primary-soft) url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='%23ff6b35'%3E%3Cpath d='M12 3v10.55A4 4 0 1 0 14 17V7h4V3h-6z'/%3E%3C/svg%3E") center/20px no-repeat; }
 .track-text { min-width: 0; }
 .track-title { font-weight: 600; font-size: 14px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.trial-badge { display: inline-block; background: #fff1e6; color: #c2410c; border: 1px solid #fed7aa; border-radius: 4px; font-size: 10px; font-weight: 500; padding: 1px 5px; margin-left: 4px; vertical-align: middle; }
+.alt-btn { border: 1px solid #fed7aa; background: #fff7ed; color: #c2410c; border-radius: 6px; padding: 4px 8px; font-size: 11px; cursor: pointer; white-space: nowrap; }
+.alt-btn:hover { background: #ffedd5; }
 .track-artist { font-size: 12px; color: var(--muted); margin-top: 3px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .player-controls { display: flex; align-items: center; gap: 14px; }
 .player-controls button {

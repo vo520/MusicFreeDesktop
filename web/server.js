@@ -252,6 +252,65 @@ app.get("/api/search", async (req, res) => {
   res.json({ data: results.filter((r) => r.data.length || r.error) });
 });
 
+/** 解析带重定向的音频 HEAD/Range 请求，返回文件总字节数 */
+function probeAudioSize(targetUrl, headers = {}) {
+  return new Promise((resolve) => {
+    let target;
+    try { target = new URL(targetUrl); } catch { return resolve(null); }
+    if (!/^https?:$/.test(target.protocol) || isPrivateAddress(target.hostname) || !isAllowedProxyHost(target.hostname)) {
+      return resolve(null);
+    }
+    const mod = target.protocol === "https:" ? https : http;
+    const done = (size) => resolve(size || null);
+    const fetchSize = (urlObj, redirects, useRange) =>
+      new Promise((r) => {
+        const reqHeaders = { ...headers, "User-Agent": headers["User-Agent"] || "Mozilla/5.0" };
+        if (useRange) reqHeaders.Range = "bytes=0-0";
+        const req = mod.request(urlObj, { method: useRange ? "GET" : "HEAD", headers: reqHeaders }, (response) => {
+          if (response.statusCode >= 300 && response.statusCode < 400 && response.headers.location && redirects > 0) {
+            response.resume();
+            let next;
+            try { next = new URL(response.headers.location, urlObj); } catch { return r(null); }
+            if (!/^https?:$/.test(next.protocol) || isPrivateAddress(next.hostname) || !isAllowedProxyHost(next.hostname)) {
+              return r(null);
+            }
+            return r(fetchSize(next, redirects - 1, useRange));
+          }
+          let size = Number(response.headers["content-length"]) || null;
+          const range = response.headers["content-range"];
+          if (range) {
+            const m = String(range).match(/\/(\d+)/);
+            if (m) size = Number(m[1]);
+          }
+          response.resume();
+          response.on("end", () => r(size));
+          response.on("error", () => r(size));
+        });
+        req.setTimeout(6000, () => { req.destroy(); r(null); });
+        req.on("error", () => r(null));
+        req.end();
+      });
+    fetchSize(target, 3, false).then((size) => (size ? size : fetchSize(target, 3, true))).then(done);
+  });
+}
+
+/** 时长归一化：部分插件返回毫秒 */
+function toSeconds(value) {
+  const n = Number(value) || 0;
+  return n > 10000 ? n / 1000 : n;
+}
+
+/** 试听片段判定：网易云试听 CDN 路径，或字节数明显小于标称时长所需 */
+function judgeTrial(url, size, durationSeconds) {
+  // jd-musicrep-ts 是网易云「试听片段」专用路径；正常完整版在 jdymusic/obj 等路径
+  if (/jd-musicrep-ts|musicrep-ts/i.test(url)) return true;
+  if (size && durationSeconds > 0) {
+    // 最低码率的完整 MP3 也约 16KB/s；低于 8KB/s 视为片段（留足余量）
+    if (size / durationSeconds < 8000) return true;
+  }
+  return false;
+}
+
 /** 获取播放地址 */
 app.post("/api/url", async (req, res) => {
   const { platform, song, quality = "standard" } = req.body;
@@ -262,10 +321,88 @@ app.post("/api/url", async (req, res) => {
   try {
     const result = await withTimeout(plugin.instance.getMediaSource(song, quality));
     if (!result?.url) return res.status(404).json({ error: "未找到音源（可能需要 VIP 或已下架）" });
-    res.json(result);
+    const size = await probeAudioSize(result.url, result.headers || {});
+    const trial = judgeTrial(result.url, size, toSeconds(song?.duration));
+    res.json({ ...result, isTrial: trial, fileSize: size || undefined });
   } catch (e) {
     res.status(500).json({ error: e.message });
   }
+});
+
+/** 换源：按标题/歌手在其他音源搜索，找可播放的完整版（结果缓存 5 分钟） */
+const altCache = new Map();
+function normalizedTitle(s) {
+  return String(s || "")
+    .toLowerCase()
+    .replace(/[\s（）()\[\]【】·、,，:：-]/g, "")
+    .replace(/live|现场版|伴奏|ktv|remix/g, "");
+}
+function titleScore(candidate, title, artist) {
+  const nt = normalizedTitle(title);
+  const nc = normalizedTitle(candidate.title);
+  if (!nt || !nc) return 0;
+  let score = nc === nt ? 100 : nc.includes(nt) || nt.includes(nc) ? 70 : 0;
+  if (!score) return 0;
+  const na = String(artist || "").split(/[\/、,，]/)[0].toLowerCase();
+  if (na && String(candidate.artist || "").toLowerCase().includes(na)) score += 20;
+  return score;
+}
+app.post("/api/url-alt", async (req, res) => {
+  const { title, artist, platform, quality = "standard" } = req.body;
+  if (!title) return res.json({ data: [] });
+  const key = `${title}::${artist || ""}::${platform || ""}::${quality}`;
+  const cached = altCache.get(key);
+  if (cached && Date.now() - cached.ts < 5 * 60 * 1000) return res.json({ data: cached.data });
+
+  const targets = plugins.filter(
+    (p) => p.name !== platform && typeof p.instance.search === "function" && typeof p.instance.getMediaSource === "function",
+  );
+  const searchResults = await Promise.all(
+    targets.map(async (p) => {
+      try {
+        const r = await withTimeout(p.instance.search(`${title} ${artist || ""}`.trim(), 1, "music"), 12000);
+        const songs = Array.isArray(r?.data) ? r.data : [];
+        return songs
+          .map((s) => ({ platform: p.name, song: s, score: titleScore(s, title, artist) }))
+          .filter((x) => x.score >= 70)
+          .sort((a, b) => b.score - a.score)
+          .slice(0, 2);
+      } catch (e) {
+        return [];
+      }
+    }),
+  );
+  const candidates = searchResults.flat();
+  const checked = await Promise.all(
+    candidates.map(async (c) => {
+      try {
+        const result = await withTimeout(c.platform ? plugins.find((p) => p.name === c.platform).instance.getMediaSource(c.song, quality) : null, 12000);
+        if (!result?.url) return null;
+        const size = await probeAudioSize(result.url, result.headers || {});
+        if (judgeTrial(result.url, size, toSeconds(c.song.duration))) return null;
+        return {
+          platform: c.platform,
+          song: {
+            id: c.song.id,
+            title: c.song.title,
+            artist: c.song.artist,
+            album: c.song.album || "",
+            artwork: c.song.artwork || "",
+            duration: c.song.duration || 0,
+            _songId: c.song._songId,
+          },
+          url: result.url,
+          headers: result.headers || {},
+          fileSize: size || undefined,
+        };
+      } catch (e) {
+        return null;
+      }
+    }),
+  );
+  const data = checked.filter(Boolean).slice(0, 6);
+  cacheSet(altCache, key, { data, ts: Date.now() });
+  res.json({ data });
 });
 
 /** 获取歌词 */
