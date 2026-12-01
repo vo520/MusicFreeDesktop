@@ -32,6 +32,8 @@ let originalSource = null;
 let playRetryDone = false;  // 当前歌曲是否因音频加载失败强制刷新过（防无限重试）
 let hlsInstance = null;     // m3u8 音源（如猫耳FM）的 HLS 实例
 let mseUrl = null;          // fMP4 音源（如B站）的 MediaSource blob URL
+let mseSource = null;       // 当前 MediaSource 实例：切歌/降级时必须显式关闭，否则内部缓冲不释放
+let mseAbort = null;        // 当前 MSE 数据下载的 AbortController：切歌时中止，避免白下一整个音频
 let msePending = false;     // MSE 正在异步加载中：此时 audio.onerror 不得触发 setAudioSource 重解析
                             // （setAudioSource 会 stopMse 移除 SourceBuffer，令进行中的 appendBuffer 抛错）
 let mseReady = false;       // MSE 数据已 append 完成：此后播放期错误应交回 onerror 自动换源
@@ -448,9 +450,14 @@ async function playFmp4(url, referer) {
   const objUrl = URL.createObjectURL(ms);
   audio.src = objUrl;
   mseUrl = objUrl;
+  mseSource = ms; // 记下来：stopMse 要显式关闭它，否则内部缓冲不释放
   msePending = true; // 异步 fetch+append 期间置位，阻止 audio.onerror 重解析移除 SourceBuffer
   let settled = false; // 防止超时兜底与 catch 重复触发降级
   const clearPending = () => { if (token === playToken) msePending = false; };
+  // AbortController：切歌时中止下载。
+  // 没有它，用户在 5MB 音频下载到一半时切歌，那半个文件仍然会下完 —— 白白浪费带宽和时间。
+  const ac = new AbortController();
+  mseAbort = ac;
   // 兜底：8 秒内未完成数据装载（如 sourceopen 不触发、失效源无响应）→ 自动降级
   const timeout = setTimeout(() => {
     if (settled || token !== playToken) return;
@@ -464,7 +471,7 @@ async function playFmp4(url, referer) {
       const sb = ms.addSourceBuffer('audio/mp4; codecs="mp4a.40.2"');
       // 注意：msePending 必须保持到 appendBuffer 真正完成，期间 audio.onerror 若触发
       // 重解析会调用 setAudioSource→stopMse→移除 SourceBuffer，令 appendBuffer 抛错。
-      const resp = await fetch(proxy(url, referer));
+      const resp = await fetch(proxy(url, referer), { signal: ac.signal });
       if (!resp.ok) throw new Error("HTTP " + resp.status);
       buf = await resp.arrayBuffer();
       if (settled || token !== playToken) return; // 期间已切歌或超时降级，丢弃过期结果
@@ -483,6 +490,8 @@ async function playFmp4(url, referer) {
       settled = true;
       clearTimeout(timeout);
       clearPending();
+      // AbortError 是我们主动中止的（切歌/降级），不是真的失败：不要再弹降级提示
+      if (e?.name === "AbortError") return;
       // B站高清源失败 → 弹窗明确告知 + 自动降级回普通播放
       degradeBiliToNormal(url, referer, e.message);
     }
@@ -519,9 +528,41 @@ function degradeBiliToNormal(url, referer, reason) {
   safePlay();
 }
 
+/**
+ * 停止并彻底释放 MSE 资源。
+ *
+ * 原实现只 revoke 了 blob URL —— 那只是让 URL 失效，MediaSource 本身还开着：
+ *  - readyState 仍是 "open"，内部的 SourceBuffer 与已 append 的数据不释放
+ *  - 每次切歌都新建一个 MediaSource，旧的一直挂着 → 内存持续增长
+ *  - 进行中的 fetch 也不中止，用户切歌后那半个音频仍然会下完
+ *
+ * 现在三件事都做：中止下载 → 移除 SourceBuffer → 关闭 MediaSource → revoke URL。
+ */
 function stopMse() {
   msePending = false; // 切歌/换源/降级：一律解除 MSE 加载态
   mseReady = false;
+  // 1) 中止进行中的下载
+  if (mseAbort) {
+    try { mseAbort.abort(); } catch { /* ignore */ }
+    mseAbort = null;
+  }
+  // 2) 关闭 MediaSource（必须先移 SourceBuffer，否则 removeSourceBuffer 会抛）
+  if (mseSource) {
+    try {
+      if (mseSource.readyState === "open") {
+        // 移掉所有 SourceBuffer：不给它留缓冲
+        const sbs = mseSource.sourceBuffers ? Array.from(mseSource.sourceBuffers) : [];
+        for (const sb of sbs) {
+          try { mseSource.removeSourceBuffer(sb); } catch { /* ignore */ }
+        }
+        mseSource.endOfStream();
+      }
+    } catch { /* ignore */ }
+    // 3) close() 触发 ended 事件并真正释放底层资源
+    try { if (mseSource.readyState !== "closed") mseSource.close(); } catch { /* ignore */ }
+    mseSource = null;
+  }
+  // 4) 最后 revoke blob URL（MediaSource 关闭后再撤，否则可能影响正在结束的流）
   if (mseUrl) {
     try { URL.revokeObjectURL(mseUrl); } catch { /* ignore */ }
     mseUrl = null;
