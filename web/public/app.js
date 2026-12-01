@@ -30,6 +30,11 @@ let altSources = [];   // 试听片段的换源候选
 let altIndex = -1;     // -1 = 当前原音源
 let originalSource = null;
 let playRetryDone = false;  // 当前歌曲是否因音频加载失败强制刷新过（防无限重试）
+let audioSrcToken = 0;      // 当前 audio.src 是在哪个 playToken 下设置的：
+                            // 切歌后旧 URL 的加载失败也会触发 audio.onerror，
+                            // 而 onerror 若直接用 currentIndex，就会把「上一首的失败」
+                            // 算到「当前这一首」头上 —— 给好端端的源误标记为失效。
+                            // 靠这个令牌把过期的错误挡在门外。
 let hlsInstance = null;     // m3u8 音源（如猫耳FM）的 HLS 实例
 let mseUrl = null;          // fMP4 音源（如B站）的 MediaSource blob URL
 let mseSource = null;       // 当前 MediaSource 实例：切歌/降级时必须显式关闭，否则内部缓冲不释放
@@ -415,6 +420,8 @@ ProxyHlsLoader.referer = "https://www.missevan.com/";
 function setAudioSource(url, referer) {
   stopHls();
   stopMse();
+  // 记录这个 src 属于哪个播放实例：audio.onerror 靠它区分「当前歌失败」与「上一歌失败」。
+  audioSrcToken = playToken;
   const isM3U8 = /\.m3u8(\?|$|#)/i.test(url);
   const isM4S = /\.m4s(\?|$|#)/i.test(url);
   if (isM4S && window.MediaSource && MediaSource.isTypeSupported('audio/mp4; codecs="mp4a.40.2"')) {
@@ -2482,6 +2489,10 @@ audio.onpause = syncPlayBtn;
 // 否则用户只是搜了个别的词，歌就自己换了。
 audio.onended = () => {
   if (!playlist.length || currentIndex < 0) return;
+  // 竞态守卫：A 播完的瞬间用户点了 B，A 的 ended 事件仍会到达。
+  // 此时 currentIndex 已是 B，若继续自动下一首 → 用户想听 B 却听到了 B 的下一首。
+  // audioSrcToken 与 playToken 一致才说明「确实是当前这首自然播完」。
+  if (audioSrcToken !== playToken) return;
   playIndex((currentIndex + 1) % playlist.length);
 };
 audio.onloadedmetadata = () => updateTime();
@@ -2490,6 +2501,11 @@ audio.onerror = () => {
   // 注意：audio.src getter 在无 src 时会返回 document URL（非空字符串），
   // 必须用 getAttribute 判断真实属性，否则空 src 的 error 会误入重解析分支。
   if (!audio.getAttribute("src") || currentIndex < 0) return;
+  // 竞态守卫：切歌后，上一首的 URL 可能还在加载，它的失败也会触发这里。
+  // 但那时 currentIndex 已经指向新歌 —— 若继续往下走，等于把「上一首的失败」
+  // 记到新歌头上：给完全正常的源打上失效标记（markSourceFail），
+  // 之后搜索会自动把这个能用的源剔除掉。
+  if (audioSrcToken !== playToken) return;
   // HLS / MSE 的错误由各自模块处理。MSE 异步加载期间尤其不能走重解析：
   // setAudioSource 会 stopMse() 移除 SourceBuffer，令进行中的 appendBuffer 抛错并误触发降级弹窗。
   if (hlsInstance || msePending || (mseUrl && !mseReady)) return;
