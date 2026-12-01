@@ -19,6 +19,14 @@
   /* 播放器高度集中成一个变量：极窄屏会改成两行布局（更高），
      侧栏/遮罩/歌词面板/内容留白都跟着变，避免只改播放器导致遮挡。 */
   --player-h: 76px;
+  /* iPhone X 及以后的 home 指示条高度。播放器固定在 bottom:0，
+     不留出这块空间的话，最下方的音量/音质控件会被指示条盖住、点不到。
+     env() 在不支持的浏览器上解析为空，calc 里用 0px 兜底。 */
+  --safe-bottom: env(safe-area-inset-bottom, 0px);
+  /* 播放器实际占据的总高度 = 内容高度 + 安全区。
+     内容区/侧栏/遮罩/歌词面板的底部定位都要用这个，
+     用 --player-h 会让它们被播放器盖住一截。 */
+  --player-total: calc(var(--player-h) + var(--safe-bottom));
   /* 视口高度单位：100vh 在移动端等于「地址栏收起时」的高度，
      地址栏展开时底部会多出一截空白（内容被推到屏幕外）。
      dvh 跟随地址栏实时变化，svh 至少保证地址栏展开时不被遮挡。
@@ -43,15 +51,15 @@ body {
   background: var(--bg);
   color: var(--text);
   font-size: 14px;
-  padding-bottom: var(--player-h);
+  padding-bottom: var(--player-total);
 }
-.app { display: flex; min-height: calc(var(--vh) - var(--player-h)); }
+.app { display: flex; min-height: calc(var(--vh) - var(--player-total)); }
 
 /* 侧边栏 */
 .sidebar {
   width: 230px; flex-shrink: 0; background: var(--sidebar); color: #e8e8ec;
   display: flex; flex-direction: column; padding: 22px 16px; position: sticky; top: 0;
-  height: calc(var(--vh) - var(--player-h)); overflow-y: auto;
+  height: calc(var(--vh) - var(--player-total)); overflow-y: auto;
 }
 .brand { display: flex; align-items: center; gap: 11px; padding: 0 6px 24px; }
 .brand-logo {
@@ -136,6 +144,9 @@ body {
   border: 1px solid var(--border); border-radius: 9px; padding: 9px 12px;
   font-size: 14px; background: #fff; outline: none;
 }
+/* 必须显式给焦点环：上面的 outline:none 特异性(0,1,0) 高于全局的
+   :focus-visible(0,0,1)，不写这条的话键盘 Tab 到音源下拉框会完全没有焦点指示。 */
+.toplist-source:focus-visible { outline: 2px solid var(--primary); outline-offset: 2px; }
 .content { padding: 24px 28px; max-width: 1200px; }
 
 .empty-state { text-align: center; padding: 100px 20px; color: var(--muted-strong); }
@@ -254,7 +265,7 @@ body {
   display: flex; align-items: center; gap: 12px; padding: 9px 12px;
   border-radius: 8px; cursor: pointer; transition: background .12s;
   /* 自动滚到播放行时，避开 sticky 顶栏(68px)与固定播放器(76px)，各留 16px 呼吸 */
-  scroll-margin-top: 84px; scroll-margin-bottom: calc(var(--player-h) + 16px);
+  scroll-margin-top: 84px; scroll-margin-bottom: calc(var(--player-total) + 16px);
 }
 .song-row:hover { background: var(--hover); }
 .song-row.playing { background: var(--primary-soft); }
@@ -349,7 +360,12 @@ body {
 
 /* 播放器 */
 .player {
-  position: fixed; bottom: 0; left: 0; right: 0; height: var(--player-h);
+  position: fixed; bottom: 0; left: 0; right: 0;
+  /* 总高度 = 内容高度 + iPhone home 指示条高度。
+     box-sizing:border-box 下，若直接写 height:var(--player-h) 再加 padding-bottom，
+     内容区会被压到 76-34=42px，控件挤成一团。
+     所以总高显式加上安全区，内部 .player-body 仍占满 var(--player-h)。 */
+  height: calc(var(--player-h) + var(--safe-bottom));
   background: var(--panel); border-top: 1px solid var(--border); z-index: 30;
   box-shadow: 0 -2px 12px rgba(0,0,0,.04);
 }
@@ -393,12 +409,17 @@ body {
 
 /* 歌词面板 */
 .lyric-panel {
-  position: fixed; right: 0; top: 0; bottom: var(--player-h); width: 380px; background: var(--panel);
+  position: fixed; right: 0; top: 0; bottom: var(--player-total); width: 380px; background: var(--panel);
   border-left: 1px solid var(--border); z-index: 25; transform: translateX(100%);
   transition: transform .25s ease; display: flex; flex-direction: column;
   box-shadow: -4px 0 24px rgba(0,0,0,.06);
+  /* 必须用 visibility 隐藏，不能只靠 transform 移出屏幕：
+     transform 移走的元素仍然可被 Tab 聚焦 —— 键盘用户 Tab 进面板里，
+     焦点却停在屏幕外，看不出自己在哪，也没法用 Esc 之外的方式退出。
+     visibility:hidden 让里面的控件彻底退出焦点序列。 */
+  visibility: hidden;
 }
-.lyric-panel.open { transform: translateX(0); }
+.lyric-panel.open { transform: translateX(0); visibility: visible; }
 .lyric-header {
   height: 60px; display: flex; align-items: center; justify-content: space-between;
   padding: 0 20px; border-bottom: 1px solid var(--border); font-weight: 700;
@@ -504,7 +525,7 @@ body {
    会盖住最后几行歌曲内容。收到 bottom:84px 紧贴播放器上沿，
    加阴影做出"从播放器升起"的层次感。 */
 .toast {
-  position: fixed; bottom: calc(var(--player-h) + 8px); left: 50%; transform: translateX(-50%) translateY(12px);
+  position: fixed; bottom: calc(var(--player-total) + 8px); left: 50%; transform: translateX(-50%) translateY(12px);
   background: #24242a; color: #fff; padding: 10px 20px; border-radius: 10px; font-size: 13px;
   opacity: 0; pointer-events: none; transition: opacity .25s, transform .25s; z-index: 50;
   max-width: min(92vw, 460px); text-align: center; line-height: 1.5;
@@ -612,13 +633,13 @@ body { background: linear-gradient(180deg, #fdfdfd 0%, #f7f7f9 100%); }
 /* 遮罩层：移动端侧边栏 / 桌面端歌词面板打开时，点击遮罩关闭。
    z-index 卡在对应面板之下（侧边栏 40、歌词面板 25），保证面板本身可点。 */
 .sidebar-scrim {
-  position: fixed; inset: 0; bottom: var(--player-h); z-index: 39;
+  position: fixed; inset: 0; bottom: var(--player-total); z-index: 39;
   background: rgba(15,15,20,.45); backdrop-filter: blur(1px);
   opacity: 0; pointer-events: none; transition: opacity .22s ease;
 }
 .sidebar-scrim.show { opacity: 1; pointer-events: auto; }
 .lyric-scrim {
-  position: fixed; inset: 0; bottom: var(--player-h); z-index: 24;
+  position: fixed; inset: 0; bottom: var(--player-total); z-index: 24;
   background: rgba(15,15,20,.18);
   opacity: 0; pointer-events: none; transition: opacity .25s ease;
 }
@@ -690,8 +711,10 @@ body { background: linear-gradient(180deg, #fdfdfd 0%, #f7f7f9 100%); }
 
 @media (max-width: 800px) {
   .menu-btn { display: block; }
-  .sidebar { position: fixed; left: 0; top: 0; bottom: var(--player-h); width: 240px; z-index: 40; transform: translateX(-100%); transition: transform .22s ease; box-shadow: 4px 0 24px rgba(0,0,0,.15); }
-  .sidebar.open { transform: translateX(0); }
+  .sidebar { position: fixed; left: 0; top: 0; bottom: var(--player-total); width: 240px; z-index: 40; transform: translateX(-100%); transition: transform .22s ease; box-shadow: 4px 0 24px rgba(0,0,0,.15); visibility: hidden; }
+  /* 移出屏幕的侧边栏必须 visibility:hidden：只靠 transform 的话，
+     里面的导航项/音源开关仍能被 Tab 聚焦，键盘用户会「掉进」看不见的面板。 */
+  .sidebar.open { transform: translateX(0); visibility: visible; }
   .nav-item { justify-content: flex-start; }
   .section-title span, .source-name, .sidebar-footer { display: inline; }
   .source-item { justify-content: flex-start; }

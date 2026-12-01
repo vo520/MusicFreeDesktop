@@ -204,9 +204,19 @@ function loadJSON(key, fallback) {
     return raw === null ? fallback : JSON.parse(raw);
   } catch { return fallback; }
 }
+/**
+ * 写入 localStorage。
+ * @returns {boolean} 是否真的写进去了
+ *
+ * 返回值不是多余的：配额写满时清了 API 缓存再重试，**第二次仍可能失败**
+ * （隐私模式、单条数据本身超限）。原来这里静默吞掉异常，
+ * 结果是：用户点收藏 → toast 显示「已收藏」→ 实际没存上，刷新就没了。
+ * 调用方需要知道失败，才能给用户正确的提示。
+ */
 function saveJSON(key, value) {
   try {
     localStorage.setItem(key, JSON.stringify(value));
+    return true;
   } catch (e) {
     // 配额写满（多由 API 缓存占满）时，先清掉 API 缓存再重试一次，
     // 否则收藏/历史会静默丢失，用户却看到"已收藏"提示。
@@ -214,8 +224,10 @@ function saveJSON(key, value) {
       try {
         clearApiCache();
         localStorage.setItem(key, JSON.stringify(value));
-      } catch { /* 隐私模式忽略 */ }
+        return true;
+      } catch { /* 隐私模式或仍然超限：交给调用方处理 */ }
     }
+    return false;
   }
 }
 
@@ -816,7 +828,20 @@ async function api(url, options, opts = {}) {
     fetchUrl = `${fetchUrl}${sep}_t=${Date.now()}`;
     fetchOptions = { ...(fetchOptions || {}), cache: "no-store" };
   }
-  const res = await fetch(fetchUrl, fetchOptions);
+  let res;
+  try {
+    res = await fetch(fetchUrl, fetchOptions);
+  } catch (e) {
+    // fetch 抛错 = 网络层失败（断网/离线/DNS 失败/CORS），
+    // 原样抛出的 "Failed to fetch" 对用户毫无意义。
+    // 包成 Error 并带上 status=0，让调用方能区分「网络不通」与「资源失效(404)」。
+    const offline = typeof navigator !== "undefined" && navigator.onLine === false;
+    const err = new Error(offline ? "当前处于离线状态，请检查网络连接" : "网络连接失败，请检查网络后重试");
+    err.status = 0;
+    err.offline = offline;
+    err.cause = e;
+    throw err;
+  }
   if (!res.ok) {
     let msg = `HTTP ${res.status}`;
     try { const d = await res.json(); msg = d.error || msg; } catch { /* ignore */ }
@@ -916,7 +941,16 @@ async function init() {
     renderSearchHistory();
     // 不再弹 toast（首屏气泡会干扰视觉），信息已在左侧音源列表体现
   } catch (e) {
-    toast("插件加载失败：" + e.message, "error");
+    // 插件加载失败不能只弹 toast：toast 2.6 秒就消失，
+    // 而此时整个应用是空的（侧边栏没音源、搜索无源可用）——
+    // 用户看到的只是一个坏掉的界面，还不知道发生了什么。
+    // 离线时尤其如此：fetch 直接 reject，错误文案是 "Failed to fetch" 这种天书。
+    const offline = typeof navigator !== "undefined" && navigator.onLine === false;
+    const msg = offline
+      ? "当前处于离线状态，MusicFree 需要连接网络才能获取音源列表。"
+      : "音源列表加载失败：" + (e && e.message ? e.message : "未知错误");
+    $("content").innerHTML = `<div class="empty-state"><div class="empty-icon">${offline ? "📡" : "⚠️"}</div><div>${esc(offline ? "网络连接已断开" : "音源加载失败")}</div><div class="empty-hint">${esc(msg)}<br>请检查网络后刷新页面重试</div></div>`;
+    toast(offline ? "当前离线，无法加载音源" : "插件加载失败", "error");
   }
 }
 
@@ -1148,8 +1182,13 @@ function highlightHistory(i) {
   }
 }
 function addHistory(kw) {
-  searchHistory = [kw, ...searchHistory.filter((k) => k !== kw)].slice(0, HISTORY_MAX);
-  saveJSON("mf_history", searchHistory);
+  const next = [kw, ...searchHistory.filter((k) => k !== kw)].slice(0, HISTORY_MAX);
+  // 写失败就回滚，避免界面显示一条实际没存下的历史记录
+  if (!saveJSON("mf_history", next)) {
+    toast("搜索历史保存失败：浏览器存储不可用", "error");
+    return;
+  }
+  searchHistory = next;
   renderSearchHistory();
 }
 $("searchInput").onfocus = () => { if (searchHistory.length) $("searchHistory").classList.add("show"); };
@@ -1513,10 +1552,23 @@ function bindGroupToggles() {
 
 function toggleFavorite(song) {
   const key = favKey(song);
-  if (favorites.some((f) => favKey(f) === key)) favorites = favorites.filter((f) => favKey(f) !== key);
+  // 写前重新读一次 localStorage：
+  // 另一个标签页可能刚收藏了别的歌，内存里的 favorites 是旧的。
+  // 直接用旧值写回去会把对方的收藏抹掉（read-modify-write 竞态）。
+  favorites = loadJSON("mf_favorites", []) || [];
+  const wasFaved = favorites.some((f) => favKey(f) === key);
+  if (wasFaved) favorites = favorites.filter((f) => favKey(f) !== key);
   else favorites.push({ platform: song.platform, id: song.id, title: song.title, artist: song.artist, artwork: song.artwork, _songId: song._songId });
-  saveJSON("mf_favorites", favorites);
-  toast(favorites.some((f) => favKey(f) === key) ? "已收藏" : "已取消收藏");
+  // 写失败（隐私模式/配额仍满）必须回滚内存状态并告知用户：
+  // 否则界面显示 ♥、toast 说「已收藏」，刷新后却什么都没有。
+  if (!saveJSON("mf_favorites", favorites)) {
+    favorites = loadJSON("mf_favorites", []) || [];
+    toast("收藏失败：浏览器存储空间不足或被禁用", "error");
+    updateFavBtn();
+    if (currentView === "favorites") renderFavorites();
+    return;
+  }
+  toast(wasFaved ? "已取消收藏" : "已收藏");
   updateFavBtn();
   // 收藏页开着时必须同步刷新列表：否则取消收藏后那一行还留在页面上，
   // 界面与数据已经不一致（用户以为取消了，其实只是没刷新）。
@@ -1552,6 +1604,58 @@ applyTheme(themeMode);
 // 跟随系统时，系统主题变化要实时跟随
 window.matchMedia("(prefers-color-scheme: dark)").addEventListener("change", () => {
   if (themeMode === "auto") applyTheme("auto");
+});
+
+/**
+ * 跨标签页状态同步。
+ *
+ * storage 事件在**其他标签页**写入 localStorage 时触发（当前页写入不触发）。
+ * 没有它时的两个问题：
+ *  1. A 标签页收藏了一首歌，B 标签页的 ♡ 仍是空的 —— 界面与数据不一致；
+ *  2. 更糟的是写冲突：A 收藏后 B 用自己内存里的旧数据写回，把 A 的收藏抹掉。
+ *     （写前重新读 localStorage 能防丢数据，但界面仍然不同步。）
+ *
+ * 这里只同步「用户可见的状态」；API 缓存不需要同步（各标签页独立缓存反而更快）。
+ */
+window.addEventListener("storage", (e) => {
+  if (!e.key) return;
+  switch (e.key) {
+    case "mf_favorites":
+      favorites = loadJSON("mf_favorites", []) || [];
+      updateFavBtn();
+      if (currentView === "favorites") renderFavorites();
+      break;
+    case "mf_recent_plays":
+      recentPlays = loadJSON("mf_recent_plays", []) || [];
+      if (currentView === "recent") renderRecent();
+      break;
+    case "mf_theme":
+      themeMode = loadJSON("mf_theme", "auto");
+      applyTheme(themeMode);
+      if (currentView === "settings") renderSettings();
+      break;
+    case "mf_history":
+      searchHistory = loadJSON("mf_history", []) || [];
+      renderSearchHistory();
+      break;
+    case "mf_source_choice":
+    case "mf_auto_sources":
+      // 音源选择在另一个标签页变了：重新按最新配置算一遍
+      {
+        const choice = loadJSON("mf_source_choice", null);
+        autoSourceMode = loadJSON("mf_auto_sources", true);
+        if (autoSourceMode) {
+          const searchable = plugins.filter((p) => p.methods.includes("search"));
+          enabledSources = autoPickSources(searchable);
+        } else {
+          enabledSources = new Set(Array.isArray(choice) ? choice.filter((x) => typeof x === "string") : []);
+        }
+        renderSources();
+      }
+      break;
+    default:
+      break;
+  }
 });
 
 // ── 设置页 ──────────────────────────────────────────────
@@ -1783,7 +1887,10 @@ function recordRecentPlay() {
   const s = currentSong;
   if (!s || !s.title) return;
   const key = favKey(s);
-  // 同���首歌再次播放要移到最前，而不是追加一条重复记录
+  // 写前重新读：另一个标签页可能刚播过别的歌，内存里的 recentPlays 是旧的，
+  // 直接写回去会抹掉对方的记录（与收藏同一个 read-modify-write 竞态）。
+  recentPlays = loadJSON("mf_recent_plays", []) || [];
+  // 同一首歌再次播放要移到最前，而不是追加一条重复记录
   recentPlays = recentPlays.filter((r) => favKey(r) !== key);
   recentPlays.unshift({
     platform: s.platform || "", id: s.id || "", title: s.title || "未知歌曲",
@@ -1792,7 +1899,10 @@ function recordRecentPlay() {
     at: Date.now(),
   });
   if (recentPlays.length > RECENT_MAX) recentPlays = recentPlays.slice(0, RECENT_MAX);
-  saveJSON("mf_recent_plays", recentPlays);
+  // 写失败就回滚：界面显示"已加入最近播放"但实际没存，等于骗用户
+  if (!saveJSON("mf_recent_plays", recentPlays)) {
+    recentPlays = loadJSON("mf_recent_plays", []) || [];
+  }
 }
 function renderRecent() {
   if (!recentPlays.length) {
