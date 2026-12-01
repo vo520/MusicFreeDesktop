@@ -271,10 +271,34 @@ function toast(msg, type = "") {
  * @param {string}   opt.hint     次要说明（灰色小字，可空）
  * @param {Array}    opt.buttons  [{label, primary, onClick}]
  * @param {number}   opt.autoClose 毫秒，0 表示不自动关闭
+ * @param {boolean}  opt.priority 高优先级：会覆盖已打开的弹窗。
+ *   用户主动触发的确认框（清空收藏等）应为 true；
+ *   系统自动弹的（音源降级）应为 false —— 否则自动弹窗会把用户正在看的
+ *   确认框顶掉，用户点了「清空收藏」却看到「音源已降级」，确认框凭空消失。
  */
 function showModal(opt) {
   const m = $("modal");
   if (!m) return;
+  const isPriority = !!opt.priority;
+  // 覆盖规则：
+  //  - 没有弹窗打开 → 直接显示
+  //  - 新弹窗是高优先级（用户主动点的确认框）→ 覆盖当前弹窗
+  //  - 当前弹窗是高优先级 → 低优先级的自动弹窗不覆盖它，
+  //    否则「音源降级」会把用户正在看的「确认清空收藏」顶掉，
+  //    用户点了确认却什么都没发生（确认框凭空消失）。
+  //    这种情况改用 toast 提示，不打断当前操作。
+  //  - 双方都是低优先级 → 正常覆盖（同一个降级提示更新内容）
+  if (m.style.display !== "none") {
+    // 已经在提示同类信息就别刷屏
+    if (showModal._lastTitle === opt.title) return;
+    // 当前是高优先级弹窗（用户正在做确认），低优先级的自动弹窗不能覆盖它
+    if (!isPriority && showModal._priority) {
+      toast(opt.title || "提示", "error");
+      return;
+    }
+  }
+  showModal._priority = isPriority;
+  showModal._lastTitle = opt.title;
   // 记录打开前的焦点，关闭后归还：否则键盘用户会被丢回 document.body，
   // 下一次 Tab 从页面顶部重新开始，找不到刚才的操作位置。
   // 弹窗已打开时不要覆盖——那时 activeElement 是弹窗内的按钮。
@@ -322,6 +346,10 @@ function hideModal() {
   const m = $("modal");
   if (!m || m.style.display === "none") return;
   m.style.display = "none";
+  // 优先级标记要跟着弹窗一起清掉：否则下次弹出的自动弹窗会被当成
+  // "要覆盖一个高优先级弹窗"而拒绝显示。
+  showModal._priority = false;
+  showModal._lastTitle = null;
   // 焦点归还给打开弹窗前的元素（若仍在 DOM 中）
   const prev = showModal._prevFocus;
   showModal._prevFocus = null;
@@ -1639,6 +1667,7 @@ function renderSettings() {
   if (clearFav) clearFav.onclick = () => {
     if (!favorites.length) return toast("没有收藏");
     showModal({
+      priority: true, // 用户主动触发的确认框：应覆盖自动弹窗
       icon: "💛", title: "清空收藏",
       message: `确定要删除全部 ${favorites.length} 首收藏吗？此操作无法撤销。`,
       buttons: [
@@ -1656,6 +1685,7 @@ function renderSettings() {
   const resetAll = $("resetAllBtn");
   if (resetAll) resetAll.onclick = () => {
     showModal({
+      priority: true, // 用户主动触发的确认框：应覆盖自动弹窗
       icon: "↩", title: "恢复默认设置",
       message: "将重置音量、音质、音源选择与主题设置。收藏与搜索记录会保留。",
       buttons: [
@@ -1677,6 +1707,7 @@ function renderSettings() {
   if (clearRecent) clearRecent.onclick = () => {
     if (!recentPlays.length) return toast("没有播放记录");
     showModal({
+      priority: true, // 用户主动触发的确认框：应覆盖自动弹窗
       icon: "🕘", title: "清空最近播放",
       message: `确定要删除全部 ${recentPlays.length} 条播放记录吗？此操作无法撤销。`,
       buttons: [
@@ -1810,7 +1841,10 @@ const SHORTCUT_GROUPS = [
       { keys: ["空格"], desc: "播放 / 暂停", scope: "全局" },
       { keys: ["←"], desc: "上一首", scope: "全局" },
       { keys: ["→"], desc: "下一首", scope: "全局" },
+      // alt 的语义是「两个键二选一」（渲染成「← 或 →」），不是组合键。
+      // 进度条聚焦时 ←→ 直接快退快进，不需要 Alt —— 实现里也没判 e.altKey。
       { keys: ["←", "→"], alt: true, desc: "进度快退 / 快进 5 秒", scope: "进度条聚焦时" },
+      { keys: ["↓", "↑"], alt: true, desc: "进度快退 / 快进 5 秒", scope: "进度条聚焦时" },
       { keys: ["Home"], desc: "跳到开头", scope: "进度条聚焦时" },
       { keys: ["End"], desc: "跳到结尾", scope: "进度条聚焦时" },
     ],
@@ -1820,6 +1854,7 @@ const SHORTCUT_GROUPS = [
     items: [
       { keys: ["/"], desc: "聚焦搜索框", scope: "全局" },
       { keys: ["Enter"], desc: "在搜索框中搜索", scope: "搜索框聚焦时" },
+      // alt 表示「两个键二选一」（渲染成「↑ 或 ↓」），不是组合键 —— 实现里也没判 e.altKey
       { keys: ["↑", "↓"], alt: true, desc: "在搜索历史中选择", scope: "搜索框聚焦时" },
       { keys: ["Esc"], desc: "关闭弹窗 / 面板 / 历史下拉", scope: "全局" },
     ],
