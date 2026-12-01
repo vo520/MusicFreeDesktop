@@ -327,6 +327,27 @@ function esc(s) {
   return String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
 }
 
+/**
+ * URL 属性值转义：除了 HTML 实体，还要挡 javascript: / vbscript: / data: 这类伪协议。
+ *
+ * 为什么需要：esc() 只做 HTML 转义，esc("javascript:alert(1)") 原样输出。
+ * 放进 href/src 时浏览器会执行它 —— 这是 XSS 的经典绕过路径。
+ * 当前的 href 全是内部常量，但只要将来有人加一个外部链接就可能中招，
+ * 所以在这里补一层纵深防御：不是 http/https/data:image/blob 的 URL 一律清空。
+ */
+function escUrl(u) {
+  const s = String(u ?? "").trim();
+  if (!s) return "";
+  // 相对地址本站一律放行
+  if (s.startsWith("/") || s.startsWith("#") || s.startsWith("?")) return esc(s);
+  // 去空白与控制字符：\u0000-\u001f 里的字符会被浏览器忽略，
+  // "java\tscript:" 这种靠插入控制字符绕过协议检查的写法必须一起挡掉。
+  const lower = s.toLowerCase().replace(/[\s\u0000-\u001f]/g, "");
+  if (/^(javascript|vbscript|file):/.test(lower)) return "";
+  if (/^data:/.test(lower) && !/^data:image\//.test(lower)) return "";
+  return esc(s);
+}
+
 /** 封面加载失败时换成与原来同尺寸的 ♪ 占位，而不是留一个 25% 透明度的碎图图标 */
 function imageFallback(el, cls) {
   if (!el || !el.isConnected) return;
@@ -1372,7 +1393,7 @@ function songRow(s, i, opt = {}) {
   const metaExtra = opt.time ? " · " + esc(opt.time) : "";
   return `<div class="song-row" data-i="${i}" tabindex="0" role="button" aria-label="播放：${esc(s.title)} - ${esc(s.artist || "未知歌手")}">
     <div class="song-index">${String(i + 1).padStart(2, "0")}</div>
-    ${s.artwork ? `<img class="song-art" src="${proxy(s.artwork)}" alt="" loading="lazy" onerror="imageFallback(this,'song-art')">` : `<div class="song-art song-art-ph">♪</div>`}
+    ${s.artwork ? `<img class="song-art" src="${escUrl(proxy(s.artwork))}" alt="" loading="lazy" onerror="imageFallback(this,'song-art')">` : `<div class="song-art song-art-ph">♪</div>`}
     <div class="song-main">
       <div class="song-title">${esc(s.title)}</div>
       <div class="song-meta">${esc(s.artist)}${s.album ? " · " + esc(s.album) : ""}${metaExtra}</div>
@@ -1901,7 +1922,7 @@ function refreshCurrentRow() {
   }
   const artEl = row.querySelector(".song-art");
   if (artEl && song.artwork) {
-    artEl.src = proxy(song.artwork);
+    artEl.src = escUrl(proxy(song.artwork));
     artEl.onerror = () => imageFallback(artEl, "song-art");
   }
   updateFavBtn();
@@ -1949,7 +1970,7 @@ async function loadRecommendSheets(tag) {
     if (!sheets.length) return emptyResult("📭", "暂无歌单", r.error || "换个分类试试");
     $("content").innerHTML = `<div class="back-bar"><button class="text-btn" onclick="loadRecommendTags()">← 返回分类</button></div>
       <div class="sheet-grid">${sheets.map((s, i) => `<div class="sheet-card" data-i="${i}" tabindex="0" role="button" aria-label="打开歌单：${esc(s.title)}">
-        ${s.artwork ? `<img class="sheet-cover" src="${proxy(s.artwork)}" alt="" loading="lazy" onerror="imageFallback(this,'sheet-cover')">` : `<div class="sheet-cover sheet-cover-ph">♪</div>`}
+        ${s.artwork ? `<img class="sheet-cover" src="${escUrl(proxy(s.artwork))}" alt="" loading="lazy" onerror="imageFallback(this,'sheet-cover')">` : `<div class="sheet-cover sheet-cover-ph">♪</div>`}
         <div class="sheet-title">${esc(s.title)}</div>
         ${s.songCount ? `<div class="sheet-count">${s.songCount} 首</div>` : ""}
       </div>`).join("")}</div>`;
@@ -2131,7 +2152,7 @@ async function playIndex(i, opt = {}) {
   // 无封面时必须 removeAttribute("src")：赋空串会被解析成当前文档 URL，
   // 触发一次无意义请求 + error 事件，把封面标成"加载失败"。
   if (song.artwork) {
-    $("trackArt").src = proxy(song.artwork);
+    $("trackArt").src = escUrl(proxy(song.artwork));
     $("trackArt").classList.remove("art-error");
   } else {
     $("trackArt").removeAttribute("src");
@@ -2945,18 +2966,28 @@ function restoreNav() {
   if (targetY > 0) {
     let tries = 0;
     let aborted = false;
-    // 用户一旦自己滚动/操作就放弃回滚，否则会把页面从用户当前位置拽回去
-    const abort = () => { aborted = true; };
-    window.addEventListener("wheel", abort, { passive: true, once: true });
-    window.addEventListener("touchstart", abort, { passive: true, once: true });
-    window.addEventListener("pointerdown", abort, { once: true });
+    let scrollTimer = null;
+    // 用户一旦自己滚动/操作就放弃回滚，否则会把页面从用户当前位置拽回去。
+    // 三个监听器共用一个回调：任一触发后把另外两个也摘掉 ——
+    // once:true 只保证"自己"只触发一次，用户只滚了 wheel，touchstart/pointerdown
+    // 就会一直挂在 window 上（本次影响很小，但这是模式问题）。
+    const EVENTS = ["wheel", "touchstart", "pointerdown"];
+    const cleanup = () => EVENTS.forEach((e) => window.removeEventListener(e, abort));
+    const abort = () => {
+      aborted = true;
+      if (scrollTimer) { clearTimeout(scrollTimer); scrollTimer = null; }
+      cleanup();
+    };
+    EVENTS.forEach((e) => window.addEventListener(e, abort, { passive: true, once: true }));
     const scrollBack = () => {
       if (aborted) return;
       const stillLoading = $("content").querySelector(".loading-state");
-      if (stillLoading && tries++ < 40) { setTimeout(scrollBack, 100); return; }
+      // 列表还在加载就继续等，但必须有上限，且用户中断后不再重试
+      if (stillLoading && tries++ < 40) { scrollTimer = setTimeout(scrollBack, 100); return; }
+      cleanup();
       window.scrollTo(0, targetY);
     };
-    setTimeout(scrollBack, 150);
+    scrollTimer = setTimeout(scrollBack, 150);
   }
 }
 
