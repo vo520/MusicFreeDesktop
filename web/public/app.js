@@ -1147,6 +1147,18 @@ async function playIndex(i, opt = {}) {
   lastLyric = -1;
   $("lyricContent").innerHTML = `<div class="loading">暂无歌词</div>`;
   document.querySelectorAll(".song-row").forEach((r, idx) => r.classList.toggle("playing", idx === i));
+  // 自动续播 / 键盘切歌时播放行可能已滚出视野；仅在完全不可见时最小幅度滚回，
+  // 避免用户主动点歌（行本就在视野内）时列表无故跳动。data-i 与 playlist 索引一致。
+  {
+    const row = document.querySelector(`.song-row[data-i="${i}"]`);
+    if (row) {
+      const r = row.getBoundingClientRect();
+      // 播放器固定高 76px 遮挡视口底部；可视区实为 [0, innerHeight - 76]
+      if (r.bottom < 0 || r.top > window.innerHeight) {
+        row.scrollIntoView({ behavior: "smooth", block: "nearest" });
+      }
+    }
+  }
   updateFavBtn();
   stopHls();
   audio.pause();
