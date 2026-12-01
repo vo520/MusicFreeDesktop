@@ -105,11 +105,14 @@ body {
   padding: 10px 14px; font-size: 14px; outline: none;
 }
 .search-box input:focus { border-color: var(--primary); background: #fff; }
-.search-box button {
+/* 必须是子选择器（>），不能用后代选择器：
+   .search-box button 会同时命中搜索框内部的「清空」按钮和历史下拉里的每一条记录，
+   把它们全刷成橙色实心药丸 —— 实测历史下拉整块变成一条橙色长条，字都糊在一起。 */
+.search-box > button {
   background: var(--primary); color: #1a1a1f; border: none; border-radius: 9px;
   padding: 0 22px; font-size: 14px; cursor: pointer; font-weight: 600;
 }
-.search-box button:hover { background: #e85d2a; }
+.search-box > button:hover { background: #e85d2a; }
 .toplist-source {
   border: 1px solid var(--border); border-radius: 9px; padding: 9px 12px;
   font-size: 14px; background: #fff; outline: none;
@@ -157,10 +160,19 @@ body {
    max-height 用 min() 兼顾矮屏，不会盖住底部播放器。 */
 .search-history { display: none; position: absolute; top: calc(100% + 6px); left: 0; right: 0; background: var(--panel); border: 1px solid var(--border); border-radius: 10px; box-shadow: 0 8px 28px rgba(0,0,0,.12); padding: 10px; z-index: 20; max-height: min(60vh, 400px); overflow-y: auto; }
 .search-history.show { display: block; }
-.history-title { font-size: 11px; color: var(--muted); padding: 2px 8px 8px; display: flex; justify-content: space-between; }
-.history-title button { background: none; border: none; color: var(--primary); font-size: 11px; cursor: pointer; }
-.history-item { display: block; width: 100%; text-align: left; background: transparent; border: none; border-radius: 6px; padding: 8px 10px; font-size: 13px; cursor: pointer; color: var(--text); }
-.history-item:hover { background: var(--hover); }
+.history-title { font-size: 11px; color: var(--muted); padding: 2px 8px 8px; display: flex; justify-content: space-between; align-items: center; }
+.history-title button { background: none; border: none; color: var(--primary); font-size: 11px; cursor: pointer; padding: 6px 8px; border-radius: 5px; }
+.history-title button:hover { background: var(--hover); }
+.history-item { display: block; width: 100%; text-align: left; background: transparent; border: none; border-radius: 6px; padding: 8px 10px; font-size: 13px; cursor: pointer; color: var(--text); font-weight: 400; }
+.history-item:hover, .history-item:focus-visible { background: var(--hover); outline: none; }
+.history-item.active { background: var(--primary-soft); color: var(--primary); font-weight: 600; }
+.history-item:focus-visible { outline: 2px solid var(--primary); outline-offset: -2px; }
+/* 原生 type=search 的清除按钮与自定义 ✕ 叠在一起会显示成"橙色药丸里的叉"，
+   两者都在同一位置（实测命中的是自定义键，但原生键仍画在底下）。 */
+.search-input-wrap input[type="search"]::-webkit-search-cancel-button,
+.search-input-wrap input[type="search"]::-webkit-search-decoration {
+  -webkit-appearance: none; appearance: none; display: none;
+}
 
 /* 歌曲行收藏 */
 .row-fav { border: none; background: transparent; color: var(--muted); font-size: 17px; cursor: pointer; opacity: 0; transition: opacity .12s; padding: 0 4px; }
@@ -446,8 +458,8 @@ body { background: linear-gradient(180deg, #fdfdfd 0%, #f7f7f9 100%); }
 .topbar { background: rgba(255,255,255,.92); backdrop-filter: saturate(150%) blur(10px); }
 .search-box input { box-shadow: inset 0 1px 2px rgba(0,0,0,.03); transition: border-color .15s, box-shadow .15s; }
 .search-box input:focus { box-shadow: 0 0 0 3px rgba(255,107,53,.12); }
-.search-box button { box-shadow: 0 2px 8px rgba(255,107,53,.28); transition: transform .12s, background .12s; }
-.search-box button:active { transform: scale(.97); }
+.search-box > button { box-shadow: 0 2px 8px rgba(255,107,53,.28); transition: transform .12s, background .12s; }
+.search-box > button:active { transform: scale(.97); }
 
 /* 歌曲行：平滑过渡 + 左侧激活条 */
 .song-row { position: relative; transition: background .14s, transform .14s; border-radius: 9px; }
@@ -559,7 +571,7 @@ body { background: linear-gradient(180deg, #fdfdfd 0%, #f7f7f9 100%); }
   .mini-btn { min-width: 40px; min-height: 40px; }
   .source-item { min-height: 40px; }
   .history-item { min-height: 40px; display: flex; align-items: center; }
-  .search-box button { min-height: 40px; }
+  .search-box > button { min-height: 40px; }
   .retry-btn { min-height: 40px; }
   .lyric-header button { min-width: 40px; min-height: 40px; display: flex; align-items: center; justify-content: center; margin: -12px -10px -12px 0; }
   .quality-select { min-height: 40px; }
@@ -732,11 +744,11 @@ body { background: linear-gradient(180deg, #fdfdfd 0%, #f7f7f9 100%); }
   .play-gate { background: rgba(0,0,0,.75); }
   .play-gate-card { background: var(--panel); }
   /* 主色按钮在暗底上提亮一档：#f5632a 对比 3.1，#ff7a45 对比 3.6 */
-  .search-box button, .retry-btn, .play-btn, .play-gate-card button,
+  .search-box > button, .retry-btn, .play-btn, .play-gate-card button,
   .modal-actions button.primary, .tag-chip:hover, .nav-item.active {
     background: #ff7a45; color: #141418;
   }
-  .search-box button:hover, .retry-btn:hover, .play-btn:hover,
+  .search-box > button:hover, .retry-btn:hover, .play-btn:hover,
   .play-btn.loading, .play-gate-card button:hover, .modal-actions button.primary:hover {
     background: #ff8f5f;
   }

@@ -794,16 +794,45 @@ function fillRecommendSources() {
 
 // ── 搜索历史 ───────────────────────────────────────────
 const HISTORY_MAX = 20; // 存储与展示使用同一上限，避免存了却点不到
+let historyIndex = -1;  // 键盘高亮的下拉项索引：-1 = 未进入列表
 function renderSearchHistory() {
   const box = $("searchHistory");
-  if (!searchHistory.length) { box.innerHTML = ""; return; }
+  if (!searchHistory.length) { box.innerHTML = ""; historyIndex = -1; return; }
   box.innerHTML = `<div class="history-title">最近搜索 <button id="clearHistory">清空</button></div>` +
     // 展示上限与存储上限保持一致：存 20 条只显示 8 条时，第 9~20 条永远点不到
-    searchHistory.slice(0, HISTORY_MAX).map((k) => `<button class="history-item" data-k="${esc(k)}">${esc(k)}</button>`).join("");
+    `<div class="history-list" role="listbox" aria-label="最近搜索">` +
+    searchHistory.slice(0, HISTORY_MAX).map((k, i) => `<div class="history-item" role="option" id="history-opt-${i}" data-k="${esc(k)}" aria-selected="false" tabindex="-1">${esc(k)}</div>`).join("") +
+    `</div>`;
   box.querySelectorAll(".history-item").forEach((el) => {
-    el.onclick = () => { $("searchInput").value = el.dataset.k; box.classList.remove("show"); doSearch(); };
+    el.onclick = () => { $("searchInput").value = el.dataset.k; closeHistory(); doSearch(); };
   });
   $("clearHistory").onclick = (e) => { e.stopPropagation(); searchHistory = []; saveJSON("mf_history", []); renderSearchHistory(); };
+}
+/** 关闭历史下拉并把焦点还给输入框 */
+function closeHistory() {
+  const box = $("searchHistory");
+  if (box) box.classList.remove("show");
+  historyIndex = -1;
+  const inp = $("searchInput");
+  if (inp && document.activeElement !== inp && document.activeElement !== document.body) inp.focus();
+}
+/** 高亮第 i 条历史（-1 取消高亮），并把它滚进视野 */
+function highlightHistory(i) {
+  const box = $("searchHistory");
+  if (!box) return;
+  const items = [...box.querySelectorAll(".history-item")];
+  if (!items.length) return;
+  historyIndex = Math.max(-1, Math.min(i, items.length - 1));
+  items.forEach((el, idx) => {
+    const on = idx === historyIndex;
+    el.classList.toggle("active", on);
+    el.setAttribute("aria-selected", String(on));
+  });
+  if (historyIndex >= 0) {
+    items[historyIndex].scrollIntoView({ block: "nearest" });
+    // 焦点跟着高亮走，读屏用户才能听到当前选到哪一条
+    items[historyIndex].focus({ preventScroll: true });
+  }
 }
 function addHistory(kw) {
   searchHistory = [kw, ...searchHistory.filter((k) => k !== kw)].slice(0, HISTORY_MAX);
@@ -811,7 +840,17 @@ function addHistory(kw) {
   renderSearchHistory();
 }
 $("searchInput").onfocus = () => { if (searchHistory.length) $("searchHistory").classList.add("show"); };
-$("searchInput").onblur = () => setTimeout(() => $("searchHistory").classList.remove("show"), 150);
+// 失焦延时关闭会让「Tab 进历史项」时焦点已经落到一个正在消失的元素上，
+// 浏览器把焦点丢回 body，键盘用户根本选不了历史词。改成用焦点进出判断：
+// 焦点还在搜索框或历史下拉内部时不关闭。
+$("searchInput").onblur = () => {
+  setTimeout(() => {
+    const active = document.activeElement;
+    const box = $("searchHistory");
+    const stillInside = active && (active.id === "searchInput" || (box && box.contains(active)));
+    if (!stillInside && box) box.classList.remove("show");
+  }, 150);
+};
 $("clearSearch").onclick = () => {
   $("searchInput").value = "";
   $("searchInput").focus();
@@ -827,14 +866,30 @@ $("clearSearch").onclick = () => {
  * 或者遮罩一直挡着界面。统一走这两个函数保证两者状态一致。
  */
 function openSidebar() {
-  $("sidebar").classList.add("open");
+  const sb = $("sidebar");
+  sb.classList.add("open");
   const scrim = $("sidebarScrim");
   if (scrim) scrim.classList.add("show");
+  // 打开后焦点必须进到面板里：否则键盘用户还停在被遮住的页面上，
+  // Tab 会一路走到看不见的地方，也不知道面板已经打开。
+  const first = sb.querySelector(".nav-item") || sb.querySelector("button");
+  if (first) {
+    openSidebar._prevFocus = document.activeElement;
+    first.focus({ preventScroll: true });
+  }
 }
 function closeSidebar() {
-  $("sidebar").classList.remove("open");
+  const sb = $("sidebar");
+  const wasOpen = sb.classList.contains("open");
+  sb.classList.remove("open");
   const scrim = $("sidebarScrim");
   if (scrim) scrim.classList.remove("show");
+  // 关闭时把焦点还给打开它的按钮，否则焦点会停在已被隐藏的侧栏里。
+  if (wasOpen) {
+    const prev = openSidebar._prevFocus;
+    openSidebar._prevFocus = null;
+    if (prev && prev.isConnected && prev.offsetParent !== null) prev.focus({ preventScroll: true });
+  }
 }
 function toggleSidebar() {
   if ($("sidebar").classList.contains("open")) closeSidebar();
@@ -936,7 +991,70 @@ async function doSearch(fresh = false) {
   }
 }
 $("searchBtn").onclick = () => doSearch(); // 不能直接绑定：事件对象会被当成 fresh 参数，导致每次都绕过缓存
-$("searchInput").onkeydown = (e) => { if (e.key === "Enter") doSearch(); };
+$("searchInput").onkeydown = (e) => {
+  // 中文输入法还在组合拼音时按回车，是"选定当前候选词"，不是"提交搜索"。
+  // 此时 e.isComposing 为 true，必须放行给输入法，否则会触发一次半成品搜索
+  //（搜的是没选完的拼音），再选完词又搜一次，用户看到两次结果来回跳。
+  if (e.isComposing || e.keyCode === 229) return;
+  const box = $("searchHistory");
+  const hasHistory = box && box.classList.contains("show") && box.querySelectorAll(".history-item").length;
+  if (hasHistory && (e.key === "ArrowDown" || e.key === "ArrowUp")) {
+    e.preventDefault();
+    // ↓ 从输入框进入列表第一项；已在列表中则上下移动；到顶/底后回到输入框
+    const step = e.key === "ArrowDown" ? 1 : -1;
+    const next = historyIndex < 0 ? (step > 0 ? 0 : 0) : historyIndex + step;
+    if (next < 0) { highlightHistory(-1); $("searchInput").focus(); }
+    else highlightHistory(next);
+    return;
+  }
+  if (hasHistory && e.key === "Escape") {
+    e.preventDefault();
+    closeHistory();
+    return;
+  }
+  if (e.key === "Enter") {
+    // 已经用方向键选中了某条历史，直接用它搜索，不用输入框里的文字
+    if (hasHistory && historyIndex >= 0) {
+      const sel = box.querySelectorAll(".history-item")[historyIndex];
+      if (sel) {
+        e.preventDefault();
+        $("searchInput").value = sel.dataset.k;
+        closeHistory();
+        doSearch();
+        return;
+      }
+    }
+    doSearch();
+  }
+};
+// 历史列表项自身的键盘操作（焦点已在列表内时）
+document.addEventListener("keydown", (e) => {
+  const box = $("searchHistory");
+  if (!box || !box.classList.contains("show")) return;
+  const item = e.target && e.target.closest && e.target.closest(".history-item");
+  if (!item) return;
+  if (e.key === "Enter" || e.key === " ") {
+    e.preventDefault();
+    // 必须 stopImmediatePropagation：全局快捷键监听器也挂在 document 上，
+    // 普通 stopPropagation 只阻止冒泡到 document 之外，挡不住同一个元素上的另一个监听器。
+    e.stopImmediatePropagation();
+    $("searchInput").value = item.dataset.k;
+    closeHistory();
+    doSearch();
+  } else if (e.key === "ArrowUp" || e.key === "ArrowDown") {
+    e.preventDefault();
+    e.stopImmediatePropagation();
+    const items = [...box.querySelectorAll(".history-item")];
+    const idx = items.indexOf(item);
+    const next = e.key === "ArrowDown" ? idx + 1 : idx - 1;
+    if (next < 0) { highlightHistory(-1); $("searchInput").focus(); }
+    else highlightHistory(next);
+  } else if (e.key === "Escape") {
+    e.preventDefault();
+    e.stopImmediatePropagation();
+    closeHistory();
+  }
+});
 
 function songRow(s, i) {
   const fav = favorites.some((f) => favKey(f) === favKey(s));
@@ -1884,7 +2002,11 @@ document.addEventListener("keydown", (e) => {
   if (typing) return;
   // 弹窗打开时不能响应播放/切歌快捷键：否则空格会触发弹窗背后开始/停止播放
   if ($("modal") && $("modal").style.display !== "none") return;
-  if (e.code === "Space") { e.preventDefault(); $("playBtn").click(); }
+  // 焦点在按钮上时，空格/回车属于这个按钮（HTML 原生行为），不能抢来当播放快捷键。
+  // 之前只判断了 INPUT/TEXTAREA/SELECT，按钮被漏掉：实测在「搜索」按钮上按空格，
+  // 触发的却是播放/暂停，搜索按钮自己完全没反应。
+  const onButton = document.activeElement && document.activeElement.tagName === "BUTTON";
+  if (e.code === "Space" && !onButton) { e.preventDefault(); $("playBtn").click(); }
   else if (e.key === "ArrowLeft") { e.preventDefault(); $("prevBtn").click(); }
   else if (e.key === "ArrowRight") { e.preventDefault(); $("nextBtn").click(); }
 });
