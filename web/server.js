@@ -1170,6 +1170,9 @@ const DEFAULT_PROXY_HOSTS = [
   "5sing.com", "htqyy.com", "gequbao.com", "shuyinfm.com", "lrcgc.com", "followlyrics.com",
   "kugou.com", "music.126.net", "suol.cc",
   "youtube.com", "ytimg.com", "googlevideo.com", "audiomack.com", "suno.ai", "udio.com",
+  // 封面图床：猫耳FM(static.maoercdn.com) / udio(imagedelivery.net)
+  // 实测这两个域名的封面走代理会被 403 拦掉，界面全是灰色占位图。
+  "maoercdn.com", "imagedelivery.net",
   // 歌词与工具
   "jsdelivr.net", "gitee.com", "kuaishou.com", "xiaomi.com",
   // 代理后端
@@ -1228,11 +1231,29 @@ app.get("/api/proxy", async (req, res) => {
       if (/^https?:$/.test(ru.protocol)) safeReferer = referer;
     } catch { /* 用默认值 */ }
   }
+  // 部分图床有防盗链策略，两种方向都踩过坑：
+  //  - 猫耳 static.maoercdn.com：只要带了 Referer 就被「Referer ACL」403，
+  //    完全不带反而 200（它校验的是"有没有可疑来源"，不是"对不对"）。
+  //  - udio imagedelivery.net：需要站点根 Referer。
+  // 前端不该知道每个图床的规矩，这里按域名自动调整。
+  const HOST_REFERER = {
+    "imagedelivery.net": "https://udio.com/",
+  };
+  // 这些域名必须「不带 Referer」，否则上游直接 403
+  const STRIP_REFERER_HOSTS = ["maoercdn.com"];
+  let stripReferer = false;
+  for (const domain of STRIP_REFERER_HOSTS) {
+    if (host === domain || host.endsWith("." + domain)) { stripReferer = true; break; }
+  }
+  for (const [domain, ref] of Object.entries(HOST_REFERER)) {
+    if (host === domain || host.endsWith("." + domain)) { safeReferer = ref; break; }
+  }
   try {
     const headers = {
-      Referer: safeReferer,
       "User-Agent": getParam("ua") || "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120 Safari/537.36",
     };
+    // 该图床带 Referer 会被 ACL 拒绝 → 完全不发 Referer 头
+    if (!stripReferer) headers.Referer = safeReferer;
     if (req.headers.range) headers.Range = req.headers.range;
     // 用原生 http/https，避免插件对 axios 全局实例的污染；重定向也要经过白名单校验
     const doRequest = (urlObj, redirects = 5) =>
@@ -1271,8 +1292,17 @@ app.get("/api/proxy", async (req, res) => {
     if (isAudioM4s && /video\/mp4|application\/octet-stream/i.test(String(response.headers["content-type"] || ""))) {
       res.setHeader("Content-Type", "audio/mp4");
     }
+    // 有些图床（猫耳 static.maoercdn.com）把图片标成 application/force-download，
+    // 浏览器 <img> 遇到非 image/* 类型会拒绝渲染 → 界面全是灰色占位图。
+    // 按扩展名推断真实类型补回去。
+    const rawCtype = String(response.headers["content-type"] || "");
+    if (!/^image\//i.test(rawCtype) && /\.(jpe?g|png|gif|webp|avif|svg|bmp)(\?|$|%3F)/i.test(target.pathname + target.search)) {
+      const ext = (target.pathname.match(/\.(jpe?g|png|gif|webp|avif|svg|bmp)$/i) || [])[1]?.toLowerCase();
+      const map = { jpg: "image/jpeg", jpeg: "image/jpeg", png: "image/png", gif: "image/gif", webp: "image/webp", avif: "image/avif", svg: "image/svg+xml", bmp: "image/bmp" };
+      if (map[ext]) res.setHeader("Content-Type", map[ext]);
+    }
     // 浏览器/CDN 缓存：封面图片可长缓存；音频签名 URL 有效期有限，短缓存即可
-    const ctype = String(response.headers["content-type"] || "");
+    const ctype = String(res.getHeader("Content-Type") || response.headers["content-type"] || "");
     if (/^image\//i.test(ctype)) {
       res.setHeader("Cache-Control", "public, max-age=86400");
     } else if (/audio|video|octet-stream/i.test(ctype)) {

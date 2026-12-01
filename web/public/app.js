@@ -747,6 +747,28 @@ $("clearSearch").onclick = () => {
 };
 
 // ── 导航 ───────────────────────────────────────────────
+/**
+ * 移动端侧边栏的开关。侧边栏与遮罩必须同步：
+ * 只切侧边栏的 .open 类，遮罩不知道面板开没开 → 点击主区域关不掉，
+ * 或者遮罩一直挡着界面。统一走这两个函数保证两者状态一致。
+ */
+function openSidebar() {
+  $("sidebar").classList.add("open");
+  const scrim = $("sidebarScrim");
+  if (scrim) scrim.classList.add("show");
+}
+function closeSidebar() {
+  $("sidebar").classList.remove("open");
+  const scrim = $("sidebarScrim");
+  if (scrim) scrim.classList.remove("show");
+}
+function toggleSidebar() {
+  if ($("sidebar").classList.contains("open")) closeSidebar();
+  else openSidebar();
+}
+const sidebarScrim = $("sidebarScrim");
+if (sidebarScrim) sidebarScrim.onclick = closeSidebar;
+
 function switchView(view, opt = {}) {
   document.querySelectorAll(".nav-item").forEach((b) => b.classList.toggle("active", b.dataset.view === view));
   currentView = view;
@@ -757,7 +779,7 @@ function switchView(view, opt = {}) {
     search: "搜索音乐", recommend: "推荐歌单", latest: "最新歌曲",
     toplists: "排行榜", plugins: "音源管理",
   }[view];
-  $("sidebar").classList.remove("open");
+  closeSidebar();
   // 同步 URL hash（可分享、可后退），并持久化视图；opt.restore 时跳过避免覆盖子页面状态
   if (!location.hash || location.hash.slice(1) !== view) history.replaceState(null, "", "#" + view);
   if (!opt.restore) saveNav({ view });
@@ -775,7 +797,7 @@ function switchView(view, opt = {}) {
 document.querySelectorAll(".nav-item").forEach((btn) => { btn.onclick = () => switchView(btn.dataset.view); });
 $("recommendSource").onchange = () => { if (currentView === "recommend") loadRecommendTags(); };
 $("toplistSource").onchange = () => { if (currentView === "toplists") loadToplists(); };
-$("menuBtn").onclick = () => $("sidebar").classList.toggle("open");
+$("menuBtn").onclick = () => toggleSidebar();
 
 // ── 搜索 ───────────────────────────────────────────────
 async function doSearch(fresh = false) {
@@ -1491,6 +1513,30 @@ const savedVolume = Number(loadJSON("mf_volume", 0.8));
 audio.volume = Number.isFinite(savedVolume) ? Math.min(1, Math.max(0, savedVolume)) : 0.8;
 $("volume").value = audio.volume;
 $("quality").value = loadJSON("mf_quality", "standard");
+/**
+ * 窄屏（≤460px）播放器横向空间不足，音质下拉只放得下 1~2 个字，
+ * 原生 select 会把「标准」裁成「标」，用户看不懂。
+ * 窄屏改用单字文案（标/高/无），宽屏恢复全称。
+ * 只改 option 的显示文本，不改 value —— 所有逻辑读的都是 value。
+ */
+const QUALITY_LABELS = {
+  standard: { full: "标准", short: "标" },
+  high: { full: "高音质", short: "高" },
+  super: { full: "无损", short: "无" },
+};
+const narrowQuality = window.matchMedia("(max-width: 460px)");
+function applyQualityLabels(narrow) {
+  const sel = $("quality");
+  for (const opt of sel.options) {
+    const l = QUALITY_LABELS[opt.value];
+    if (!l) continue;
+    const text = narrow ? l.short : l.full;
+    if (opt.textContent !== text) opt.textContent = text;
+  }
+  sel.title = narrow ? "音质（当前：" + (QUALITY_LABELS[sel.value]?.full || sel.value) + "）" : "音质";
+}
+applyQualityLabels(narrowQuality.matches);
+narrowQuality.addEventListener("change", (e) => applyQualityLabels(e.matches));
 $("quality").onchange = () => {
   saveJSON("mf_quality", $("quality").value);
   if (currentIndex < 0) return;
@@ -1561,10 +1607,27 @@ function highlightLyric(t) {
     if (el) el.scrollIntoView({ behavior: "smooth", block: "center" });
   }
 }
-function openLyric() { $("lyricPanel").classList.add("open"); }
-function closeLyric() { $("lyricPanel").classList.remove("open"); }
-$("lyricBtn").onclick = () => $("lyricPanel").classList.toggle("open");
-$("lyricClose").onclick = () => $("lyricPanel").classList.remove("open");
+// 歌词面板的开关统一走这两个函数，保证「面板状态」与「遮罩状态」永远同步。
+// 之前只切面板的 .open 类，遮罩（.lyric-scrim）无从得知面板开没开。
+function openLyric() {
+  $("lyricPanel").classList.add("open");
+  const scrim = $("lyricScrim");
+  if (scrim) scrim.classList.add("show");
+}
+function closeLyric() {
+  $("lyricPanel").classList.remove("open");
+  const scrim = $("lyricScrim");
+  if (scrim) scrim.classList.remove("show");
+}
+function toggleLyric() {
+  if ($("lyricPanel").classList.contains("open")) closeLyric();
+  else openLyric();
+}
+$("lyricBtn").onclick = toggleLyric;
+$("lyricClose").onclick = closeLyric;
+// 点击遮罩关闭歌词面板：面板宽 380px 会盖住右侧内容，没有遮罩用户点不到被挡住的界面
+const lyricScrim = $("lyricScrim");
+if (lyricScrim) lyricScrim.onclick = closeLyric;
 
 // ── 键盘快捷键 ─────────────────────────────────────────
 document.addEventListener("keydown", (e) => {
@@ -1580,8 +1643,10 @@ document.addEventListener("keydown", (e) => {
   }
   if (e.key === "Escape") {
     hideModal();
-    $("lyricPanel").classList.remove("open");
-    $("sidebar").classList.remove("open");
+    // 必须走 closeLyric()/closeSidebar()，不能直接 classList.remove("open")：
+    // 那样只会隐藏面板，遮罩会留在屏幕上挡住整个界面。
+    closeLyric();
+    closeSidebar();
     $("searchHistory").classList.remove("show");
     hidePlayGate();
     return;

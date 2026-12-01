@@ -58,9 +58,21 @@ body {
 .source-noplay { font-size: 11px; color: #6a6a74; opacity: .6; flex-shrink: 0; }
 .source-star { font-size: 10px; color: #ffb340; flex-shrink: 0; }
 .section-title { display: flex; align-items: center; gap: 6px; }
-.section-title > span { flex: 1; }
-.mini-btn { background: #33333c; color: #b8b8c0; border: 1px solid #404049; border-radius: 5px; font-size: 10px; padding: 3px 7px; cursor: pointer; }
-.mini-btn:hover { background: var(--primary); color: #fff; border-color: var(--primary); }
+/* 标题不换行：三个小按钮（自动/推荐/全选）占位后，
+   「音源（点击筛选）」会被压成两行，侧边栏顶部显得凌乱。
+   空间不够时优先压缩按钮（flex-shrink），标题保持一行。 */
+.section-title > span { flex: 1; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
+/* 音源区的小按钮：深色底 + 浅色字。悬停时用浅底深字而不是反过来 ——
+   早期版本这里定义过两组 .mini-btn（深底浅字 / 透明底灰字），
+   后者把 hover 的 background 也覆盖成了 var(--primary)，
+   与同组的 color: var(--primary) 撞在一起 → 悬停时文字与背景同色，完全看不见。 */
+.mini-btn {
+  background: #33333c; color: #b8b8c0; border: 1px solid #404049; border-radius: 5px;
+  font-size: 10px; padding: 3px 7px; cursor: pointer; flex-shrink: 0;
+  transition: background .12s, color .12s, border-color .12s;
+}
+.mini-btn:hover { background: #3d3d47; color: #fff; border-color: #565663; }
+.mini-btn:active { transform: scale(.96); }
 .sidebar-footer { font-size: 11px; color: #5a5a63; padding: 16px 8px 0; border-top: 1px solid #2e2e36; margin-top: 16px; }
 .loading { color: var(--muted); padding: 14px; text-align: center; font-size: 13px; }
 
@@ -105,14 +117,20 @@ body {
 .error-state { text-align: center; padding: 80px 20px; color: var(--muted); }
 .retry-btn { margin-top: 16px; background: var(--primary); color: #fff; border: none; border-radius: 8px; padding: 8px 20px; cursor: pointer; font-size: 13px; }
 .retry-btn:hover { background: #e85d2a; }
-.mini-btn { float: right; background: transparent; border: 1px solid #444; color: #999; border-radius: 5px; padding: 2px 7px; font-size: 10px; cursor: pointer; }
-.mini-btn:hover { border-color: var(--primary); color: var(--primary); }
 .menu-btn { display: none; background: transparent; border: none; font-size: 20px; cursor: pointer; color: var(--text); }
 
 /* 搜索框与历史 */
-.search-input-wrap { position: relative; flex: 1; }
-.search-input-wrap input { width: 100%; }
-.clear-search { position: absolute; right: 10px; top: 50%; transform: translateY(-50%); border: none; background: transparent; color: var(--muted); cursor: pointer; font-size: 12px; display: none; }
+.search-input-wrap { position: relative; flex: 1; min-width: 0; }
+/* input 宽度不能是 100%：✕ 按钮是绝对定位在 right:10px 的，
+   100% 宽度会让输入的文字被 ✕ 盖住（实测长关键词时最后几个字看不见）。
+   用 calc 预留出按钮的空间。 */
+.search-input-wrap input { width: 100%; padding-right: 34px; }
+.clear-search {
+  position: absolute; right: 10px; top: 50%; transform: translateY(-50%);
+  border: none; background: transparent; color: var(--muted); cursor: pointer;
+  font-size: 12px; display: none; line-height: 1; padding: 6px; border-radius: 4px;
+}
+.clear-search:hover { color: var(--text); background: var(--hover); }
 .search-input-wrap input:not(:placeholder-shown) + .clear-search { display: block; }
 .search-history { display: none; position: absolute; top: calc(100% + 6px); left: 0; right: 0; background: var(--panel); border: 1px solid var(--border); border-radius: 10px; box-shadow: 0 8px 28px rgba(0,0,0,.12); padding: 10px; z-index: 20; }
 .search-history.show { display: block; }
@@ -163,6 +181,12 @@ body {
 .song-duration { color: var(--muted); font-size: 12px; flex-shrink: 0; }
 .play-hint { color: var(--primary); font-size: 12px; flex-shrink: 0; opacity: 0; }
 .song-row:hover .play-hint { opacity: 1; }
+/* 无悬停能力的设备（触屏平板/手机）永远没有 hover 态，
+   收藏按钮与播放提示会一直隐形 —— 必须常显，否则触屏用户无法收藏。 */
+@media (hover: none) {
+  .row-fav { opacity: 1; }
+  .play-hint { opacity: .55; }
+}
 
 /* 榜单广场 */
 .toplist-summary { color: var(--muted); font-size: 13px; margin-bottom: 20px; }
@@ -257,8 +281,12 @@ body {
 .player-extra { margin-left: auto; display: flex; align-items: center; gap: 14px; }
 .time-info { color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; }
 .quality-select { border: 1px solid var(--border); border-radius: 6px; padding: 5px 8px; font-size: 12px; background: #fff; }
-.text-btn { border: 1px solid var(--border); background: #fff; border-radius: 6px; padding: 5px 11px; font-size: 12px; cursor: pointer; }
+/* nowrap 很关键：播放器横向空间紧张时，「歌词」两字会被压成竖排（一行一个字），
+   按钮高度也被撑高。短标签一律不换行，空间不够时压缩 padding 而不是压字。 */
+.text-btn { border: 1px solid var(--border); background: #fff; border-radius: 6px; padding: 5px 11px; font-size: 12px; cursor: pointer; white-space: nowrap; }
 .text-btn:hover { border-color: var(--primary); color: var(--primary); }
+/* 按钮的「图标 / 文字」双形态：宽屏显示文字，窄屏换成图标给标题腾空间 */
+.text-btn .btn-icon { display: none; font-size: 14px; line-height: 1; }
 .volume { width: 84px; accent-color: var(--primary); }
 
 /* 歌词面板 */
@@ -335,12 +363,18 @@ body {
 .modal-actions button.primary { background: var(--primary); color: #fff; border-color: var(--primary); }
 .modal-actions button.primary:hover { background: #e85d2a; }
 
+/* Toast 贴在播放器正上方：bottom 92px 时它悬浮在列表中间偏下，
+   会盖住最后几行歌曲内容。收到 bottom:84px 紧贴播放器上沿，
+   加阴影做出"从播放器升起"的层次感。 */
 .toast {
-  position: fixed; bottom: 92px; left: 50%; transform: translateX(-50%) translateY(12px);
-  background: #24242a; color: #fff; padding: 10px 20px; border-radius: 8px; font-size: 13px;
-  opacity: 0; pointer-events: none; transition: all .25s; z-index: 50;
+  position: fixed; bottom: 84px; left: 50%; transform: translateX(-50%) translateY(12px);
+  background: #24242a; color: #fff; padding: 10px 20px; border-radius: 10px; font-size: 13px;
+  opacity: 0; pointer-events: none; transition: opacity .25s, transform .25s; z-index: 50;
+  max-width: min(92vw, 460px); text-align: center; line-height: 1.5;
+  box-shadow: 0 8px 24px rgba(20,20,30,.24);
 }
 .toast.show { opacity: 1; transform: translateX(-50%) translateY(0); }
+.toast.toast-error { background: #b3261e; }
 
 /* ── 质感增强 ───────────────────────────── */
 :root {
@@ -438,6 +472,55 @@ body { background: linear-gradient(180deg, #fdfdfd 0%, #f7f7f9 100%); }
   margin-bottom: 4px; border-bottom: 1px dashed #33333c;
 }
 
+/* 遮罩层：移动端侧边栏 / 桌面端歌词面板打开时，点击遮罩关闭。
+   z-index 卡在对应面板之下（侧边栏 40、歌词面板 25），保证面板本身可点。 */
+.sidebar-scrim {
+  position: fixed; inset: 0; bottom: 76px; z-index: 39;
+  background: rgba(15,15,20,.45); backdrop-filter: blur(1px);
+  opacity: 0; pointer-events: none; transition: opacity .22s ease;
+}
+.sidebar-scrim.show { opacity: 1; pointer-events: auto; }
+.lyric-scrim {
+  position: fixed; inset: 0; bottom: 76px; z-index: 24;
+  background: rgba(15,15,20,.18);
+  opacity: 0; pointer-events: none; transition: opacity .25s ease;
+}
+.lyric-scrim.show { opacity: 1; pointer-events: auto; }
+
+/* 键盘可达性：只在键盘导航时显示焦点环，鼠标点击不显示 */
+:focus-visible {
+  outline: 2px solid var(--primary);
+  outline-offset: 2px;
+  border-radius: 4px;
+}
+.nav-item:focus-visible, .mini-btn:focus-visible, .text-btn:focus-visible,
+.player-controls button:focus-visible, .fav-btn:focus-visible,
+.alt-btn:focus-visible, .alt-item:focus-visible, .tag-chip:focus-visible,
+.retry-btn:focus-visible, .history-item:focus-visible {
+  outline-offset: 1px;
+}
+
+/* 触摸目标：移动端按钮至少 40×40，避免误触 */
+@media (pointer: coarse) {
+  .player-controls button { min-width: 40px; min-height: 40px; display: flex; align-items: center; justify-content: center; }
+  .fav-btn, .alt-btn, .text-btn { min-height: 34px; }
+  .row-fav { min-width: 32px; min-height: 32px; display: inline-flex; align-items: center; justify-content: center; }
+  .clear-search { min-width: 28px; min-height: 28px; }
+}
+
+/* 尊重系统「减少动态效果」设置 */
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: .01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: .01ms !important;
+    scroll-behavior: auto !important;
+  }
+  .song-row:hover { transform: none; }
+  .toplist-card:hover, .sheet-card:hover { transform: none; }
+  .lyric-line { transition: none; }
+}
+
 @media (max-width: 800px) {
   .menu-btn { display: block; }
   .sidebar { position: fixed; left: 0; top: 0; bottom: 76px; width: 240px; z-index: 40; transform: translateX(-100%); transition: transform .22s ease; box-shadow: 4px 0 24px rgba(0,0,0,.15); }
@@ -449,10 +532,56 @@ body { background: linear-gradient(180deg, #fdfdfd 0%, #f7f7f9 100%); }
   .view-title { min-width: auto; font-size: 15px; }
   .content { padding: 18px 14px; }
   .track-info { width: auto; }
-  .player-extra .volume-wrap, .quality-select, .time-info { display: none; }
   .player-body { padding: 0 14px; gap: 12px; }
   .player-extra { gap: 8px; }
   .lyric-panel { width: 100%; }
   .shortcut-hint { display: none; }
   .row-fav { opacity: 1; }
+  /* 移动端不再隐藏音量/音质/时间 —— 之前全部 display:none，
+     手机用户既调不了音量也切不了音质，播放器只剩一个播放按钮。
+     改为压缩尺寸保留功能：音量滑块变窄、时间只留当前时间。 */
+  .player-extra .volume-wrap { display: flex; }
+  .player-extra .volume { width: 56px; }
+  .player-extra .volume-icon { display: none; }
+  .quality-select { display: block; max-width: 74px; padding: 4px 4px; font-size: 11px; }
+  .time-info { display: block; font-size: 11px; }
+  /* 极窄屏（iPhone SE 等）才真正舍弃次要项，先保住播放/切歌/音量 */
+}
+
+@media (max-width: 460px) {
+  /* 窄屏（iPhone SE 等）空间严重不足：390px 下播放器各控件加起来超宽 ~42px，
+     标题区被压到只剩几像素（「未选择歌曲」被截成一个「未」字）。
+     取舍：保留播放控制 / 音量 / 歌词（高频操作），
+     音质选择器用原生 select 的 size=1 紧凑渲染（宽度按内容自适应，最窄约 46px），
+     放在播放条内而不是浮起来 —— 浮起来会遮挡内容区（歌单列表底部）。 */
+  .player-extra .time-info { display: none; }
+  .player-extra .volume { width: 40px; }
+  .player-controls { gap: 4px; }
+  .player-controls button { min-width: 34px; min-height: 34px; font-size: 17px; }
+  .player-controls .play-btn { width: 36px; height: 36px; font-size: 15px; }
+  .track-info { gap: 7px; flex: 1; min-width: 0; }
+  .track-art { width: 36px; height: 36px; }
+  .track-text { flex: 1; min-width: 0; }
+  .fav-btn { font-size: 17px; padding: 2px; }
+  .player-body { gap: 5px; padding: 0 10px; }
+  .player-extra { gap: 4px; }
+  .text-btn { padding: 5px 7px; font-size: 11px; }
+  /* 紧凑 select：窄屏下 option 文案被 JS 换成单字（标/高/无）。
+     宽度必须容得下「1 个汉字 + 下拉箭头」：40px 时 Chrome 把文字挤掉只剩箭头，
+     给到 48px 才够（11px 字号的中文约 11px + 箭头区 14px + 内边距 8px）。 */
+  .quality-select {
+    max-width: 48px; font-size: 11px; padding: 4px 0 4px 5px;
+    background-position: right 2px center; padding-right: 13px;
+    text-indent: 0;
+  }
+  /* 「歌词」改用图标形态：省下约 24px 给标题区（实测标题只剩 39px，会显示成「未...」） */
+  .text-btn .btn-icon { display: inline; }
+  .text-btn .btn-label { display: none; }
+  .text-btn { padding: 5px 6px; }
+  /* 音量滑块再收窄 8px */
+  .player-extra .volume { width: 32px; }
+  /* 继续压缩次要控件，把空间让给标题（窄屏下标题只剩 53px，4 个汉字需要 60px） */
+  .player-controls button { min-width: 30px; }
+  .track-art { width: 32px; height: 32px; }
+  .fav-btn { width: 18px; }
 }
