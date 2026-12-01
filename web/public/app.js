@@ -101,12 +101,22 @@ async function safePlay(el) {
 function showPlayGate(el) {
   const gate = $("playGate");
   if (!gate) return;
+  const wasHidden = gate.style.display === "none";
   gate._target = el || audio;
   gate.style.display = "flex";
+  // 全屏遮罩出现后 Tab 不能停留在背后的控件上；把焦点放到唯一的操作按钮。
+  if (wasHidden) {
+    gate._prevFocus = document.activeElement !== document.body ? document.activeElement : null;
+    if ($("playGateBtn")) $("playGateBtn").focus();
+  }
 }
 function hidePlayGate() {
   const gate = $("playGate");
-  if (gate) gate.style.display = "none";
+  if (!gate || gate.style.display === "none") return;
+  gate.style.display = "none";
+  const prev = gate._prevFocus;
+  gate._prevFocus = null;
+  if (prev && prev.isConnected) prev.focus();
 }
 // 遮罩按钮：这次点击是真实手势，直接对目标播放
 if ($("playGateBtn")) {
@@ -209,6 +219,12 @@ function toast(msg, type = "") {
 function showModal(opt) {
   const m = $("modal");
   if (!m) return;
+  // 记录打开前的焦点，关闭后归还：否则键盘用户会被丢回 document.body，
+  // 下一次 Tab 从页面顶部重新开始，找不到刚才的操作位置。
+  // 弹窗已打开时不要覆盖——那时 activeElement 是弹窗内的按钮。
+  if (m.style.display === "none" && document.activeElement && document.activeElement !== document.body) {
+    showModal._prevFocus = document.activeElement;
+  }
   $("modalIcon").textContent = opt.icon || "ℹ️";
   $("modalTitle").textContent = opt.title || "提示";
   $("modalMsg").innerHTML =
@@ -224,9 +240,23 @@ function showModal(opt) {
     acts.appendChild(btn);
   });
   m.style.display = "flex";
+  // 焦点进入弹窗：直接聚焦首个按钮，键盘用户可立即 Enter 确认。
+  // 没有按钮时聚焦卡片本身（tabindex=-1 由 HTML 提供）。
+  const firstBtn = acts.querySelector("button") || $("modalCard");
+  if (firstBtn) firstBtn.focus();
   // 点击遮罩空白处关闭（点卡片内部不关）
   if (!showModal._bound) {
     m.addEventListener("click", (ev) => { if (ev.target === m) hideModal(); });
+    // Tab 焦点圈在弹窗内：否则 Tab 会跑到弹窗背后的页面上，
+    // 用户看不见焦点在哪，还可能误操作被遮住的按钮。
+    document.addEventListener("keydown", (ev) => {
+      if (m.style.display === "none" || ev.key !== "Tab") return;
+      const btns = [...acts.querySelectorAll("button")];
+      if (!btns.length) return;
+      const first = btns[0], last = btns[btns.length - 1];
+      if (ev.shiftKey && document.activeElement === first) { ev.preventDefault(); last.focus(); }
+      else if (!ev.shiftKey && document.activeElement === last) { ev.preventDefault(); first.focus(); }
+    });
     showModal._bound = true;
   }
   clearTimeout(showModal._t);
@@ -234,7 +264,12 @@ function showModal(opt) {
 }
 function hideModal() {
   const m = $("modal");
-  if (m) m.style.display = "none";
+  if (!m || m.style.display === "none") return;
+  m.style.display = "none";
+  // 焦点归还给打开弹窗前的元素（若仍在 DOM 中）
+  const prev = showModal._prevFocus;
+  showModal._prevFocus = null;
+  if (prev && prev.isConnected) prev.focus();
 }
 
 function esc(s) {
@@ -612,6 +647,11 @@ async function init() {
 
 function renderSources() {
   const box = $("sourceList");
+  // 重绘会销毁当前聚焦的音源项：键盘用户按空格切换后焦点掉回 body，
+  // 下一次 Tab 要从页面顶部重新走一遍。记下 data-name，重绘后补回焦点。
+  const focusedSource = document.activeElement && document.activeElement.classList &&
+    document.activeElement.classList.contains("source-item")
+    ? document.activeElement.dataset.name : null;
   const searchable = plugins.filter((p) => p.methods.includes("search"));
   // 推荐源排前面
   searchable.sort((a, b) => (PREFERRED_SOURCES.includes(b.name) ? 1 : 0) - (PREFERRED_SOURCES.includes(a.name) ? 1 : 0));
@@ -634,7 +674,9 @@ function renderSources() {
       const st = sourceStatus[p.name];
       const stLabel = st === "ok" ? " · 实测有结果" : st === "fail" ? " · 实测失效" : st === "empty" ? " · 该关键词无结果" : "";
       const dotClass = st === "ok" ? " dot-ok" : st === "fail" ? " dot-fail" : st === "empty" ? " dot-empty" : "";
-      return `<div class="source-item ${enabledSources.has(p.name) ? "" : "off"}" data-name="${esc(p.name)}" title="${esc(p.name)}${preferred ? " · 推荐（实测稳定）" : canPlay ? " · 支持播放" : " · 仅搜索/歌词，无播放源"}${stLabel}">
+      const enabled = enabledSources.has(p.name);
+      // 音源项是开关：role=checkbox + aria-checked 让键盘/读屏用户知道当前开没开。
+      return `<div class="source-item ${enabled ? "" : "off"}" data-name="${esc(p.name)}" title="${esc(p.name)}${preferred ? " · 推荐（实测稳定）" : canPlay ? " · 支持播放" : " · 仅搜索/歌词，无播放源"}${stLabel}" tabindex="0" role="checkbox" aria-checked="${enabled}" aria-label="${esc(p.name)}，${enabled ? "已启用" : "已关闭"}">
       <span class="source-dot${dotClass}"></span><span class="source-name">${esc(p.name)}</span>
       ${preferred ? '<span class="source-star" title="实测稳定">★</span>' : ""}
       ${st === "fail" ? '<span class="source-noplay" title="实测失效">⚠</span>' : canPlay ? "" : '<span class="source-noplay" title="无播放能力">♪̸</span>'}
@@ -655,8 +697,19 @@ function renderSources() {
       renderSources();
       if (currentView === "search" && $("searchInput").value.trim()) doSearch();
     };
+    // 与歌曲行同理：div 开关必须自己处理 Enter/空格，并拦住全局快捷键。
+    el.onkeydown = (e) => {
+      if (e.key !== "Enter" && e.code !== "Space") return;
+      e.preventDefault();
+      e.stopPropagation();
+      el.click();
+    };
   });
   $("toggleAllSources").textContent = enabledSources.size === searchable.length ? "全不选" : "全选";
+  if (focusedSource) {
+    const again = [...box.querySelectorAll(".source-item")].find((el) => el.dataset.name === focusedSource);
+    if (again) again.focus();
+  }
 }
 $("autoSourcesBtn").onclick = () => {
   autoSourceMode = !autoSourceMode;
@@ -865,7 +918,9 @@ $("searchInput").onkeydown = (e) => { if (e.key === "Enter") doSearch(); };
 
 function songRow(s, i) {
   const fav = favorites.some((f) => favKey(f) === favKey(s));
-  return `<div class="song-row" data-i="${i}">
+  // 可聚焦 + 显式 button 语义：播放列表原本是 div+onclick，键盘用户完全无法选歌。
+  // aria-label 带上歌手，避免屏幕阅读器只读出「01 晴天」而分不清同名歌曲。
+  return `<div class="song-row" data-i="${i}" tabindex="0" role="button" aria-label="播放：${esc(s.title)} - ${esc(s.artist || "未知歌手")}">
     <div class="song-index">${String(i + 1).padStart(2, "0")}</div>
     ${s.artwork ? `<img class="song-art" src="${proxy(s.artwork)}" loading="lazy" onerror="this.classList.add('art-failed')">` : `<div class="song-art song-art-ph">♪</div>`}
     <div class="song-main">
@@ -884,6 +939,14 @@ function bindSongRows() {
       if (e.target.closest(".row-fav")) return;
       playlist = window.__songs || [];
       playIndex(+row.dataset.i);
+    };
+    // Enter/空格激活。必须 stopPropagation：否则全局快捷键的空格会同时
+    // 触发播放/暂停，刚选的歌立刻被暂停（方向键同理会顺手切下一首）。
+    row.onkeydown = (e) => {
+      if (e.key !== "Enter" && e.code !== "Space") return;
+      e.preventDefault();
+      e.stopPropagation();
+      row.click();
     };
   });
   document.querySelectorAll(".row-fav").forEach((btn) => {
@@ -952,7 +1015,7 @@ async function loadRecommendSheets(tag) {
     const sheets = r.data || [];
     if (!sheets.length) return emptyResult("📭", "暂无歌单", r.error || "换个分类试试");
     $("content").innerHTML = `<div class="back-bar"><button class="text-btn" onclick="loadRecommendTags()">← 返回分类</button></div>
-      <div class="sheet-grid">${sheets.map((s, i) => `<div class="sheet-card" data-i="${i}">
+      <div class="sheet-grid">${sheets.map((s, i) => `<div class="sheet-card" data-i="${i}" tabindex="0" role="button" aria-label="打开歌单：${esc(s.title)}">
         ${s.artwork ? `<img class="sheet-cover" src="${proxy(s.artwork)}" loading="lazy" onerror="this.classList.add('art-failed')">` : `<div class="sheet-cover sheet-cover-ph">♪</div>`}
         <div class="sheet-title">${esc(s.title)}</div>
         ${s.songCount ? `<div class="sheet-count">${s.songCount} 首</div>` : ""}
@@ -960,6 +1023,12 @@ async function loadRecommendSheets(tag) {
     window.__recommendSheets = sheets;
     $("content").querySelectorAll(".sheet-card").forEach((card) => {
       card.onclick = () => loadSheetSongs(sheets[+card.dataset.i]);
+      card.onkeydown = (e) => {
+        if (e.key !== "Enter" && e.code !== "Space") return;
+        e.preventDefault();
+        e.stopPropagation();
+        card.click();
+      };
     });
   } catch (e) {
     if (!isViewStale(vt)) toast("加载歌单失败：" + e.message, "error");
@@ -1049,7 +1118,7 @@ async function loadToplists(fresh = false) {
             refs[idx] = ref;
             const off = t.available === false;
             const desc = off ? `<span class="toplist-off">接口失效</span>` : t.songCount ? `${t.songCount} 首 · 点击查看` : esc((t.description || "点击查看歌曲").slice(0, 24));
-            return `<div class="toplist-card ${off ? "toplist-card-off" : ""}" data-i="${idx}">
+            return `<div class="toplist-card ${off ? "toplist-card-off" : ""}" data-i="${idx}" tabindex="0" role="button" aria-label="${esc(t.title)}${off ? "，接口失效" : "，查看歌曲"}">
               <div class="toplist-card-icon">${off ? "🚫" : icons[idx % icons.length]}</div>
               <div class="toplist-card-title">${esc(t.title)}</div>
               <div class="toplist-card-desc">${desc}</div>
@@ -1065,6 +1134,12 @@ async function loadToplists(fresh = false) {
         if (!ref) return;
         if (ref.sheet.available === false) return toast("该榜单音源接口已失效，换个榜单试试");
         loadToplistDetail(ref.sheet, ref.platform);
+      };
+      card.onkeydown = (e) => {
+        if (e.key !== "Enter" && e.code !== "Space") return;
+        e.preventDefault();
+        e.stopPropagation();
+        card.click();
       };
     });
 }
@@ -1473,7 +1548,16 @@ function updateTime() {
   if (seeking) return;
   $("timeInfo").textContent = `${fmtTime(audio.currentTime)} / ${fmtTime(audio.duration)}`;
   const d = audio.duration;
-  $("progressFill").style.width = Number.isFinite(d) && d > 0 ? (audio.currentTime / d) * 100 + "%" : "0";
+  const playable = Number.isFinite(d) && d > 0;
+  const pct = playable ? (audio.currentTime / d) * 100 : 0;
+  $("progressFill").style.width = pct + "%";
+  // 进度条是 role=slider，必须同步 aria 值，否则读屏用户只知道有个滑块却读不到进度。
+  const wrap = $("progressWrap");
+  if (wrap) {
+    wrap.setAttribute("aria-valuenow", String(Math.round(pct)));
+    wrap.setAttribute("aria-valuetext", `${fmtTime(audio.currentTime)} / ${fmtTime(d)}`);
+    wrap.setAttribute("aria-disabled", playable ? "false" : "true");
+  }
 }
 // 直播/电台流的 duration 是 Infinity，此时不能按比例换算（会得到 NaN，赋给 currentTime 直接抛 TypeError）
 function playableDuration() {
@@ -1518,12 +1602,44 @@ $("progressWrap").addEventListener("pointerup", (e) => {
 $("progressWrap").addEventListener("pointercancel", endSeek);
 // 指针在窗口外释放时不会触发 pointerup，必须靠 lostpointercapture 复位，否则进度条停在预览态
 $("progressWrap").addEventListener("lostpointercapture", endSeek);
-$("volume").oninput = (e) => { audio.volume = parseFloat(e.target.value); saveJSON("mf_volume", audio.volume); };
+// 进度条键盘可达：聚焦后 ←/→ ±5 秒、Home/End 跳到首尾。
+// 必须 stopPropagation —— 全局快捷键的 ←/→ 是切歌，不拦住会导致「跳进度」同时「换歌」。
+$("progressWrap").addEventListener("keydown", (e) => {
+  const d = playableDuration();
+  if (!d) return;
+  let t;
+  if (e.key === "ArrowLeft" || e.key === "ArrowDown") t = audio.currentTime - 5;
+  else if (e.key === "ArrowRight" || e.key === "ArrowUp") t = audio.currentTime + 5;
+  else if (e.key === "Home") t = 0;
+  else if (e.key === "End") t = d;
+  else return;
+  e.preventDefault();
+  e.stopPropagation();
+  audio.currentTime = Math.max(0, Math.min(d, t));
+  updateTime();
+});
+/** 音量图标随音量变化：静音显示 🔇、小音量 🔉，让「为什么没声音」一眼可见 */
+function syncVolumeIcon() {
+  const icon = $("volumeIcon");
+  if (!icon) return;
+  const v = audio.volume;
+  const text = v === 0 ? "🔇" : v < 0.35 ? "🔉" : "🔊";
+  if (icon.textContent !== text) icon.textContent = text;
+  const title = v === 0 ? "已静音，拖动滑块恢复" : `音量 ${Math.round(v * 100)}%`;
+  icon.title = title;
+  $("volume").title = title;
+}
+$("volume").oninput = (e) => {
+  audio.volume = parseFloat(e.target.value);
+  saveJSON("mf_volume", audio.volume);
+  syncVolumeIcon();
+};
 // 音量做数值域校验：localStorage 里被写成 "abc" 或 5 时，赋值会抛 IndexSizeError，
 // 而这行在顶层，异常会中断后面所有初始化（音质、歌词、快捷键、导航恢复全部失效）。
 const savedVolume = Number(loadJSON("mf_volume", 0.8));
 audio.volume = Number.isFinite(savedVolume) ? Math.min(1, Math.max(0, savedVolume)) : 0.8;
 $("volume").value = audio.volume;
+syncVolumeIcon();
 $("quality").value = loadJSON("mf_quality", "standard");
 /**
  * 窄屏（≤460px）播放器横向空间不足，音质下拉只放得下 1~2 个字，

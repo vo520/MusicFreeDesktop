@@ -511,6 +511,12 @@ body { background: linear-gradient(180deg, #fdfdfd 0%, #f7f7f9 100%); }
 .retry-btn:focus-visible, .history-item:focus-visible {
   outline-offset: 1px;
 }
+/* 原本用 div+onclick 实现的交互项现在可用键盘操作，必须有可见焦点环，
+   否则用户 Tab 到歌曲行时完全看不出焦点在哪。 */
+.song-row:focus-visible, .toplist-card:focus-visible, .sheet-card:focus-visible,
+.source-item:focus-visible { outline: 2px solid var(--primary); outline-offset: -2px; }
+/* 进度条只有 3px 高，焦点环绕在 3px 细线上几乎看不见，向外扩一点 */
+.player-progress:focus-visible { outline: 2px solid var(--primary); outline-offset: 3px; }
 
 /* 触摸目标：移动端按钮至少 40×40，避免误触 */
 @media (pointer: coarse) {
@@ -518,6 +524,11 @@ body { background: linear-gradient(180deg, #fdfdfd 0%, #f7f7f9 100%); }
   .fav-btn, .alt-btn, .text-btn { min-height: 34px; }
   .row-fav { min-width: 32px; min-height: 32px; display: inline-flex; align-items: center; justify-content: center; }
   .clear-search { min-width: 28px; min-height: 28px; }
+  /* 进度条视觉高度保持 3px，但手指点不中 3px。用伪元素把命中区上下各扩 10px
+     （共 23px，接近系统滑块手感），不改布局高度、不挤占播放器里的其它控件。
+     touch-action:none 防止拖动进度时页面跟着滚动。 */
+  .player-progress { position: relative; touch-action: none; }
+  .player-progress::before { content: ""; position: absolute; left: 0; right: 0; top: -10px; bottom: -10px; }
 }
 
 /* 尊重系统「减少动态效果」设置 */
