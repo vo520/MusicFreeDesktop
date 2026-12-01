@@ -844,13 +844,17 @@ app.get("/api/recommend-tags", cachedList(LIST_TTL["/api/recommend-tags"]), asyn
         // 插件返回 [{title, data:[{id,title}]}] 或 {data:[...]}
         let groups = Array.isArray(r) ? r : Array.isArray(r?.data) ? r.data : [];
         // 归一化：确保每组都有 data 数组
+        // 每个分类与分类内的标签都带上 platform —— 前端要靠它判断"这批分类属于哪个源"，
+        // 否则用户换源后点旧分类，前端会用错插件去查。
         groups = groups
           .filter((g) => g && (g.title || g.name))
           .map((g) => ({
             title: g.title || g.name || "推荐",
+            platform: p.name,
             data: (Array.isArray(g.data) ? g.data : []).map((t) => ({
               id: t.id,
               title: t.title || t.name || String(t.id),
+              platform: p.name,
             })),
           }))
           .filter((g) => g.data.length);
@@ -866,15 +870,18 @@ app.get("/api/recommend-tags", cachedList(LIST_TTL["/api/recommend-tags"]), asyn
 /** 按标签获取推荐歌单 */
 app.get("/api/recommend-sheets", cachedList(LIST_TTL["/api/recommend-sheets"]), async (req, res) => {
   const { platform, tag, page = "1" } = req.query;
-  const plugin = plugins.find((p) => p.name === platform);
-  if (!plugin || typeof plugin.instance.getRecommendSheetsByTag !== "function") {
-    return res.json({ data: [] });
-  }
   // tag 缺失/畸形都要挡住：畸形 → JSON.parse 抛错；缺失 → undefined 传给插件同样无效
   const tagItem = safeParseJsonParam(tag);
   if (!tagItem) return res.json({ data: [], error: "tag 参数无效" });
+  // tag 自带的 platform 才是这批分类真正所属的源；URL 的 platform 是调用方当前选着的源。
+  // 两者不一致时用错插件查，必然返回空。tag 无 platform 时退回 URL 的。
+  const ownerPlatform = tagItem.platform || platform;
+  const ownerPlugin = plugins.find((p) => p.name === ownerPlatform);
+  if (!ownerPlugin || typeof ownerPlugin.instance.getRecommendSheetsByTag !== "function") {
+    return res.json({ data: [] });
+  }
   try {
-    const r = await withTimeout(plugin.instance.getRecommendSheetsByTag(tagItem, normalizePage(page)));
+    const r = await withTimeout(ownerPlugin.instance.getRecommendSheetsByTag({ ...tagItem, platform: ownerPlatform }, normalizePage(page)));
     const data = Array.isArray(r)
       ? r
       : Array.isArray(r?.data)
@@ -886,7 +893,8 @@ app.get("/api/recommend-sheets", cachedList(LIST_TTL["/api/recommend-sheets"]), 
       isEnd: r?.isEnd ?? true,
       data: data.map((item) => {
         // 缓存完整对象，供 /api/sheet 取回（含 musicList 等插件特有字段）
-        if (item.id !== undefined) cacheSet(sheetCache, sheetKey(platform, item.id), item);
+        // 缓存键必须用 ownerPlatform：写入时与 /api/sheet 取回时的平台要一致，否则永远未命中
+        if (item.id !== undefined) cacheSet(sheetCache, sheetKey(ownerPlatform, item.id), item);
         const embedded = Array.isArray(item.musicList)
           ? item.musicList
           : Array.isArray(item.data)
@@ -894,7 +902,7 @@ app.get("/api/recommend-sheets", cachedList(LIST_TTL["/api/recommend-sheets"]), 
             : [];
         return {
           id: item.id,
-          platform,
+          platform: ownerPlatform,
           title: item.title || item.name || "未知歌单",
           artwork: item.artwork || item.picUrl || "",
           description: item.description || "",
@@ -1099,12 +1107,16 @@ app.get("/api/all-toplists", cachedList(LIST_TTL["/api/all-toplists"]), async (r
 
 /** 从 query 还原歌单对象：优先用前端传来的完整 sheet JSON，否则退回 {id, platform} */
 function sheetItemFromQuery(query) {
-  const cached = sheetCache.get(sheetKey(query.platform, query.id));
-  const base = cached ? { ...cached } : { id: query.id, platform: query.platform };
+  // 缓存键要按歌单自己的平台找：缓存写入时用的是歌单所属平台（/api/recommend-sheets），
+  // 若这里用调用方的当前平台去查，平台不一致时必然缓存未命中，白白丢掉插件返回的完整歌单对象
+  // （完整对象里带 musicList 等插件特有字段，缺失时详情接口只能拿到精简版）。
+  const rawItem = safeParseJsonParam(query.sheet);
+  const ownerPlatform = rawItem?.platform || query.platform;
+  const cached = sheetCache.get(sheetKey(ownerPlatform, query.id));
+  const base = cached ? { ...cached } : { id: query.id, platform: ownerPlatform };
   // safeParseJsonParam 内部有长度上限：防止超大 sheet JSON 白耗 CPU 解析
-  const item = safeParseJsonParam(query.sheet);
-  if (item) {
-    return { ...base, ...item, platform: item.platform || query.platform };
+  if (rawItem) {
+    return { ...base, ...rawItem, platform: rawItem.platform || ownerPlatform };
   }
   return base;
 }
@@ -1112,13 +1124,18 @@ function sheetItemFromQuery(query) {
 /** 歌单详情 */
 app.get("/api/sheet", cachedList(LIST_TTL["/api/sheet"]), async (req, res) => {
   const { platform, id, page = "1" } = req.query;
-  const plugin = plugins.find((p) => p.name === platform);
+  // 插件选择以歌单对象自带的 platform 为准：
+  // URL 的 platform 只是调用方当时的"当前源"，歌单 JSON 里的才是这张歌单真正所属的平台。
+  // 两者不一致时（用户换源后点旧歌单卡片），用错插件去查这个歌单 id 必然返回空。
+  const item = sheetItemFromQuery(req.query);
+  const ownerPlatform = item.platform || platform;
+  const plugin = plugins.find((p) => p.name === ownerPlatform);
   if (!plugin || typeof plugin.instance.getMusicSheetInfo !== "function") {
     return res.json({ data: [] });
   }
   try {
     const r = await withTimeout(
-      plugin.instance.getMusicSheetInfo(sheetItemFromQuery(req.query), normalizePage(page)),
+      plugin.instance.getMusicSheetInfo(item, normalizePage(page)),
     );
     const data = Array.isArray(r?.musicList)
       ? r.musicList
@@ -1130,7 +1147,7 @@ app.get("/api/sheet", cachedList(LIST_TTL["/api/sheet"]), async (req, res) => {
     res.json({
       data: data.map((item) => ({
         id: item.id,
-        platform,
+        platform: ownerPlatform,
         title: item.title || item.name || "未知",
         artist: item.artist || "未知歌手",
         album: item.album || "",

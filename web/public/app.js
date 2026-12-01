@@ -1757,7 +1757,9 @@ async function loadRecommendTags(fresh = false) {
 
 async function loadRecommendSheets(tag) {
   const vt = viewToken();
-  const platform = $("recommendSource").value;
+  // 同 loadSheetSongs：平台取"这批分类所属的平台"，而不是下拉框当前值。
+  // 分类列表是上一平台加载出来的，用户换源后点旧分类就会用错插件查。
+  const platform = tag.platform || $("recommendSource").value;
   saveNav({ view: "recommend", sub: { type: "recommendSheets", tag, platform } });
   loading(`加载「${tag.title}」歌单...`);
   try {
@@ -1788,7 +1790,11 @@ async function loadRecommendSheets(tag) {
 
 async function loadSheetSongs(sheet) {
   const vt = viewToken();
-  const platform = $("recommendSource").value;
+  // 平台必须取歌单自带的 platform，不能取下拉框当前值。
+  // 下拉框的值是"现在选着哪个源"，而歌单卡片是"之前某个平台加载出来的列表"——
+  // 用户换源后旧卡片还在，点它就会用错插件去查这个歌单的 id，必然查不到。
+  // 服务端返回的歌单对象本来就带 platform（/api/recommend-sheets 里塞的）。
+  const platform = sheet.platform || $("recommendSource").value;
   saveNav({ view: "recommend", sub: { type: "sheetSongs", sheet, platform } });
   loading("加载歌单歌曲...");
   try {
