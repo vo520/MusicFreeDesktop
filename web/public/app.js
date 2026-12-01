@@ -588,7 +588,11 @@ async function api(url, options, opts = {}) {
   if (!res.ok) {
     let msg = `HTTP ${res.status}`;
     try { const d = await res.json(); msg = d.error || msg; } catch { /* ignore */ }
-    throw new Error(msg);
+    // 把状态码带在错误对象上：前端才能区分"资源不存在"(404，该显示常驻说明页)
+    // 与"临时故障"(502/504，该提示重试)。只靠文案区分不了。
+    const err = new Error(msg);
+    err.status = res.status;
+    throw err;
   }
   const data = await res.json();
   cacheWrite(cacheUrl, cacheOptions, data);
@@ -1808,7 +1812,13 @@ async function loadSheetSongs(sheet) {
       <div class="song-list">${songs.map((s, i) => songRow(s, i)).join("")}</div></div>`;
     bindSongRows();
   } catch (e) {
-    if (!isViewStale(vt)) toast("加载失败：" + e.message, "error");
+    if (isViewStale(vt)) return;
+    // 歌单失效（404）时给一个常驻的说明页，而不是一闪而过的 toast ——
+    // toast 消失后用户只看到空白页，不知道歌单是空的还是加载坏了。
+    if (e.status === 404) {
+      return emptyResult("📭", "歌单已失效或不存在", "可能是音源接口变了，换个歌单或换个音源试试");
+    }
+    toast("加载失败：" + e.message, "error");
   }
 }
 

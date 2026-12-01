@@ -23,6 +23,7 @@ const fs = require("fs");
 const crypto = require("crypto");
 const http = require("http");
 const https = require("https");
+const dns = require("dns");
 const os = require("os");
 
 // 依赖优先取 Web 项目自身 node_modules；本地开发时可回退到相邻的 MusicFreeDesktop
@@ -263,6 +264,59 @@ const withTimeout = (promise, ms = 15000) => {
   ]).finally(() => clearTimeout(timer)); // 主 Promise 先完成时清掉悬挂定时器，避免高并发下堆积
 };
 
+/**
+ * 把插件/上游抛出的异常翻译成用户看得懂的话。
+ *
+ * 背景：插件内部用 axios，并把上游返回的 message 原样抛出（`throw new Error(response.data?.message)`）。
+ * 上游对"内容失效/参数不匹配"这类情况返回的是「请求参数错误」这种通用兜底文案。
+ * 原实现直接 res.status(500).json({ error: e.message })，结果是：
+ *  - 用户看到「请求参数错误」——以为是自己的请求错了，实际是上游歌单/歌曲失效了
+ *  - 状态码一律 500，把上游的 400/404（资源不存在）谎报成服务器内部错误，
+ *    前端无法据此区分「暂时失败」和「永久失效」，也没法做重试决策
+ *
+ * 这里做两件事：
+ *  1. 识别 axios 风格的错误与上游的通用兜底文案，还原出可判断的语义
+ *  2. 按语义给出人话与正确的状态码
+ */
+function friendlyError(e, fallback = "请求失败，请稍后再试") {
+  const raw = String(e?.message || e || "");
+  // axios 的标准错误形态：error.response.status
+  const status = Number(e?.response?.status || e?.status || e?.statusCode) || 0;
+  // 「Request failed with status code 400」这类 axios 默认文案
+  const m = raw.match(/status code (\d{3})/i);
+  const code = status || (m ? Number(m[1]) : 0);
+  let message = fallback;
+  let httpStatus = 0;
+  if (code === 400) { message = "请求被上游拒绝，内容可能已失效或参数不匹配"; httpStatus = 400; }
+  else if (code === 401 || code === 403) { message = "该内容需要授权或被限制访问"; httpStatus = code; }
+  else if (code === 404) { message = "内容不存在或已被删除"; httpStatus = 404; }
+  else if (code === 429) { message = "访问过于频繁，请稍后再试"; httpStatus = 429; }
+  else if (code >= 500) { message = "上游服务暂时不可用，请稍后再试"; httpStatus = 502; }
+  else if (code > 0) { message = `上游返回异常（${code}）`; httpStatus = 502; }
+  else if (/超时|timeout|ETIMEDOUT/i.test(raw)) { message = "请求超时，请稍后再试"; httpStatus = 504; }
+  else if (/ENOTFOUND|EAI_AGAIN|ECONNREFUSED|ECONNRESET|EPIPE|ENETUNREACH|EHOSTUNREACH/i.test(raw)) { message = "网络连接失败，请检查网络"; httpStatus = 502; }
+  else if (/^(请求参数错误|参数错误|请求错误|系统错误|服务器错误|未知错误|error)$/i.test(raw.trim())) {
+    // 上游返回的通用兜底文案（插件原样抛出）。这类文案对用户毫无意义 ——
+    // 用户的歌没消失，是上游接口不认这个请求了。说清楚"内容可能已失效"比复读"参数错误"有用。
+    message = "上游接口拒绝了这次请求，内容可能已失效";
+    httpStatus = 404; // 资源级失效：按"内容不存在"处理，前端可以据此提示用户换一首/换一个源
+  }
+  else if (raw && raw.length <= 60 && !/^Request failed with status code/i.test(raw)) {
+    // 插件自己写的错误文案（"无法识别歌单 ID"、"该歌曲暂无音源"…）——本来就能给人看，原样保留
+    message = raw;
+    httpStatus = 502;
+  }
+  return { message, status: httpStatus || 502, code };
+}
+/** 把错误友好化后写进响应 */
+function sendError(res, e, fallback) {
+  const { message, status, code } = friendlyError(e, fallback);
+  console.error("[api]", status, message, "| 原始:", String(e?.message || e));
+  // status 字段一律给最终 HTTP 状态码：前端据此区分"资源失效(404)"与"临时故障(502/504)"。
+  // code 只在能还原出上游状态码时才有值（没有就省略，不要给 0 冒充有效值）。
+  res.status(status).json({ error: message, status, ...(code ? { upstreamStatus: code } : {}) });
+}
+
 // 列表类 GET 接口：CDN/浏览器可缓存；播放地址/换源等动态接口不缓存
 app.use((req, res, next) => {
   if (req.method === "GET" && /^\/api\/(plugins|search|recommend-tags|recommend-sheets|sheet|latest|toplists|toplist|all-toplists)$/.test(req.path)) {
@@ -499,7 +553,7 @@ function fetchText(targetUrl, limit = 512 * 1024, redirects = 5) {
       return resolve(null);
     }
     const mod = u.protocol === "https:" ? https : http;
-    const req = mod.get(u, { headers: { "User-Agent": "Mozilla/5.0", Range: `bytes=0-${limit - 1}` } }, (r) => {
+    const req = mod.get(u, { headers: { "User-Agent": "Mozilla/5.0", Range: `bytes=0-${limit - 1}` }, lookup: safeLookup }, (r) => {
       if (r.statusCode >= 300 && r.statusCode < 400 && r.headers.location) {
         r.resume();
         let next;
@@ -589,7 +643,7 @@ function probeAudioSize(targetUrl, headers = {}) {
         const mod = urlObj.protocol === "https:" ? https : http;
         const reqHeaders = { ...headers, "User-Agent": headers["User-Agent"] || "Mozilla/5.0" };
         if (useRange) reqHeaders.Range = "bytes=0-0";
-        const req = mod.request(urlObj, { method: useRange ? "GET" : "HEAD", headers: reqHeaders }, (response) => {
+        const req = mod.request(urlObj, { method: useRange ? "GET" : "HEAD", headers: reqHeaders, lookup: safeLookup }, (response) => {
           if (response.statusCode >= 300 && response.statusCode < 400 && response.headers.location && redirects > 0) {
             response.resume();
             let next;
@@ -702,7 +756,7 @@ app.post("/api/url", async (req, res) => {
     const trial = judgeTrial(result.url, size, toSeconds(song?.duration));
     res.json({ ...result, isTrial: trial, fileSize: size || undefined });
   } catch (e) {
-    res.status(500).json({ error: e.message });
+    sendError(res, e, "获取播放链接失败，请稍后再试");
   }
 });
 
@@ -817,7 +871,11 @@ app.post("/api/lyric", async (req, res) => {
     }
     res.json({ lyric });
   } catch (e) {
-    res.json({ lyric: "", error: e.message });
+    // 歌词接口用 200 + 空歌词返回：前端收到空内容会显示「暂无歌词」，
+    // 比 500 错误态更贴合实际（大多数情况确实只是这首歌没歌词，不是服务出错）。
+    // 但错误信息仍要人话化，否则前端 toast 会弹出「请求参数错误」这种天书。
+    const { message } = friendlyError(e, "获取歌词失败");
+    res.json({ lyric: "", error: message });
   }
 });
 
@@ -911,7 +969,7 @@ app.get("/api/recommend-sheets", cachedList(LIST_TTL["/api/recommend-sheets"]), 
       }),
     });
   } catch (e) {
-    res.status(500).json({ error: e.message });
+    sendError(res, e, "加载推荐歌单失败，请稍后再试");
   }
 });
 
@@ -948,7 +1006,7 @@ app.get("/api/toplists", cachedList(LIST_TTL["/api/toplists"]), async (req, res)
       }),
     });
   } catch (e) {
-    res.status(500).json({ error: e.message });
+    sendError(res, e, "加载榜单失败，请稍后再试");
   }
 });
 
@@ -985,7 +1043,7 @@ app.get("/api/toplist", cachedList(LIST_TTL["/api/toplist"]), async (req, res) =
       })),
     });
   } catch (e) {
-    res.status(500).json({ error: e.message });
+    sendError(res, e, "加载榜单详情失败，请稍后再试");
   }
 });
 
@@ -1157,7 +1215,7 @@ app.get("/api/sheet", cachedList(LIST_TTL["/api/sheet"]), async (req, res) => {
       })),
     });
   } catch (e) {
-    res.status(500).json({ error: e.message });
+    sendError(res, e, "加载歌单歌曲失败，请稍后再试");
   }
 });
 
@@ -1261,6 +1319,80 @@ function isPrivateAddress(hostname) {
   return false;
 }
 
+/**
+ * 判断一个 IP 字面量是否指向内网/保留地址。
+ * 与 isPrivateAddress 的区别：这里处理的是**解析后的 IP**，不是主机名。
+ */
+function isPrivateIp(ip) {
+  if (!ip) return true;
+  const h = String(ip).toLowerCase().replace(/^\[|\]$/g, "");
+  // IPv6
+  if (h.includes(":")) {
+    if (h === "::1" || h === "::") return true;
+    if (/^f[cd][0-9a-f]{0,2}:/.test(h)) return true;
+    if (/^fe[89ab][0-9a-f]?:/.test(h)) return true;
+    if (h.startsWith("::ffff:")) {
+      // IPv4 映射：取后半段再判一次 IPv4
+      const v4 = h.slice(7);
+      return isPrivateIp(v4.includes(".") ? v4 : "");
+    }
+    if (h.startsWith("64:ff9b::")) return true; // NAT64
+    return false;
+  }
+  // IPv4
+  const parts = h.split(".");
+  if (parts.length !== 4) return true; // 不是合法 IPv4，保守处理
+  const nums = parts.map((p) => Number(p));
+  if (nums.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) return true;
+  const [a, b] = nums;
+  if (a === 0) return true;                   // 0.0.0.0/8 本机
+  if (a === 10) return true;                  // 私有
+  if (a === 127) return true;                 // 环回
+  if (a === 169 && b === 254) return true;    // 链路本地（含云元数据 169.254.169.254）
+  if (a === 172 && b >= 16 && b <= 31) return true; // 私有
+  if (a === 192 && b === 168) return true;    // 私有
+  if (a === 100 && b >= 64 && b <= 127) return true; // CGNAT
+  if (a === 192 && b === 0) return true;      // 保留
+  if (a >= 224) return true;                  // 组播/保留
+  return false;
+}
+
+/**
+ * DNS 重绑定防护：给 http/https 请求用的 lookup 钩子。
+ *
+ * 背景：现有防护只校验**主机名**（域名是否在白名单、是否字面内网地址）。
+ * 但域名背后的 IP 由 DNS 决定，攻击者可控制一个白名单下的域名，
+ * 让它先解析到公网 IP（通过校验），再解析到 127.0.0.1（真正发请求时）。
+ * 这就是 DNS rebinding，能绕过一切基于域名的 SSRF 防护。
+ *
+ * 解法：在真正建连的那一刻（DNS 已解析）再校验一次解析出的 IP。
+ * Node 的 http/https 支持传入 lookup 选项，拿到解析结果即可拦截。
+ *
+ * 与白名单校验互补：白名单管"能不能访问这个域名"，
+ * lookup 管"这个域名这次解析到了哪里"。
+ */
+function safeLookup(hostname, options, callback) {
+  const done = typeof options === "function" ? options : callback;
+  const opts = typeof options === "function" ? {} : (options || {});
+  dns.lookup(hostname, { ...opts, all: true }, (err, addresses) => {
+    if (err) return done(err);
+    const list = Array.isArray(addresses) ? addresses : [];
+    if (!list.length) return done(new Error("DNS 未返回任何地址"));
+    // 所有解析结果都必须指向公网：只要有一个是内网就整体拒绝，
+    // 否则攻击者用「公网 IP + 内网 IP」混合返回也能绕过。
+    const priv = list.find((a) => isPrivateIp(a.address));
+    if (priv) {
+      console.warn("[dns] 拒绝解析到内网地址:", hostname, "→", priv.address);
+      const e = new Error("目标解析到内网地址，已拒绝");
+      e.code = "EBLOCKED";
+      return done(e);
+    }
+    // 按 Node 的回调约定还原：单地址模式给 (err, address, family)，all 模式给 (err, addresses)
+    if (opts.all) return done(null, list);
+    return done(null, list[0].address, list[0].family);
+  });
+}
+
 app.get("/api/proxy", async (req, res) => {
   // 从原始 query string 解析，避免 express 把 URL 签名里的 + 解码成空格
   const raw = req.originalUrl.split("?")[1] || "";
@@ -1318,7 +1450,7 @@ app.get("/api/proxy", async (req, res) => {
     const doRequest = (urlObj, redirects = 5) =>
       new Promise((resolve, reject) => {
         const mod = urlObj.protocol === "https:" ? https : http;
-        const r = mod.get(urlObj, { headers }, (response) => {
+        const r = mod.get(urlObj, { headers, lookup: safeLookup }, (response) => {
           if (response.statusCode >= 300 && response.statusCode < 400 && response.headers.location && redirects > 0) {
             response.resume();
             let next;
