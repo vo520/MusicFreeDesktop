@@ -1,5 +1,8 @@
 * { box-sizing: border-box; margin: 0; padding: 0; }
 :root {
+  /* 让浏览器原生控件（滚动条、下拉箭头、range 滑块）跟随页面主题，
+     否则暗色模式下滚动条仍是亮色，一眼就能看出是"半套"暗色。 */
+  color-scheme: light;
   --bg: #fafafa;
   --panel: #ffffff;
   --sidebar: #1e1e24;
@@ -142,7 +145,9 @@ body {
 }
 .clear-search:hover { color: var(--text); background: var(--hover); }
 .search-input-wrap input:not(:placeholder-shown) + .clear-search { display: block; }
-.search-history { display: none; position: absolute; top: calc(100% + 6px); left: 0; right: 0; background: var(--panel); border: 1px solid var(--border); border-radius: 10px; box-shadow: 0 8px 28px rgba(0,0,0,.12); padding: 10px; z-index: 20; }
+/* 历史项触摸目标加大后，20 条记录会把下拉撑出屏幕；限高并内部滚动。
+   max-height 用 min() 兼顾矮屏，不会盖住底部播放器。 */
+.search-history { display: none; position: absolute; top: calc(100% + 6px); left: 0; right: 0; background: var(--panel); border: 1px solid var(--border); border-radius: 10px; box-shadow: 0 8px 28px rgba(0,0,0,.12); padding: 10px; z-index: 20; max-height: min(60vh, 400px); overflow-y: auto; }
 .search-history.show { display: block; }
 .history-title { font-size: 11px; color: var(--muted); padding: 2px 8px 8px; display: flex; justify-content: space-between; }
 .history-title button { background: none; border: none; color: var(--primary); font-size: 11px; cursor: pointer; }
@@ -522,8 +527,18 @@ body { background: linear-gradient(180deg, #fdfdfd 0%, #f7f7f9 100%); }
 @media (pointer: coarse) {
   .player-controls button { min-width: 40px; min-height: 40px; display: flex; align-items: center; justify-content: center; }
   .fav-btn, .alt-btn, .text-btn { min-height: 34px; }
-  .row-fav { min-width: 32px; min-height: 32px; display: inline-flex; align-items: center; justify-content: center; }
-  .clear-search { min-width: 28px; min-height: 28px; }
+  .row-fav { min-width: 40px; min-height: 40px; display: inline-flex; align-items: center; justify-content: center; }
+  /* 实测这几个只有 12~28px 高，手指几乎点不中。用 min-* 撑到可点尺寸，
+     再用负 margin 抵消多占的空间，视觉位置保持原位。 */
+  .menu-btn { min-width: 40px; min-height: 40px; line-height: 40px; margin-left: -8px; }
+  .clear-search { min-width: 28px; min-height: 40px; }
+  .mini-btn { min-width: 40px; min-height: 40px; }
+  .source-item { min-height: 40px; }
+  .history-item { min-height: 40px; display: flex; align-items: center; }
+  .search-box button { min-height: 40px; }
+  .lyric-header button { min-width: 40px; min-height: 40px; display: flex; align-items: center; justify-content: center; margin: -12px -10px -12px 0; }
+  .quality-select { min-height: 40px; }
+  .volume { min-height: 28px; }
   /* 进度条视觉高度保持 3px，但手指点不中 3px。用伪元素把命中区上下各扩 10px
      （共 23px，接近系统滑块手感），不改布局高度、不挤占播放器里的其它控件。
      touch-action:none 防止拖动进度时页面跟着滚动。 */
@@ -617,6 +632,9 @@ body { background: linear-gradient(180deg, #fdfdfd 0%, #f7f7f9 100%); }
    ══════════════════════════════════════════════════════════════ */
 @media (prefers-color-scheme: dark) {
   :root {
+    color-scheme: dark;
+    scrollbar-color: #4a4a54 #141418;
+    scrollbar-width: thin;
     --bg: #141418;
     --panel: #1e1e24;
     --sidebar: #121216;

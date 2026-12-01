@@ -44,7 +44,7 @@
       <div id="viewTitle" class="view-title">搜索音乐</div>
       <div id="searchBox" class="search-box">
         <div class="search-input-wrap">
-          <input id="searchInput" type="search" placeholder="搜索歌曲、歌手，按 Enter 搜索..." autocomplete="off">
+          <input id="searchInput" type="search" placeholder="搜索歌曲、歌手，按 Enter 搜索..." aria-label="搜索歌曲或歌手" autocomplete="off">
           <button class="clear-search" id="clearSearch" title="清空">✕</button>
           <div class="search-history" id="searchHistory"></div>
         </div>
@@ -76,11 +76,11 @@
         <div id="trackArtist" class="track-artist">--</div>
       </div>
       <button id="altBtn" class="alt-btn" style="display:none" title="尝试其他音源的完整版">换源</button>
-      <button class="fav-btn" id="favBtn" title="收藏（本地）">♡</button>
+      <button class="fav-btn" id="favBtn" title="收藏（本地）" aria-pressed="false" aria-label="收藏当前歌曲（尚未选择歌曲）">♡</button>
     </div>
     <div class="player-controls">
       <button id="prevBtn" title="上一首 (←)">⏮</button>
-      <button id="playBtn" class="play-btn" title="播放/暂停 (空格)">▶</button>
+      <button id="playBtn" class="play-btn" title="播放/暂停 (空格)" aria-label="播放">▶</button>
       <button id="nextBtn" title="下一首 (→)">⏭</button>
     </div>
     <div class="player-extra">
@@ -95,7 +95,7 @@
       </button>
       <div class="volume-wrap">
         <span class="volume-icon" id="volumeIcon" title="音量">🔊</span>
-        <input id="volume" class="volume" type="range" min="0" max="1" step="0.01" value="0.8" title="音量">
+        <input id="volume" class="volume" type="range" min="0" max="1" step="0.01" value="0.8" title="音量" aria-label="音量">
       </div>
     </div>
   </div>

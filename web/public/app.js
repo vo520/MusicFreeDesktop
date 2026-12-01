@@ -928,7 +928,7 @@ function songRow(s, i) {
       <div class="song-meta">${esc(s.artist)}${s.album ? " · " + esc(s.album) : ""}</div>
     </div>
     <div class="song-duration">${s.duration ? fmtTime(s.duration) : ""}</div>
-    <button class="row-fav ${fav ? "faved" : ""}" data-fav="${i}" title="收藏">${fav ? "♥" : "♡"}</button>
+    <button class="row-fav ${fav ? "faved" : ""}" data-fav="${i}" title="收藏" aria-label="${fav ? "取消收藏" : "收藏"}：${esc(s.title)}" aria-pressed="${fav}">${fav ? "♥" : "♡"}</button>
     <div class="play-hint">▶</div>
   </div>`;
 }
@@ -954,9 +954,9 @@ function bindSongRows() {
       e.stopPropagation();
       const song = (window.__songs || [])[+btn.dataset.fav];
       if (!song) return;
+      // 统一交给 toggleFavorite → updateFavBtn 同步所有位置：
+      // 之前只更新被点的行，从播放器收藏键切换时列表行的 ♡/♥ 和 aria-pressed 不会跟着变。
       toggleFavorite(song);
-      btn.classList.toggle("faved");
-      btn.textContent = btn.classList.contains("faved") ? "♥" : "♡";
     };
   });
 }
@@ -970,10 +970,35 @@ function toggleFavorite(song) {
   updateFavBtn();
 }
 function updateFavBtn() {
-  if (currentIndex < 0 || !playlist[currentIndex]) return;
-  const fav = favorites.some((f) => favKey(f) === favKey(playlist[currentIndex]));
-  $("favBtn").textContent = fav ? "♥" : "♡";
-  $("favBtn").classList.toggle("faved", fav);
+  // 列表里的收藏键先同步（即使当前没在播这首歌，用户也能直接点行内 ♡ 收藏）。
+  // 之前只更新播放器上的那个，从播放器切换时列表 ♡/♥ 不会跟着变，界面自相矛盾。
+  document.querySelectorAll(".row-fav").forEach((rowBtn) => {
+    const rowSong = (window.__songs || [])[+rowBtn.dataset.fav];
+    if (!rowSong) return;
+    const rowFaved = favorites.some((f) => favKey(f) === favKey(rowSong));
+    rowBtn.classList.toggle("faved", rowFaved);
+    rowBtn.textContent = rowFaved ? "♥" : "♡";
+    rowBtn.setAttribute("aria-pressed", String(rowFaved));
+    rowBtn.setAttribute("aria-label", `${rowFaved ? "取消收藏" : "收藏"}：${rowSong.title || "未知歌曲"}`);
+  });
+  const btn = $("favBtn");
+  if (!btn) return;
+  const song = playlist[currentIndex];
+  if (currentIndex < 0 || !song) {
+    // 空列表时也要清掉上一首的收藏态，否则读屏会误报"当前歌曲已收藏"。
+    btn.textContent = "♡";
+    btn.classList.remove("faved");
+    btn.setAttribute("aria-pressed", "false");
+    btn.setAttribute("aria-label", "收藏当前歌曲（尚未选择歌曲）");
+    btn.disabled = true;
+    return;
+  }
+  const fav = favorites.some((f) => favKey(f) === favKey(song));
+  btn.textContent = fav ? "♥" : "♡";
+  btn.classList.toggle("faved", fav);
+  btn.setAttribute("aria-pressed", String(fav));
+  btn.setAttribute("aria-label", `${fav ? "取消收藏" : "收藏"}：${song.title || "未知歌曲"}`);
+  btn.disabled = false;
 }
 $("favBtn").onclick = () => { if (playlist[currentIndex]) toggleFavorite(playlist[currentIndex]); };
 
@@ -1178,6 +1203,8 @@ async function playIndex(i, opt = {}) {
   // 导致紧接着访问 trialBadge.style 抛 TypeError、整个播放流程在解析音源前就中断。
   $("trackTitleText").textContent = song.title;
   $("trackArtist").textContent = `${song.artist} — ${song.platform}`;
+  // 浏览器标签页标题跟随当前歌曲：切到别的 tab 后能一眼看出在播哪首。
+  document.title = `${String(song.title || "未选歌曲")} - ${String(song.artist || "未知歌手")} · MusicFree Web`;
   // 无封面时必须 removeAttribute("src")：赋空串会被解析成当前文档 URL，
   // 触发一次无意义请求 + error 事件，把封面标成"加载失败"。
   if (song.artwork) {
@@ -1221,7 +1248,14 @@ async function playIndex(i, opt = {}) {
   lrcLines = [];
   lastLyric = -1;
   $("lyricContent").innerHTML = `<div class="loading">暂无歌词</div>`;
-  document.querySelectorAll(".song-row").forEach((r, idx) => r.classList.toggle("playing", idx === i));
+  // 播放态不能只靠 CSS 类：读屏用户读不出哪一排在播，
+  // aria-current="true" 让「正在播放」成为可感知的状态。
+  document.querySelectorAll(".song-row").forEach((r, idx) => {
+    const playing = idx === i;
+    r.classList.toggle("playing", playing);
+    if (playing) r.setAttribute("aria-current", "true");
+    else r.removeAttribute("aria-current");
+  });
   // 自动续播 / 键盘切歌时播放行可能已滚出视野；仅在完全不可见时最小幅度滚回，
   // 避免用户主动点歌（行本就在视野内）时列表无故跳动。data-i 与 playlist 索引一致。
   {
@@ -1297,12 +1331,22 @@ async function playIndex(i, opt = {}) {
   }
 }
 
+/** 播放键的图形 + 可读标签必须一起更新：▶/⏸ 是符号，读屏读不出当前是播放还是暂停 */
+function syncPlayBtn() {
+  const btn = $("playBtn");
+  if (!btn) return;
+  const loading = btn.classList.contains("loading");
+  const paused = audio.paused;
+  btn.textContent = loading ? "◌" : (paused ? "▶" : "⏸");
+  btn.setAttribute("aria-label", loading ? "正在解析音源" : (paused ? "播放" : "暂停"));
+  btn.title = loading ? "正在解析音源..." : (paused ? "播放 (空格)" : "暂停 (空格)");
+}
 /** 播放加载态：给播放键加旋转动画，避免用户以为卡住 */
 function setPlayLoading(on) {
   const btn = $("playBtn");
   if (!btn) return;
   btn.classList.toggle("loading", on);
-  btn.textContent = on ? "◌" : (audio.paused ? "▶" : "⏸");
+  syncPlayBtn();
 }
 
 /** 播放失败：明确原因 + 引导换源，而不是一闪而过的 toast */
@@ -1452,7 +1496,7 @@ function switchAltSource(index) {
   }
   syncAltUi();
   if (!deferred) safePlay();
-  $("playBtn").textContent = "⏸";
+  syncPlayBtn();
 }
 $("altBtn").onclick = () => switchAltSource();
 $("altReset").onclick = () => switchAltSource(-1);
@@ -1475,8 +1519,8 @@ $("nextBtn").onclick = () => {
   const i = currentIndex < 0 ? 0 : (currentIndex + 1) % playlist.length;
   playIndex(i);
 };
-audio.onplay = () => ($("playBtn").textContent = "⏸");
-audio.onpause = () => ($("playBtn").textContent = "▶");
+audio.onplay = syncPlayBtn;
+audio.onpause = syncPlayBtn;
 // 播放结束自动下一首：currentIndex 为 -1 说明当前播放的歌已经不在列表里
 // （例如用户切了搜索结果，新列表不含这首歌）—— 此时不应自动跳到新列表第一首，
 // 否则用户只是搜了个别的词，歌就自己换了。
@@ -1640,6 +1684,8 @@ const savedVolume = Number(loadJSON("mf_volume", 0.8));
 audio.volume = Number.isFinite(savedVolume) ? Math.min(1, Math.max(0, savedVolume)) : 0.8;
 $("volume").value = audio.volume;
 syncVolumeIcon();
+syncPlayBtn();
+updateFavBtn(); // 初始化收藏态：未选歌时禁用并给出可读标签
 $("quality").value = loadJSON("mf_quality", "standard");
 /**
  * 窄屏（≤460px）播放器横向空间不足，音质下拉只放得下 1~2 个字，
