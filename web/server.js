@@ -365,7 +365,10 @@ function cachedList(ttl) {
       if (!returningCache && data && !data.error && !data._allFailed) {
         try {
           JSON.stringify(data);
-          listCache.set(key, { data, ts: Date.now() });
+          // 用 cacheSet 逐出最旧的一条，而不是直接 listCache.set：
+          // 直接 set 会让 size 超过上限（上限检查在 next() 之前，命中路径不执行），
+          // 而 clear() 一次全清会让命中率断崖下跌 —— 公网上几百个不同 key 时缓存等于没有。
+          cacheSet(listCache, key, { data, ts: Date.now() }, MAX_LIST_CACHE);
         } catch (e) {
           console.warn("[cache] 结果无法序列化，跳过缓存:", key, e.message);
         }
@@ -387,7 +390,23 @@ function cachedList(ttl) {
           `http://127.0.0.1:${PORT}${req.originalUrl}${sep}_t=bg${now}`,
           { headers: { "x-mf-bg": BG_TOKEN } }, // 内部自请求不占用户限流配额（令牌不可伪造）
           (r) => {
-            if (r.statusCode >= 500) listFailCooldown.set(key, Date.now() + 10000);
+            if (r.statusCode >= 500) {
+              listFailCooldown.set(key, Date.now() + 10000);
+              // 冷却表只增不减：公网上用随机关键词制造上游 500 就能无限撑大它。
+              // 这里顺手清掉已经过期的条目，并限制上限（与限流桶同理，不能整表 clear）。
+              if (listFailCooldown.size > 2000) {
+                const cut = Date.now();
+                for (const [k, until] of listFailCooldown) {
+                  if (until <= cut) listFailCooldown.delete(k);
+                  if (listFailCooldown.size <= 1500) break;
+                }
+                // 全都还在冷却期内：丢掉最早写的那批（它们会最先过期，危害最小）
+                if (listFailCooldown.size > 2000) {
+                  const entries = [...listFailCooldown.entries()].sort((a, b) => a[1] - b[1]);
+                  entries.slice(0, listFailCooldown.size - 1500).forEach(([k]) => listFailCooldown.delete(k));
+                }
+              }
+            }
             r.resume();
             r.on("end", () => listRefreshing.delete(key));
           },
@@ -399,7 +418,8 @@ function cachedList(ttl) {
       returningCache = true;
       return res.json(hit.data);
     }
-    if (listCache.size > 800) listCache.clear(); // 防止公网滥用导致内存无限增长
+    // 容量控制交给 cacheSet 的逐出（见 MAX_LIST_CACHE）：
+    // 原来的 listCache.clear() 是一次全清 —— 公网上几百个不同 key 时缓存等于没有。
     next();
   };
 }
@@ -531,7 +551,10 @@ app.get("/api/search", cachedList(LIST_TTL["/api/search"]), async (req, res) => 
           })),
         };
       } catch (e) {
-        return { platform: p.name, error: e.message, data: [] };
+        // 分组级错误要人话化：这是用户最常看到的错误位置（搜索结果里每个失效音源都显示它）。
+        // 直接透传 e.message 会让界面上出现 "Request failed with status code 404" 这种英文天书。
+        const { message } = friendlyError(e, "该音源暂时不可用");
+        return { platform: p.name, error: message, data: [] };
       }
     }),
   );
@@ -884,8 +907,17 @@ const sheetCache = new Map();
 const sheetKey = (platform, id) => `${platform}::${id}`;
 // Map 容量上限，防止公网滥用导致内存无限增长
 const MAX_CACHE = 500;
-function cacheSet(map, key, value) {
-  if (map.size >= MAX_CACHE) map.delete(map.keys().next().value);
+// 列表缓存的 key 多（每个关键词/平台组合一条），上限要比歌单缓存大；
+// 但仍要有上限 —— 攻击者可以用随机关键词把内存撑爆。
+const MAX_LIST_CACHE = 800;
+function cacheSet(map, key, value, max = MAX_CACHE) {
+  // 逐出最旧的一条（Map 保持插入序，keys().next() 就是最早写入的）。
+  // 不能用 clear()：一次全清会让整批缓存失效，命中率归零。
+  while (map.size >= max) {
+    const oldest = map.keys().next();
+    if (oldest.done) break;
+    map.delete(oldest.value);
+  }
   map.set(key, value);
 }
 
@@ -918,7 +950,9 @@ app.get("/api/recommend-tags", cachedList(LIST_TTL["/api/recommend-tags"]), asyn
           .filter((g) => g.data.length);
         return { platform: p.name, groups };
       } catch (e) {
-        return { platform: p.name, error: e.message, groups: [] };
+        // 同样人话化：推荐页会把每个音源的 error 显示在界面上
+        const { message } = friendlyError(e, "该音源暂时不可用");
+        return { platform: p.name, error: message, groups: [] };
       }
     }),
   );
@@ -1502,7 +1536,9 @@ app.get("/api/proxy", async (req, res) => {
     response.pipe(res);
   } catch (e) {
     console.error("[proxy] 失败:", e.message, "url:", target.href);
-    res.status(502).send(e.message);
+    // 客户端看到的是人话，不是 axios 原文（图片加载失败时这个文本会出现在浏览器控制台）
+    const { message } = friendlyError(e, "资源获取失败");
+    res.status(502).type("text/plain").send(message);
   }
 });
 

@@ -620,36 +620,97 @@ function cachePath(url) { return url.split("?")[0]; }
 function cacheKey(url, options) {
   return url + (options && options.body ? "::" + options.body : "");
 }
+/**
+ * 缓存结果的结构校验。
+ *
+ * 只判断 d === undefined 是不够的：d 存在但**结构不对**时（比如旧版本缓存、
+ * 异常写入、字段被裁剪），缓存照样当命中返回，调用方拿到的是残缺对象。
+ *
+ * 真实踩过的坑：/api/plugins 的缓存里存着 {data:[1]}（正确结构是 {plugins:[...]}），
+ * init() 读 r.plugins 得到 undefined → plugins 变成空数组 →
+ * **整个应用显示「共 0 个音源」，且因为缓存没过期，用户刷新多少次都救不回来**。
+ *
+ * 校验失败就当未命中并删掉条目，让下次请求重新拿一份好的。
+ */
+function isCacheShapeValid(url, d) {
+  if (d === undefined || d === null) return false;
+  switch (cachePath(url)) {
+    case "/api/plugins": return Array.isArray(d.plugins);
+    case "/api/search":
+    case "/api/recommend-tags":
+    case "/api/recommend-sheets":
+    case "/api/sheet":
+    case "/api/latest":
+    case "/api/all-toplists":
+    case "/api/toplist":
+    case "/api/toplists":
+      return Array.isArray(d.data);
+    case "/api/lyric": return typeof d.lyric === "string" || typeof d.error === "string";
+    default: return true;
+  }
+}
 function cacheRead(url, options) {
   const ttl = API_TTL[cachePath(url)];
   if (!ttl) return null;
+  const key = CACHE_PREFIX + cacheKey(url, options);
   try {
-    const raw = localStorage.getItem(CACHE_PREFIX + cacheKey(url, options));
+    const raw = localStorage.getItem(key);
     if (!raw) return null;
     const item = JSON.parse(raw);
     if (!Number.isFinite(item?.t) || Date.now() - item.t > ttl) {
-      localStorage.removeItem(CACHE_PREFIX + cacheKey(url, options));
+      dropCacheEntry(key);
       return null;
     }
     // d 缺失或为 undefined 说明缓存条目损坏：必须当未命中处理并清掉。
     // 否则 api() 会把 undefined 当成有效结果返回，调用方 r.data 直接抛 TypeError。
     if (item?.d === undefined) {
-      localStorage.removeItem(CACHE_PREFIX + cacheKey(url, options));
+      dropCacheEntry(key);
+      return null;
+    }
+    // 结构不对的缓存同样要丢掉：残缺数据会让应用进入无法自愈的状态
+    // （如 plugins 缓存缺 plugins 字段 → 整个应用「0 个音源」且刷新救不回来）。
+    if (!isCacheShapeValid(url, item.d)) {
+      dropCacheEntry(key);
       return null;
     }
     return item.d;
   } catch { return null; }
 }
+/**
+ * 删除一条缓存，并同步把它从索引里摘掉。
+ *
+ * 只删 localStorage 不动索引会留下幽灵 key：索引里记录着一条已不存在的条目，
+ * 逐出逻辑拿到它却删不掉任何东西（removeItem 对不存在的 key 是空操作），
+ * 真正该淘汰的条目反而留着 —— 逐出效率打折，索引还会无限虚长。
+ */
+function dropCacheEntry(key) {
+  try {
+    localStorage.removeItem(key);
+    const idx = loadJSON(CACHE_INDEX_KEY, []);
+    if (idx.includes(key)) {
+      saveJSON(CACHE_INDEX_KEY, idx.filter((k) => k !== key));
+    }
+  } catch { /* 隐私模式忽略 */ }
+}
 function cacheWrite(url, options, data) {
   const ttl = API_TTL[cachePath(url)];
   if (!ttl || data == null || data.error) return;
+  // 结构不对的数据不写进缓存：坏数据一旦落盘，会在 TTL 内一直生效，
+  // 让应用进入「缓存自愈不了」的状态（用户刷新多少次都没用）。
+  if (!isCacheShapeValid(url, data)) return;
   const key = CACHE_PREFIX + cacheKey(url, options);
   try {
     localStorage.setItem(key, JSON.stringify({ t: Date.now(), d: data }));
     const idx = loadJSON(CACHE_INDEX_KEY, []).filter((k) => k !== key);
     idx.push(key);
+    // 逐出策略：优先删「已经过期」的条目，再删最旧的。
+    // 只按 FIFO 删会留下大量过期条目占着 localStorage 配额 ——
+    // 全源搜索结果一条能到 40KB+，过期条目不清掉很快就把 5MB 配额撑满。
     while (idx.length > CACHE_MAX_ENTRIES) {
-      localStorage.removeItem(idx.shift());
+      let victim = idx.find((k) => isCacheExpired(k));
+      if (victim === undefined) victim = idx[0]; // 没有过期的就删最旧的
+      localStorage.removeItem(victim);
+      idx.splice(idx.indexOf(victim), 1);
     }
     saveJSON(CACHE_INDEX_KEY, idx);
   } catch (e) {
@@ -659,6 +720,22 @@ function cacheWrite(url, options, data) {
       idx.slice(0, Math.ceil(idx.length / 2)).forEach((k) => localStorage.removeItem(k));
       saveJSON(CACHE_INDEX_KEY, idx.slice(Math.ceil(idx.length / 2)));
     } catch { /* 隐私模式忽略 */ }
+  }
+}
+/** 缓存条目是否已过期（读不到或时间戳异常都算过期） */
+function isCacheExpired(key) {
+  try {
+    const raw = localStorage.getItem(key);
+    if (!raw) return true;
+    const item = JSON.parse(raw);
+    // 从 key 反推接口路径："mf_api_/api/search?..." → "/api/search"
+    const path = key.slice(CACHE_PREFIX.length).split("::")[0].split("?")[0];
+    const ttl = API_TTL[path];
+    if (!ttl) return true; // 索引里有、但 TTL 表里没有的条目 → 视为垃圾，清掉
+    if (!Number.isFinite(item?.t)) return true;
+    return Date.now() - item.t > ttl;
+  } catch {
+    return true; // 解析失败 → 当过期处理
   }
 }
 function clearApiCache() {
