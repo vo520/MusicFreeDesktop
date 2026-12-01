@@ -1411,31 +1411,48 @@ function songRow(s, i, opt = {}) {
   </div>`;
 }
 
+/**
+ * 绑定歌曲行的事件。
+ *
+ * 用**事件委托**而不是逐行绑定：搜索结果可达 120 行，
+ * 逐行绑 onclick + onkeydown 就是 240 个事件处理器，每次搜索都要重建一遍。
+ * 委托到容器上只有 2 个监听器，与行数无关。
+ */
 function bindSongRows() {
-  document.querySelectorAll(".song-row").forEach((row) => {
-    row.onclick = (e) => {
-      if (e.target.closest(".row-fav")) return;
-      playlist = window.__songs || [];
-      playIndex(+row.dataset.i);
-    };
-    // Enter/空格激活。必须 stopPropagation：否则全局快捷键的空格会同时
-    // 触发播放/暂停，刚选的歌立刻被暂停（方向键同理会顺手切下一首）。
-    row.onkeydown = (e) => {
-      if (e.key !== "Enter" && e.code !== "Space") return;
-      e.preventDefault();
+  const root = document.getElementById("content");
+  if (!root) return;
+  // 防重复绑定：innerHTML 换掉了子节点，但容器上的监听器还在，
+  // 每次搜索都绑一次会让同一个点击被处理 N 次。
+  if (root._songRowsBound) return;
+  root._songRowsBound = true;
+
+  root.addEventListener("click", (e) => {
+    // 收藏按钮优先：它嵌在行内，点它不该触发播放
+    const favBtn = e.target.closest && e.target.closest(".row-fav");
+    if (favBtn) {
       e.stopPropagation();
-      row.click();
-    };
-  });
-  document.querySelectorAll(".row-fav").forEach((btn) => {
-    btn.onclick = (e) => {
-      e.stopPropagation();
-      const song = (window.__songs || [])[+btn.dataset.fav];
+      const song = (window.__songs || [])[+favBtn.dataset.fav];
       if (!song) return;
       // 统一交给 toggleFavorite → updateFavBtn 同步所有位置：
       // 之前只更新被点的行，从播放器收藏键切换时列表行的 ♡/♥ 和 aria-pressed 不会跟着变。
       toggleFavorite(song);
-    };
+      return;
+    }
+    const row = e.target.closest && e.target.closest(".song-row");
+    if (!row) return;
+    playlist = window.__songs || [];
+    playIndex(+row.dataset.i);
+  });
+
+  // Enter/空格激活。必须 stopPropagation：否则全局快捷键的空格会同时
+  // 触发播放/暂停，刚选的歌立刻被暂停（方向键同理会顺手切下一首）。
+  root.addEventListener("keydown", (e) => {
+    if (e.key !== "Enter" && e.code !== "Space") return;
+    const row = e.target.closest && e.target.closest(".song-row");
+    if (!row) return;
+    e.preventDefault();
+    e.stopPropagation();
+    row.click();
   });
 }
 
@@ -2201,12 +2218,21 @@ async function playIndex(i, opt = {}) {
   $("lyricContent").innerHTML = `<div class="loading">暂无歌词</div>`;
   // 播放态不能只靠 CSS 类：读屏用户读不出哪一排在播，
   // aria-current="true" 让「正在播放」成为可感知的状态。
-  document.querySelectorAll(".song-row").forEach((r, idx) => {
-    const playing = idx === i;
-    r.classList.toggle("playing", playing);
-    if (playing) r.setAttribute("aria-current", "true");
-    else r.removeAttribute("aria-current");
-  });
+  // 只改「旧的 playing 行」和「新的 playing 行」两处：
+  // 全量遍历 .song-row 在 120 行的搜索结果里每次切歌都要跑 120 次 toggle，
+  // 而切歌/播放/暂停都会走到这里。
+  {
+    const prevPlaying = document.querySelector(".song-row.playing");
+    if (prevPlaying) {
+      prevPlaying.classList.remove("playing");
+      prevPlaying.removeAttribute("aria-current");
+    }
+    const nowRow = document.querySelector(`.song-row[data-i="${i}"]`);
+    if (nowRow) {
+      nowRow.classList.add("playing");
+      nowRow.setAttribute("aria-current", "true");
+    }
+  }
   // 自动续播 / 键盘切歌时播放行可能已滚出视野；仅在完全不可见时最小幅度滚回，
   // 避免用户主动点歌（行本就在视野内）时列表无故跳动。data-i 与 playlist 索引一致。
   {
