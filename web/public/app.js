@@ -12,6 +12,7 @@ let playlist = [];
 let currentIndex = -1;
 let lrcLines = [];
 let lastLyric = -1;   // 当前高亮的歌词行索引：-1 = 未高亮
+let lyricFollow = true; // 是否自动把当前歌词滚到视野中央：用户手动滚动时暂停
 let currentView = "search";
 let playToken = 0; // 防止并发播放解析竞态
 let altSources = [];   // 试听片段的换源候选
@@ -276,6 +277,16 @@ function esc(s) {
   return String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
 }
 
+/** 封面加载失败时换成与原来同尺寸的 ♪ 占位，而不是留一个 25% 透明度的碎图图标 */
+function imageFallback(el, cls) {
+  if (!el || !el.isConnected) return;
+  const ph = document.createElement("div");
+  ph.className = cls + " art-failed-ph";
+  ph.textContent = "♪";
+  ph.setAttribute("aria-hidden", "true");
+  el.replaceWith(ph);
+}
+
 function fmtTime(s) {
   if (!isFinite(s)) return "0:00";
   const m = Math.floor(s / 60);
@@ -444,11 +455,21 @@ function stopMse() {
   }
 }
 
+/** 内容区整块替换时给读屏器一句播报；纯装饰的 spinner 读屏读不出来 */
+function announce(text) {
+  const el = $("contentStatus");
+  if (!el) return;
+  if (el.textContent === text) el.textContent = ""; // 同样文本重复出现时强制重新播报
+  el.textContent = text;
+}
+
 function loading(text) {
+  announce("加载中：" + text);
   $("content").innerHTML = `<div class="loading-state"><div class="spinner"></div><div>${esc(text)}</div></div>`;
 }
 
 function empty(icon, title, hint) {
+  announce(title + (hint ? "，" + hint : ""));
   $("content").innerHTML = `<div class="empty-state"><div class="empty-icon">${icon}</div><div>${esc(title)}</div><div class="empty-hint">${esc(hint || "")}</div></div>`;
 }
 
@@ -910,6 +931,7 @@ async function doSearch(fresh = false) {
     bindSongRows();
   } catch (e) {
     if (seq !== searchSeq) return;
+    announce("搜索失败：" + e.message);
     $("content").innerHTML = `<div class="error-state"><div>搜索失败</div><div class="empty-hint">${esc(e.message)}</div><button class="retry-btn" onclick="doSearch(true)">重试</button></div>`;
   }
 }
@@ -922,7 +944,7 @@ function songRow(s, i) {
   // aria-label 带上歌手，避免屏幕阅读器只读出「01 晴天」而分不清同名歌曲。
   return `<div class="song-row" data-i="${i}" tabindex="0" role="button" aria-label="播放：${esc(s.title)} - ${esc(s.artist || "未知歌手")}">
     <div class="song-index">${String(i + 1).padStart(2, "0")}</div>
-    ${s.artwork ? `<img class="song-art" src="${proxy(s.artwork)}" loading="lazy" onerror="this.classList.add('art-failed')">` : `<div class="song-art song-art-ph">♪</div>`}
+    ${s.artwork ? `<img class="song-art" src="${proxy(s.artwork)}" alt="" loading="lazy" onerror="imageFallback(this,'song-art')">` : `<div class="song-art song-art-ph">♪</div>`}
     <div class="song-main">
       <div class="song-title">${esc(s.title)}</div>
       <div class="song-meta">${esc(s.artist)}${s.album ? " · " + esc(s.album) : ""}</div>
@@ -1025,6 +1047,7 @@ async function loadRecommendTags(fresh = false) {
     });
   } catch (e) {
     if (isViewStale(vt)) return;
+    announce("加载失败：" + e.message);
     $("content").innerHTML = `<div class="error-state"><div>加载失败</div><div class="empty-hint">${esc(e.message)}</div><button class="retry-btn" onclick="loadRecommendTags(true)">重试</button></div>`;
   }
 }
@@ -1041,7 +1064,7 @@ async function loadRecommendSheets(tag) {
     if (!sheets.length) return emptyResult("📭", "暂无歌单", r.error || "换个分类试试");
     $("content").innerHTML = `<div class="back-bar"><button class="text-btn" onclick="loadRecommendTags()">← 返回分类</button></div>
       <div class="sheet-grid">${sheets.map((s, i) => `<div class="sheet-card" data-i="${i}" tabindex="0" role="button" aria-label="打开歌单：${esc(s.title)}">
-        ${s.artwork ? `<img class="sheet-cover" src="${proxy(s.artwork)}" loading="lazy" onerror="this.classList.add('art-failed')">` : `<div class="sheet-cover sheet-cover-ph">♪</div>`}
+        ${s.artwork ? `<img class="sheet-cover" src="${proxy(s.artwork)}" alt="" loading="lazy" onerror="imageFallback(this,'sheet-cover')">` : `<div class="sheet-cover sheet-cover-ph">♪</div>`}
         <div class="sheet-title">${esc(s.title)}</div>
         ${s.songCount ? `<div class="sheet-count">${s.songCount} 首</div>` : ""}
       </div>`).join("")}</div>`;
@@ -1099,6 +1122,7 @@ async function loadLatest(fresh = false) {
     bindSongRows();
   } catch (e) {
     if (isViewStale(vt)) return;
+    announce("加载失败：" + e.message);
     $("content").innerHTML = `<div class="error-state"><div>加载失败</div><div class="empty-hint">${esc(e.message)}</div><button class="retry-btn" onclick="loadLatest(true)">重试</button></div>`;
   }
 }
@@ -1119,6 +1143,7 @@ async function loadToplists(fresh = false) {
     } catch (e) {
       if (isViewStale(vt)) return;
       if (!allToplistData.length) {
+        announce("加载失败：" + e.message);
         $("content").innerHTML = `<div class="error-state"><div>加载失败</div><div class="empty-hint">${esc(e.message)}</div><button class="retry-btn" onclick="loadToplists(true)">重试</button></div>`;
         return;
       }
@@ -1744,6 +1769,9 @@ async function loadLyric(song, token) {
 function parseLyric(text) {
   lrcLines = [];
   lastLyric = -1; // 新歌歌词行已重建，强制重新计算高亮，避免沿用上一首的索引而漏高亮
+  lyricFollow = true; // 换歌后恢复跟随，并收起上一首歌的「回到当前歌词」按钮
+  const locate = $("lyricLocate");
+  if (locate && locate.style) locate.style.display = "none";
   // 一行可能有多个时间戳（副歌重复写法：[00:10.00][00:30.00]同样的词），
   // 每个时间戳都要生成一行；正文取最后一个时间戳之后的内容。
   const lineRegex = /((?:\[\d{1,3}:\d{1,2}(?:\.\d+)?\])+)(.*)/g;
@@ -1775,12 +1803,40 @@ function highlightLyric(t) {
   document.querySelectorAll(".lyric-line").forEach((el, i) => el.classList.toggle("active", i === active));
   // 面板未打开时不要滚动定位：此时 .lyric-content 宽度为 0、内容不可见，
   // scrollIntoView 找不到可滚动空间会连带滚动整个页面，把用户从当前阅读位置拽走。
+  // 用户手动滚上去看别处时不能每行都把他拽回来 —— 这会让人以为歌词面板卡死。
   const panel = $("lyricPanel");
-  if (active >= 0 && panel && panel.classList.contains("open")) {
+  if (lyricFollow && active >= 0 && panel && panel.classList.contains("open")) {
     const el = document.querySelector(`.lyric-line[data-i="${active}"]`);
     if (el) el.scrollIntoView({ behavior: "smooth", block: "center" });
   }
 }
+function pauseLyricFollow() {
+  if (!lyricFollow) return;
+  lyricFollow = false;
+  const btn = $("lyricLocate");
+  if (btn && btn.style) btn.style.display = "block";
+}
+function resumeLyricFollow() {
+  lyricFollow = true;
+  const btn = $("lyricLocate");
+  if (btn && btn.style) btn.style.display = "none";
+  const panel = $("lyricPanel");
+  if (!panel || !panel.classList.contains("open") || lastLyric < 0) return;
+  const el = document.querySelector(`.lyric-line[data-i="${lastLyric}"]`);
+  if (el) el.scrollIntoView({ behavior: "smooth", block: "center" });
+}
+// wheel 覆盖桌面，touchmove 覆盖手机，pointerdown 覆盖键盘/触摸点击滚动条。
+// 只监听输入事件而不是 scroll：程序自身的 scrollIntoView 也会触发 scroll，
+// 用 scroll 判断会把自动跟随误判成用户操作。
+(() => {
+  const box = $("lyricContent");
+  if (!box) return;
+  ["wheel", "touchmove", "pointerdown"].forEach((evt) =>
+    box.addEventListener(evt, pauseLyricFollow, { passive: true })
+  );
+  const btn = $("lyricLocate");
+  if (btn) btn.onclick = resumeLyricFollow;
+})();
 // 歌词面板的开关统一走这两个函数，保证「面板状态」与「遮罩状态」永远同步。
 // 之前只切面板的 .open 类，遮罩（.lyric-scrim）无从得知面板开没开。
 function openLyric() {

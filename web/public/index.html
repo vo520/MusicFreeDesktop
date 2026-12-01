@@ -54,6 +54,8 @@
       <select id="recommendSource" class="toplist-source" style="display:none"></select>
     </header>
 
+    <!-- 搜索/加载结果由 JS 整块替换，读屏用户需要一句明确播报才知道发生了什么 -->
+    <div id="contentStatus" class="sr-only" role="status" aria-live="polite"></div>
     <div id="content" class="content">
       <div class="empty-state" id="emptyHome">
         <div class="empty-icon">🎵</div>
@@ -111,6 +113,7 @@
     <button class="alt-reset" id="altReset" style="display:none">↩ 切回原音源</button>
   </div>
   <div class="lyric-content" id="lyricContent"><div class="loading">暂无歌词</div></div>
+  <button class="lyric-locate" id="lyricLocate" style="display:none" title="回到正在播放的歌词">↓ 回到当前歌词</button>
 </div>
 
 <!-- 浏览器拦截自动播放时的显式放行：用户点一次即可 -->

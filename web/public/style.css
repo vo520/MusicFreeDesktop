@@ -1,8 +1,16 @@
 * { box-sizing: border-box; margin: 0; padding: 0; }
+/* 只给读屏器看的播报区：不能 display:none，否则不会播报 */
+.sr-only {
+  position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px;
+  overflow: hidden; clip: rect(0, 0, 0, 0); white-space: nowrap; border: 0;
+}
 :root {
   /* 让浏览器原生控件（滚动条、下拉箭头、range 滑块）跟随页面主题，
      否则暗色模式下滚动条仍是亮色，一眼就能看出是"半套"暗色。 */
   color-scheme: light;
+  /* 播放器高度集中成一个变量：极窄屏会改成两行布局（更高），
+     侧栏/遮罩/歌词面板/内容留白都跟着变，避免只改播放器导致遮挡。 */
+  --player-h: 76px;
   --bg: #fafafa;
   --panel: #ffffff;
   --sidebar: #1e1e24;
@@ -22,15 +30,15 @@ body {
   background: var(--bg);
   color: var(--text);
   font-size: 14px;
-  padding-bottom: 76px;
+  padding-bottom: var(--player-h);
 }
-.app { display: flex; min-height: calc(100vh - 76px); }
+.app { display: flex; min-height: calc(100vh - var(--player-h)); }
 
 /* 侧边栏 */
 .sidebar {
   width: 230px; flex-shrink: 0; background: var(--sidebar); color: #e8e8ec;
   display: flex; flex-direction: column; padding: 22px 16px; position: sticky; top: 0;
-  height: calc(100vh - 76px); overflow-y: auto;
+  height: calc(100vh - var(--player-h)); overflow-y: auto;
 }
 .brand { display: flex; align-items: center; gap: 11px; padding: 0 6px 24px; }
 .brand-logo {
@@ -160,6 +168,13 @@ body {
 .row-fav.faved, .fav-btn.faved { color: var(--primary); }
 .song-art-ph { display: flex; align-items: center; justify-content: center; color: #bbb; font-size: 18px; }
 .song-art.art-failed, .sheet-cover.art-failed, .track-art.art-error { opacity: .25; }
+/* 封面彻底加载失败时由 JS 换成同尺寸占位块，别留一个半透明碎图图标 */
+.art-failed-ph {
+  display: flex; align-items: center; justify-content: center;
+  background: var(--primary-soft); color: var(--primary);
+}
+.song-art.art-failed-ph { font-size: 18px; }
+.sheet-cover.art-failed-ph { font-size: 34px; }
 .fav-btn { border: none; background: transparent; color: var(--muted); font-size: 20px; cursor: pointer; padding: 4px; }
 .fav-btn:hover { color: var(--primary); }
 .volume-wrap { display: flex; align-items: center; gap: 6px; }
@@ -186,7 +201,7 @@ body {
   display: flex; align-items: center; gap: 12px; padding: 9px 12px;
   border-radius: 8px; cursor: pointer; transition: background .12s;
   /* 自动滚到播放行时，避开 sticky 顶栏(68px)与固定播放器(76px)，各留 16px 呼吸 */
-  scroll-margin-top: 84px; scroll-margin-bottom: 92px;
+  scroll-margin-top: 84px; scroll-margin-bottom: calc(var(--player-h) + 16px);
 }
 .song-row:hover { background: var(--hover); }
 .song-row.playing { background: var(--primary-soft); }
@@ -264,7 +279,7 @@ body {
 
 /* 播放器 */
 .player {
-  position: fixed; bottom: 0; left: 0; right: 0; height: 76px;
+  position: fixed; bottom: 0; left: 0; right: 0; height: var(--player-h);
   background: var(--panel); border-top: 1px solid var(--border); z-index: 30;
   box-shadow: 0 -2px 12px rgba(0,0,0,.04);
 }
@@ -308,7 +323,7 @@ body {
 
 /* 歌词面板 */
 .lyric-panel {
-  position: fixed; right: 0; top: 0; bottom: 76px; width: 380px; background: var(--panel);
+  position: fixed; right: 0; top: 0; bottom: var(--player-h); width: 380px; background: var(--panel);
   border-left: 1px solid var(--border); z-index: 25; transform: translateX(100%);
   transition: transform .25s ease; display: flex; flex-direction: column;
   box-shadow: -4px 0 24px rgba(0,0,0,.06);
@@ -337,6 +352,15 @@ body {
 .lyric-content { flex: 1; overflow-y: auto; padding: 24px 20px; line-height: 2; font-size: 14px; color: var(--muted-strong); }
 .lyric-line { padding: 3px 0; }
 .lyric-line.active { color: var(--primary); font-weight: 600; }
+/* 用户手动滚歌词后暂停自动定位，给一个明确的「回去」出口，
+   否则只能等下一首歌才会重新跟随，很容易以为歌词卡住了。 */
+.lyric-locate {
+  position: absolute; right: 16px; bottom: 16px; z-index: 2;
+  background: var(--panel); color: var(--primary); border: 1px solid var(--border);
+  border-radius: 18px; padding: 9px 14px; font-size: 12px; cursor: pointer;
+  box-shadow: 0 4px 16px rgba(0,0,0,.14);
+}
+.lyric-locate:hover { background: var(--primary-soft); }
 
 /* 浏览器阻止自动播放时的放行遮罩 */
 .play-gate {
@@ -384,7 +408,7 @@ body {
    会盖住最后几行歌曲内容。收到 bottom:84px 紧贴播放器上沿，
    加阴影做出"从播放器升起"的层次感。 */
 .toast {
-  position: fixed; bottom: 84px; left: 50%; transform: translateX(-50%) translateY(12px);
+  position: fixed; bottom: calc(var(--player-h) + 8px); left: 50%; transform: translateX(-50%) translateY(12px);
   background: #24242a; color: #fff; padding: 10px 20px; border-radius: 10px; font-size: 13px;
   opacity: 0; pointer-events: none; transition: opacity .25s, transform .25s; z-index: 50;
   max-width: min(92vw, 460px); text-align: center; line-height: 1.5;
@@ -492,13 +516,13 @@ body { background: linear-gradient(180deg, #fdfdfd 0%, #f7f7f9 100%); }
 /* 遮罩层：移动端侧边栏 / 桌面端歌词面板打开时，点击遮罩关闭。
    z-index 卡在对应面板之下（侧边栏 40、歌词面板 25），保证面板本身可点。 */
 .sidebar-scrim {
-  position: fixed; inset: 0; bottom: 76px; z-index: 39;
+  position: fixed; inset: 0; bottom: var(--player-h); z-index: 39;
   background: rgba(15,15,20,.45); backdrop-filter: blur(1px);
   opacity: 0; pointer-events: none; transition: opacity .22s ease;
 }
 .sidebar-scrim.show { opacity: 1; pointer-events: auto; }
 .lyric-scrim {
-  position: fixed; inset: 0; bottom: 76px; z-index: 24;
+  position: fixed; inset: 0; bottom: var(--player-h); z-index: 24;
   background: rgba(15,15,20,.18);
   opacity: 0; pointer-events: none; transition: opacity .25s ease;
 }
@@ -536,6 +560,7 @@ body { background: linear-gradient(180deg, #fdfdfd 0%, #f7f7f9 100%); }
   .source-item { min-height: 40px; }
   .history-item { min-height: 40px; display: flex; align-items: center; }
   .search-box button { min-height: 40px; }
+  .retry-btn { min-height: 40px; }
   .lyric-header button { min-width: 40px; min-height: 40px; display: flex; align-items: center; justify-content: center; margin: -12px -10px -12px 0; }
   .quality-select { min-height: 40px; }
   .volume { min-height: 28px; }
@@ -561,7 +586,7 @@ body { background: linear-gradient(180deg, #fdfdfd 0%, #f7f7f9 100%); }
 
 @media (max-width: 800px) {
   .menu-btn { display: block; }
-  .sidebar { position: fixed; left: 0; top: 0; bottom: 76px; width: 240px; z-index: 40; transform: translateX(-100%); transition: transform .22s ease; box-shadow: 4px 0 24px rgba(0,0,0,.15); }
+  .sidebar { position: fixed; left: 0; top: 0; bottom: var(--player-h); width: 240px; z-index: 40; transform: translateX(-100%); transition: transform .22s ease; box-shadow: 4px 0 24px rgba(0,0,0,.15); }
   .sidebar.open { transform: translateX(0); }
   .nav-item { justify-content: flex-start; }
   .section-title span, .source-name, .sidebar-footer { display: inline; }
@@ -622,6 +647,29 @@ body { background: linear-gradient(180deg, #fdfdfd 0%, #f7f7f9 100%); }
   .player-controls button { min-width: 30px; }
   .track-art { width: 32px; height: 32px; }
   .fav-btn { width: 18px; }
+}
+
+/* ≤340px（iPhone SE / 320px）：一行同时塞封面+标题+三个主控件+切歌+音量+音质+歌词，
+   实测标题只剩 6px，连一个汉字都显示不出来。改成两行：
+   第一行 封面/标题/收藏，第二行 播放控件与辅助控件。
+   播放器变高后，侧栏/遮罩/歌词面板/内容留白统一由 --player-h 跟上。 */
+@media (max-width: 340px) {
+  :root { --player-h: 106px; }
+  .player-body {
+    height: calc(var(--player-h) - 3px);
+    flex-wrap: wrap; align-content: center; justify-content: space-between;
+    gap: 2px 8px; padding: 3px 10px;
+  }
+  .track-info { flex: 1 1 100%; width: 100%; gap: 8px; }
+  .track-text { flex: 1; }
+  .player-controls { flex: 0 0 auto; gap: 6px; }
+  .player-extra { flex: 0 0 auto; margin-left: 0; gap: 6px; }
+  .player-controls button { min-width: 36px; min-height: 36px; font-size: 18px; }
+  .player-controls .play-btn { width: 40px; height: 40px; font-size: 16px; }
+  .player-extra .volume { width: 52px; min-height: 32px; }
+  .quality-select { min-height: 36px; }
+  .text-btn { min-height: 36px; }
+  .fav-btn { width: auto; min-width: 34px; min-height: 34px; }
 }
 
 /* ══════════════════════════════════════════════════════════════
