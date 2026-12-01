@@ -28,6 +28,7 @@
       <button class="nav-item" data-view="toplists"><span>📊</span> 排行榜</button>
       <button class="nav-item" data-view="plugins"><span>🧩</span> 音源管理</button>
       <button class="nav-item" data-view="settings"><span>⚙️</span> 设置</button>
+      <button class="nav-item" data-view="shortcuts"><span>⌨️</span> 快捷键</button>
     </nav>
     <div class="sidebar-section">
       <div class="section-title">
@@ -108,7 +109,15 @@
 
 <div class="lyric-scrim" id="lyricScrim"></div>
 <div class="lyric-panel" id="lyricPanel">
-  <div class="lyric-header"><span>歌词 · <span id="lyricSong">--</span></span><button id="lyricClose">✕</button></div>
+  <div class="lyric-header">
+    <span class="lyric-header-title">歌词 · <span id="lyricSong">--</span></span>
+    <div class="lyric-tools">
+      <button id="lyricSmaller" class="lyric-tool" title="缩小歌词" aria-label="缩小歌词">A−</button>
+      <button id="lyricBigger" class="lyric-tool" title="放大歌词" aria-label="放大歌词">A+</button>
+      <button id="lyricCopy" class="lyric-tool" title="复制歌词文本" aria-label="复制歌词文本">⧉</button>
+      <button id="lyricClose" title="关闭歌词" aria-label="关闭歌词">✕</button>
+    </div>
+  </div>
   <div class="trial-panel" id="trialPanel" style="display:none">
     <div class="trial-panel-title"><span class="trial-badge" id="trialPanelBadge">试听片段</span><span id="trialPanelTitle">当前音源只提供约 30 秒片段，不是完整歌曲</span></div>
     <div class="trial-panel-sub" id="trialPanelSub">正在搜索其他音源的完整版...</div>

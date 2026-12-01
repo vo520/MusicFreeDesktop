@@ -17,6 +17,13 @@ let currentSong = null;
 let lrcLines = [];
 let lastLyric = -1;   // 当前高亮的歌词行索引：-1 = 未高亮
 let lyricFollow = true; // 是否自动把当前歌词滚到视野中央：用户手动滚动时暂停
+// 歌词字号：14px 为默认，范围 11~26px。用 CSS 变量下发到 .lyric-content，
+// 字号变化不需要重渲染歌词 DOM。
+const LYRIC_FONT_DEFAULT = 14;
+const LYRIC_FONT_MIN = 11;
+const LYRIC_FONT_MAX = 26;
+let lyricFontSize = Math.min(LYRIC_FONT_MAX, Math.max(LYRIC_FONT_MIN,
+  Number(loadJSON("mf_lyric_font", LYRIC_FONT_DEFAULT)) || LYRIC_FONT_DEFAULT));
 let currentView = "search";
 let playToken = 0; // 防止并发播放解析竞态
 let altSources = [];   // 试听片段的换源候选
@@ -972,7 +979,7 @@ function switchView(view, opt = {}) {
   $("recommendSource").style.display = view === "recommend" ? "block" : "none";
   $("viewTitle").textContent = {
     search: "搜索音乐", favorites: "我的收藏", recent: "最近播放", recommend: "推荐歌单", latest: "最新歌曲",
-    toplists: "排行榜", plugins: "音源管理", settings: "设置",
+    toplists: "排行榜", plugins: "音源管理", settings: "设置", shortcuts: "快捷键",
   }[view];
   closeSidebar();
   // 同步 URL hash（可分享、可后退），并持久化视图；opt.restore 时跳过避免覆盖子页面状态
@@ -998,6 +1005,7 @@ function switchView(view, opt = {}) {
   else if (view === "favorites") renderFavorites();
   else if (view === "recent") renderRecent();
   else if (view === "settings") renderSettings();
+  else if (view === "shortcuts") renderShortcuts();
   else empty("🎵", "输入关键词开始搜索", "结果按音源分组，点击歌曲即可播放");
 }
 document.querySelectorAll(".nav-item").forEach((btn) => { btn.onclick = () => switchView(btn.dataset.view); });
@@ -1350,7 +1358,14 @@ function renderSettings() {
         <b>清除接口缓存</b>会同时清掉浏览器本地缓存与服务器端缓存，强制下次请求重新解析音源 ——
         接口较慢时会更慢一些，但能解决「音源链接过期」「插件更新后仍返回旧数据」的问题。
       </div>
+      <div class="settings-actions" style="margin-top:12px">
+        <button class="settings-btn" id="goShortcutsBtn">⌨️ 查看快捷键</button>
+      </div>
     </div>`;
+
+  // 快捷键入口：设置页是用户找"怎么用"的地方，快捷键表放这里最顺手
+  const goShortcuts = $("goShortcutsBtn");
+  if (goShortcuts) goShortcuts.onclick = () => switchView("shortcuts");
 
   // 主题切换
   const seg = $("themeSeg");
@@ -1536,6 +1551,94 @@ function renderRecent() {
     `<div class="song-list">${songs.map((s, i) => songRow(s, i, { time: ago(recentPlays[i].at) })).join("")}</div>`;
   bindSongRows();
   announce(`最近播放 ${songs.length} 首歌曲`);
+}
+
+// ── 快捷键速查 ──────────────────────────────────────────
+/**
+ * 快捷键清单。
+ * 之前这些键只在代码里"隐式存在"，用户没有任何地方能查 ——
+ * 第一次用的人根本不知道空格能播放、/ 能聚焦搜索框。
+ *
+ * 放在这里作为唯一事实来源：页面渲染直接读它，
+ * 想加/改快捷键只改这一处，页面自动同步。
+ */
+const SHORTCUT_GROUPS = [
+  {
+    group: "播放控制",
+    items: [
+      { keys: ["空格"], desc: "播放 / 暂停", scope: "全局" },
+      { keys: ["←"], desc: "上一首", scope: "全局" },
+      { keys: ["→"], desc: "下一首", scope: "全局" },
+      { keys: ["←", "→"], alt: true, desc: "进度快退 / 快进 5 秒", scope: "进度条聚焦时" },
+      { keys: ["Home"], desc: "跳到开头", scope: "进度条聚焦时" },
+      { keys: ["End"], desc: "跳到结尾", scope: "进度条聚焦时" },
+    ],
+  },
+  {
+    group: "搜索与导航",
+    items: [
+      { keys: ["/"], desc: "聚焦搜索框", scope: "全局" },
+      { keys: ["Enter"], desc: "在搜索框中搜索", scope: "搜索框聚焦时" },
+      { keys: ["↑", "↓"], alt: true, desc: "在搜索历史中选择", scope: "搜索框聚焦时" },
+      { keys: ["Esc"], desc: "关闭弹窗 / 面板 / 历史下拉", scope: "全局" },
+    ],
+  },
+  {
+    group: "列表操作",
+    items: [
+      { keys: ["Enter"], desc: "播放选中的歌曲 / 卡片", scope: "列表项聚焦时" },
+      { keys: ["空格"], desc: "切换音源开关", scope: "音源项聚焦时" },
+      { keys: ["Tab"], desc: "在可操作元素间移动", scope: "全局" },
+    ],
+  },
+];
+
+/**
+ * 快捷键速查页。
+ * 带一个实时过滤框：快捷键条目会随版本增加，没有过滤就得一直滚动。
+ */
+function renderShortcuts() {
+  const render = (filter) => {
+    const kw = filter.trim().toLowerCase();
+    const groups = SHORTCUT_GROUPS.map((g) => ({
+      ...g,
+      items: g.items.filter((it) => !kw
+        || it.desc.toLowerCase().includes(kw)
+        || it.keys.some((k) => k.toLowerCase().includes(kw))
+        || it.scope.toLowerCase().includes(kw)),
+    })).filter((g) => g.items.length);
+    const total = groups.reduce((n, g) => n + g.items.length, 0);
+    if (!total) {
+      return `<div class="empty-state"><div class="empty-icon">⌨️</div><div>没有匹配的快捷键</div><div class="empty-hint">换个关键词试试</div></div>`;
+    }
+    return groups.map((g) => `<div class="shortcut-group">
+      <div class="shortcut-group-title">${esc(g.group)}<span class="shortcut-count">${g.items.length}</span></div>
+      ${g.items.map((it) => `<div class="shortcut-row">
+        <div class="shortcut-keys">${it.keys.map((k) => `<kbd>${esc(k)}</kbd>`).join(
+          it.alt ? '<span class="shortcut-or">或</span>' : '<span class="shortcut-plus">+</span>')}</div>
+        <div class="shortcut-desc">${esc(it.desc)}</div>
+        <div class="shortcut-scope">${esc(it.scope)}</div>
+      </div>`).join("")}
+    </div>`).join("");
+  };
+
+  $("content").innerHTML =
+    `<div class="info-bar">共 <b>${SHORTCUT_GROUPS.reduce((n, g) => n + g.items.length, 0)}</b> 条快捷键 · 按下即生效，无需先点某个按钮</div>` +
+    `<div class="shortcut-filter">
+       <input id="shortcutSearch" type="search" placeholder="筛选快捷键，如 空格 / 播放 / 进度" autocomplete="off" aria-label="筛选快捷键">
+     </div>` +
+    `<div id="shortcutList">${render("")}</div>`;
+
+  const input = $("shortcutSearch");
+  const list = $("shortcutList");
+  if (input) {
+    input.oninput = () => { list.innerHTML = render(input.value); };
+    // 输入时不能被全局的 "/" 快捷键抢走焦点（已经在输入框里了）
+    input.onkeydown = (e) => {
+      if (e.key === "Enter" || e.key === "Escape") e.stopPropagation();
+    };
+  }
+  announce("快捷键速查页");
 }
 function updateFavBtn() {
   // 列表里的收藏键先同步（即使当前没在播这首歌，用户也能直接点行内 ♡ 收藏）。
@@ -2263,6 +2366,8 @@ $("volume").value = audio.volume;
 syncVolumeIcon();
 syncPlayBtn();
 updateFavBtn(); // 初始化收藏态：未选歌时禁用并给出可读标签
+// 应用持久化的歌词字号（必须在顶层：面板打开前就要有正确的字号）
+$("lyricPanel").style.setProperty("--lyric-font", lyricFontSize + "px");
 $("quality").value = loadJSON("mf_quality", "standard");
 /**
  * 窄屏（≤460px）播放器横向空间不足，音质下拉只放得下 1~2 个字，
@@ -2407,6 +2512,60 @@ function toggleLyric() {
 }
 $("lyricBtn").onclick = toggleLyric;
 $("lyricClose").onclick = closeLyric;
+
+/**
+ * 应用歌词字号。
+ * 用 CSS 变量下发，不重渲染歌词 DOM —— 重渲染会丢掉滚动位置和高亮状态。
+ */
+function applyLyricFont() {
+  const panel = $("lyricPanel");
+  if (panel) panel.style.setProperty("--lyric-font", lyricFontSize + "px");
+  saveJSON("mf_lyric_font", lyricFontSize);
+  // 字号变了，当前高亮行可能已经滚出视野 —— 重新定位一次
+  if (lastLyric >= 0 && panel && panel.classList.contains("open")) {
+    const el = document.querySelector(`.lyric-line[data-i="${lastLyric}"]`);
+    if (el) el.scrollIntoView({ behavior: "smooth", block: "center" });
+  }
+  announce(`歌词字号 ${lyricFontSize}px`);
+}
+function changeLyricFont(delta) {
+  const next = Math.min(LYRIC_FONT_MAX, Math.max(LYRIC_FONT_MIN, lyricFontSize + delta));
+  if (next === lyricFontSize) {
+    // 到达上下限：给个提示，而不是静默无反应
+    toast(next === LYRIC_FONT_MAX ? "已是最大字号" : "已是最小字号");
+    return;
+  }
+  lyricFontSize = next;
+  applyLyricFont();
+}
+const lyricBigger = $("lyricBigger");
+if (lyricBigger) lyricBigger.onclick = () => changeLyricFont(1);
+const lyricSmaller = $("lyricSmaller");
+if (lyricSmaller) lyricSmaller.onclick = () => changeLyricFont(-1);
+// 复制歌词：navigator.clipboard 在非 HTTPS 环境不可用（本地 http 访问时），
+// 降级到 execCommand 老方案，否则按钮在本地开发环境里完全没反应。
+const lyricCopy = $("lyricCopy");
+if (lyricCopy) lyricCopy.onclick = async () => {
+  const text = lrcLines.map((l) => l.content).join("\n");
+  if (!text.trim()) return toast("暂无歌词可复制");
+  try {
+    if (navigator.clipboard && window.isSecureContext) {
+      await navigator.clipboard.writeText(text);
+    } else {
+      const ta = document.createElement("textarea");
+      ta.value = text;
+      ta.style.position = "fixed";
+      ta.style.opacity = "0";
+      document.body.appendChild(ta);
+      ta.select();
+      document.execCommand("copy");
+      document.body.removeChild(ta);
+    }
+    toast("歌词已复制到剪贴板");
+  } catch (e) {
+    toast("复制失败：" + e.message, "error");
+  }
+};
 // 点击遮罩关闭歌词面板：面板宽 380px 会盖住右侧内容，没有遮罩用户点不到被挡住的界面
 const lyricScrim = $("lyricScrim");
 if (lyricScrim) lyricScrim.onclick = closeLyric;
@@ -2454,7 +2613,7 @@ function restoreNav() {
   if (!nav || !nav.view) return;
   // 未知视图：五个分支全不命中会让页面停在初始空状态、导航高亮仍是"搜索"。
   // 直接回落到搜索视图，保证界面与状态一致。
-  const knownViews = ["search", "favorites", "recent", "recommend", "latest", "toplists", "plugins", "settings"];
+  const knownViews = ["search", "favorites", "recent", "recommend", "latest", "toplists", "plugins", "settings", "shortcuts"];
   if (!knownViews.includes(nav.view)) {
     switchView("search");
     return;
@@ -2501,6 +2660,9 @@ function restoreNav() {
     } else if (view === "settings") {
       switchView("settings", { restore: true, skipLoad: true });
       renderSettings();
+    } else if (view === "shortcuts") {
+      switchView("shortcuts", { restore: true, skipLoad: true });
+      renderShortcuts();
     }
   } finally {
     // 子页面加载函数是异步的，用宏任务延迟解除抑制，确保它们内部的 saveNav 被忽略

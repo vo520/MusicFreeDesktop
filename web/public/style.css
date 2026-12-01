@@ -402,8 +402,22 @@ body {
 .lyric-header {
   height: 60px; display: flex; align-items: center; justify-content: space-between;
   padding: 0 20px; border-bottom: 1px solid var(--border); font-weight: 700;
+  gap: 10px;
 }
+/* 歌词标题过长时省略，不能把右侧工具按钮挤出面板 */
+.lyric-header-title { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .lyric-header button { border: none; background: transparent; font-size: 16px; cursor: pointer; color: var(--muted); }
+/* 字号/复制工具按钮：小一号字，避免和关闭键抢视觉重量。
+   关闭键原来只有 12×18（继承通用 button 的 padding），点击目标太小 ——
+   桌面端也要给足 28px，触摸端再放大到 40px。 */
+.lyric-tools { display: flex; align-items: center; gap: 2px; flex-shrink: 0; }
+.lyric-tool {
+  font-size: 13px !important; padding: 4px 7px; border-radius: 6px;
+  min-width: 28px; min-height: 28px; display: inline-flex; align-items: center; justify-content: center;
+}
+.lyric-tools #lyricClose { min-width: 28px; min-height: 28px; font-size: 15px !important; padding: 4px 8px; }
+.lyric-tool:hover { background: var(--hover); color: var(--text); }
+.lyric-tool:focus-visible { outline: 2px solid var(--primary); outline-offset: 1px; }
 .trial-panel { padding: 14px 20px; background: #fff8f3; border-bottom: 1px solid #fed7aa; }
 .trial-panel-title { display: flex; align-items: center; gap: 6px; font-size: 12px; color: #9a3412; }
 .trial-panel-sub { font-size: 11px; color: #b45309; margin-top: 8px; line-height: 1.6; }
@@ -423,7 +437,12 @@ body {
   overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .alt-reset { margin-top: 9px; border: none; background: transparent; color: var(--muted); font-size: 11px; cursor: pointer; padding: 0; }
 .alt-reset:hover { color: var(--primary); }
-.lyric-content { flex: 1; overflow-y: auto; overflow-x: hidden; padding: 24px 20px; line-height: 2; font-size: 14px; color: var(--muted-strong); }
+/* 歌词字号由 JS 通过 --lyric-font 下发（可在面板里 A−/A+ 调整），
+   初始值 14px 与 --lyric-font-default 一致 */
+.lyric-content {
+  flex: 1; overflow-y: auto; overflow-x: hidden; padding: 24px 20px;
+  line-height: 2; font-size: var(--lyric-font, 14px); color: var(--muted-strong);
+}
 .lyric-line { padding: 3px 0; }
 /* 歌词里可能出现 URL / 无空格的长串。不加断词规则时它会撑出面板，
    面板出现横向滚动条（手机上还会把整页一起撑宽），内容被截断且无法查看。 */
@@ -638,7 +657,15 @@ body { background: linear-gradient(180deg, #fdfdfd 0%, #f7f7f9 100%); }
   .history-item { min-height: 40px; display: flex; align-items: center; }
   .search-box > button { min-height: 40px; }
   .retry-btn { min-height: 40px; }
-  .lyric-header button { min-width: 40px; min-height: 40px; display: flex; align-items: center; justify-content: center; margin: -12px -10px -12px 0; }
+  /* 歌词头部有 4 个按钮（字号−、字号+、复制、关闭），每个独占 40px 触摸目标。
+     负 margin 只给关闭键（最右）用来抵消自己的 padding，避免挤掉工具区。
+     注意：基础样式里 `.lyric-tools #lyricClose` 带 ID（优先级 1,1,0），
+     会压过这里的 `.lyric-header button`（1,0,1）—— 必须用同样的 ID 选择器覆盖。 */
+  .lyric-header button { min-width: 40px; min-height: 40px; display: flex; align-items: center; justify-content: center; }
+  .lyric-tools { gap: 0; }
+  .lyric-tools .lyric-tool { margin: -12px 0 -12px 0; }
+  .lyric-tools #lyricClose { margin: -12px -10px -12px 0; min-width: 40px; min-height: 40px; }
+  .lyric-tool { min-width: 40px; }
   .quality-select { min-height: 40px; }
   .volume { min-height: 28px; }
   /* 进度条视觉高度保持 3px，但手指点不中 3px。用伪元素把命中区上下各扩 10px
@@ -870,6 +897,11 @@ body { background: linear-gradient(180deg, #fdfdfd 0%, #f7f7f9 100%); }
   :root:not([data-theme="light"]) .plugin-badge.st-ok { background: #14311f; border-color: #245c38; color: #6ee7a0; }
   :root:not([data-theme="light"]) .plugin-badge.st-fail { background: #3a1a18; border-color: #6b2a24; color: #ff9d95; }
   :root:not([data-theme="light"]) .plugin-badge.st-empty { background: #332a12; border-color: #6b551f; color: #f2c66b; }
+  /* 快捷键页的输入框与键帽 */
+  :root:not([data-theme="light"]) .shortcut-filter input { background: #272730; color: var(--text); }
+  :root:not([data-theme="light"]) .shortcut-filter input::placeholder { color: #8a8a94; }
+  :root:not([data-theme="light"]) .shortcut-keys kbd { background: #272730; border-color: #3d3d47; box-shadow: 0 1px 2px rgba(0,0,0,.3); }
+  :root:not([data-theme="light"]) .shortcut-scope { background: #272730; }
 }
 
 /* 显式深色：与上面完全相同的覆盖，但选择器换成 data-theme="dark" */
@@ -938,6 +970,11 @@ body { background: linear-gradient(180deg, #fdfdfd 0%, #f7f7f9 100%); }
 :root[data-theme="dark"] .plugin-badge.st-ok { background: #14311f; border-color: #245c38; color: #6ee7a0; }
 :root[data-theme="dark"] .plugin-badge.st-fail { background: #3a1a18; border-color: #6b2a24; color: #ff9d95; }
 :root[data-theme="dark"] .plugin-badge.st-empty { background: #332a12; border-color: #6b551f; color: #f2c66b; }
+/* 快捷键页的输入框与键帽 */
+:root[data-theme="dark"] .shortcut-filter input { background: #272730; color: var(--text); }
+:root[data-theme="dark"] .shortcut-filter input::placeholder { color: #8a8a94; }
+:root[data-theme="dark"] .shortcut-keys kbd { background: #272730; border-color: #3d3d47; box-shadow: 0 1px 2px rgba(0,0,0,.3); }
+:root[data-theme="dark"] .shortcut-scope { background: #272730; }
 
 /* ══════════════════════════════════════════════════════════════
    动态视口高度：移动端浏览器地址栏展开/收起会改变可视高度。
@@ -1048,3 +1085,58 @@ body { background: linear-gradient(180deg, #fdfdfd 0%, #f7f7f9 100%); }
   border-radius: 10px; padding: 12px 14px; margin-top: 12px;
 }
 .settings-note b { color: var(--text); }
+
+/* ══════════════════════════════════════════════════════════════
+   快捷键速查页
+   ══════════════════════════════════════════════════════════════ */
+.shortcut-filter { margin-bottom: 16px; }
+.shortcut-filter input {
+  width: 100%; max-width: 420px;
+  border: 1px solid var(--border); background: var(--panel); border-radius: 9px;
+  padding: 10px 14px; font-size: 14px; color: var(--text); outline: none;
+}
+.shortcut-filter input::placeholder { color: var(--muted-strong); }
+.shortcut-filter input:focus-visible { outline: 2px solid var(--primary); outline-offset: 2px; }
+.shortcut-group { margin-bottom: 26px; }
+.shortcut-group-title {
+  font-size: 12px; font-weight: 700; color: var(--muted-strong);
+  text-transform: uppercase; letter-spacing: 1px;
+  padding: 0 4px 10px; display: flex; align-items: center; gap: 8px;
+}
+.shortcut-count {
+  background: var(--primary-soft); color: var(--primary);
+  font-size: 10px; padding: 1px 7px; border-radius: 20px; letter-spacing: 0;
+}
+.shortcut-row {
+  display: flex; align-items: center; gap: 14px;
+  background: var(--panel); border: 1px solid var(--border);
+  border-radius: 10px; padding: 11px 16px; margin-bottom: 6px;
+}
+/* 键帽列固定宽度：描述长短不一时，键位仍然对齐成一条竖线 */
+.shortcut-keys { flex: 0 0 132px; display: flex; align-items: center; gap: 4px; flex-wrap: wrap; }
+.shortcut-keys kbd {
+  background: var(--bg); border: 1px solid var(--border); border-bottom-width: 2px;
+  border-radius: 5px; padding: 3px 8px; font-family: inherit; font-size: 12px;
+  color: var(--text); box-shadow: 0 1px 2px rgba(20,20,30,.05);
+  min-width: 24px; text-align: center; white-space: nowrap;
+}
+.shortcut-plus { color: var(--muted-strong); font-size: 11px; }
+/* 「或」表示两个键是二选一，不是要同时按 */
+.shortcut-or {
+  color: var(--muted-strong); font-size: 10px; padding: 0 3px;
+  border-left: 1px solid var(--border); border-right: 1px solid var(--border);
+  line-height: 1;
+}
+.shortcut-desc { flex: 1; font-size: 13px; min-width: 0; }
+.shortcut-scope {
+  font-size: 11px; color: var(--muted-strong); flex-shrink: 0;
+  background: var(--bg); padding: 3px 9px; border-radius: 20px;
+  border: 1px solid var(--border); white-space: nowrap;
+}
+@media (max-width: 560px) {
+  /* 窄屏放不下三列，改成键位在上、描述在下 */
+  .shortcut-row { flex-wrap: wrap; gap: 8px; }
+  .shortcut-keys { flex: 1 1 100%; }
+  .shortcut-desc { flex: 1 1 100%; }
+  .shortcut-scope { margin-left: auto; }
+}
