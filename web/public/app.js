@@ -847,6 +847,10 @@ function renderPluginList() {
       saveJSON("mf_source_choice", [...enabledSources]);
       renderSources();
       renderPluginList();
+      // renderPluginList 重建了整个 DOM，焦点已丢到 body —— 键盘用户 Tab 到开关
+      // 按 Enter 后会失去位置。侧栏 renderSources 有 focusedSource 恢复，这里必须同样恢复。
+      const again = [...$("content").querySelectorAll("[data-toggle]")].find((b) => b.dataset.toggle === name);
+      if (again) again.focus();
       announce(`${name} 已${enabledSources.has(name) ? "启用" : "关闭"}`);
     };
   });
@@ -1035,9 +1039,17 @@ $("menuBtn").onclick = () => toggleSidebar();
 
 // ── 搜索 ───────────────────────────────────────────────
 async function doSearch(fresh = false) {
-  const seq = ++searchSeq; // 并发搜索时只让最后一次的结果落盘
   const kw = $("searchInput").value.trim();
   if (!kw) return toast("请输入关键词");
+  // 0 音源必须拦截：空 platform 会被服务端当成「未指定」→ 反而搜索全部音源。
+  // 「全不选」或自动模式剔除全部失效源后点搜索，用户意图（只搜启用的源）
+  // 会被完全反转，且 loading 文案写「0 个音源」实际却是全源请求。
+  if (!enabledSources.size) {
+    toast("没有启用的音源，请先到「音源管理」开启", "error");
+    if (currentView !== "plugins") switchView("plugins");
+    return;
+  }
+  const seq = ++searchSeq; // 并发搜索时只让最后一次的结果落盘
   $("searchHistory").classList.remove("show");
   addHistory(kw);
   saveNav({ view: "search", keyword: kw });
