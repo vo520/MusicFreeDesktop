@@ -7,9 +7,13 @@ let sourceStatus = loadJSON("mf_source_status", {}); // 音源实测状态：ok 
 // 搜索后 sourceStatus 会按真实结果更新，自动模式据此动态切换（失效源剔除、可用源纳入）。
 const PREFERRED_SOURCES = ["Z·网易云", "Z·哔哩哔哩", "好听轻音乐", "猫耳FM"];
 const AUTO_SOURCE_LIMIT = 6;                            // 自动模式最多启用的音源数，避免全源搜索拖慢
+const FAIL_THRESHOLD = 3;                               // 连续失败多少次判定音源失效（计数封顶在此值）
 let autoSourceMode = loadJSON("mf_auto_sources", true); // 自动音源模式，默认开启
 let playlist = [];
 let currentIndex = -1;
+// 当前播放的歌曲快照：onplay 事件里拿不到"是哪首歌"，
+// 必须在这里存一份，才能在真正开始播放时记入最近播放。
+let currentSong = null;
 let lrcLines = [];
 let lastLyric = -1;   // 当前高亮的歌词行索引：-1 = 未高亮
 let lyricFollow = true; // 是否自动把当前歌词滚到视野中央：用户手动滚动时暂停
@@ -33,6 +37,10 @@ let listSeq = 0;            // 列表加载序号：快切视图后旧响应不�
 let searchHistory = loadJSON("mf_history", []);
 let favorites = loadJSON("mf_favorites", []);
 const favKey = (s) => `${s.platform}::${s.id}`;
+// 最近播放：与"搜索历史"是两回事 —— 搜索历史记的是搜过什么，最近播放记的是放过什么。
+// 播放器缺这一块时用户只能靠记忆回忆"上次那首叫什么"，换设备更是完全找不回。
+const RECENT_MAX = 100;   // 上限 100 条：够回溯，又不至于把 localStorage 撑爆
+let recentPlays = loadJSON("mf_recent_plays", []);
 
 /** 统一切换当前歌曲列表：playlist 必须与界面展示的 __songs 同步，否则"下一首"会播放上一个视图的歌 */
 function setCurrentList(songs) {
@@ -621,15 +629,18 @@ function markSourceOk(platform) {
 function markSourceFail(platform) {
   if (!platform) return;
   const fails = loadJSON("mf_source_fails", {});
-  fails[platform] = (fails[platform] || 0) + 1;
+  // 计数封顶在阈值：累计到 3 次就已经判定失效，这个源的"存活期"结束。
+  // 继续累加毫无意义 —— 永久失效的源每搜一次就 +1，
+  // 界面会显示出"连续失败 23/3 次"这种没人看得懂的数字。
+  fails[platform] = Math.min(FAIL_THRESHOLD, (fails[platform] || 0) + 1);
   saveJSON("mf_source_fails", fails);
   // 累计 3 次才判定失效：首次失败就写 fail 会让 autoPickSources 立即剔除该源，
   // 3 次容错形同虚设（VIP/下架/网络抖动都可能让单曲失败）。
-  if (fails[platform] >= 3) {
+  if (fails[platform] >= FAIL_THRESHOLD) {
     sourceStatus[platform] = "fail";
     saveJSON("mf_source_status", sourceStatus);
   }
-  if (autoSourceMode && fails[platform] >= 3) {
+  if (autoSourceMode && fails[platform] >= FAIL_THRESHOLD) {
     enabledSources.delete(platform);
     saveJSON("mf_source_choice", [...enabledSources]);
     renderSources();
@@ -768,16 +779,71 @@ $("toggleAllSources").onclick = () => {
   if (currentView === "search" && $("searchInput").value.trim()) doSearch();
 };
 
+/**
+ * 音源管理页。
+ *
+ * 原来这里只是一张只读列表，信息栏还写着"灰色表示该音源在搜索中被关闭"，
+ * 但所有卡片长得一模一样 —— 用户根本看不出哪个源被关掉了。
+ * 现在改成真正可管理的：每个音源一张卡，直接显示/切换启用状态、播放能力、
+ * 实测结果，并把全部能力方法摊开（原来只显示前 3 个 + "..."，用户不知道省略了什么）。
+ */
 function renderPluginList() {
-  $("content").innerHTML = `<div class="info-bar">共 ${plugins.length} 个音源插件，灰色表示该音源在搜索中被关闭</div>` +
-    plugins.map((p) => `<div class="plugin-card">
-      <div class="plugin-icon">🎵</div>
+  const fails = loadJSON("mf_source_fails", {});
+  const searchable = plugins.filter((p) => p.methods.includes("search"));
+  const enabledCount = searchable.filter((p) => enabledSources.has(p.name)).length;
+  const cards = plugins.map((p) => {
+    const canSearch = p.methods.includes("search");
+    const canPlay = p.methods.includes("getMediaSource");
+    const enabled = enabledSources.has(p.name);
+    const st = sourceStatus[p.name];
+    const preferred = PREFERRED_SOURCES.includes(p.name);
+    const failCount = fails[p.name] || 0;
+    // 状态标签：实测优先于「是否支持播放」
+    const stLabel = st === "ok" ? "实测有结果" : st === "fail" ? "实测失效" : st === "empty" ? "上次无结果" : "未探测";
+    const stCls = st === "ok" ? "st-ok" : st === "fail" ? "st-fail" : st === "empty" ? "st-empty" : "st-unknown";
+    // 只有支持搜索的音源才能被启用；不支持的音源不该给一个点不动的开关
+    const canToggle = canSearch;
+    return `<div class="plugin-card${enabled ? "" : " off"}" data-name="${esc(p.name)}">
+      <div class="plugin-icon">${canPlay ? "🎵" : "🔍"}</div>
       <div class="plugin-info">
-        <div class="plugin-name">${esc(p.name)}</div>
-        <div class="plugin-meta">版本 ${esc(p.version || "-")} · ${p.methods.length} 个能力</div>
+        <div class="plugin-name">${esc(p.name)}${preferred ? ' <span class="source-star" title="推荐音源（实测稳定）">★</span>' : ""}</div>
+        <div class="plugin-meta">v${esc(p.version || "-")} · ${p.methods.length} 个能力 · ${canPlay ? "支持播放" : "仅搜索/歌词"}</div>
+        <div class="plugin-badges">
+          <span class="plugin-badge ${stCls}">${stLabel}</span>
+          ${failCount ? `<span class="plugin-badge st-fail">连续失败 ${failCount}/${FAIL_THRESHOLD} 次，已判定失效</span>` : ""}
+          ${canSearch ? "" : '<span class="plugin-badge st-unknown">不支持搜索</span>'}
+        </div>
       </div>
-      <div class="plugin-methods">${esc(p.methods.slice(0, 3).join(", "))}${p.methods.length > 3 ? "..." : ""}</div>
-    </div>`).join("");
+      <div class="plugin-methods" title="${esc(p.methods.join(", "))}">${esc(p.methods.slice(0, 3).join(", "))}${p.methods.length > 3 ? ` +${p.methods.length - 3}` : ""}</div>
+      ${canToggle
+        ? `<button class="switch" role="switch" aria-checked="${enabled}" aria-label="${esc(p.name)}：${enabled ? "已启用" : "已关闭"}" data-toggle="${esc(p.name)}"></button>`
+        : '<span class="plugin-locked" title="该音源不支持搜索，无法加入搜索范围">—</span>'}
+    </div>`;
+  }).join("");
+
+  $("content").innerHTML =
+    `<div class="info-bar">共 <b>${plugins.length}</b> 个音源 · 已启用 <b>${enabledCount}</b>/${searchable.length} 个可搜索音源` +
+    `${autoSourceMode ? " · <span class=\"muted-note\">自动模式已开启，搜索时会自动剔除失效源</span>" : ""}</div>` +
+    cards;
+
+  // 开关交互：与侧栏音源项共用同一份 enabledSources，改动后两边立即同步。
+  $("content").querySelectorAll("[data-toggle]").forEach((btn) => {
+    btn.onclick = () => {
+      const name = btn.dataset.toggle;
+      // 手动干预 → 退出自动模式，完全尊重用户选择（与侧栏逻辑一致）
+      if (autoSourceMode) {
+        autoSourceMode = false;
+        saveJSON("mf_auto_sources", false);
+      }
+      if (enabledSources.has(name)) enabledSources.delete(name);
+      else enabledSources.add(name);
+      saveJSON("mf_source_choice", [...enabledSources]);
+      renderSources();
+      renderPluginList();
+      announce(`${name} 已${enabledSources.has(name) ? "启用" : "关闭"}`);
+    };
+  });
+  announce(`音源管理，共 ${plugins.length} 个音源`);
 }
 
 function fillToplistSources() {
@@ -905,12 +971,20 @@ function switchView(view, opt = {}) {
   $("toplistSource").style.display = view === "toplists" ? "block" : "none";
   $("recommendSource").style.display = view === "recommend" ? "block" : "none";
   $("viewTitle").textContent = {
-    search: "搜索音乐", favorites: "我的收藏", recommend: "推荐歌单", latest: "最新歌曲",
+    search: "搜索音乐", favorites: "我的收藏", recent: "最近播放", recommend: "推荐歌单", latest: "最新歌曲",
     toplists: "排行榜", plugins: "音源管理", settings: "设置",
   }[view];
   closeSidebar();
   // 同步 URL hash（可分享、可后退），并持久化视图；opt.restore 时跳过避免覆盖子页面状态
-  if (!location.hash || location.hash.slice(1) !== view) history.replaceState(null, "", "#" + view);
+  // 用 pushState 而不是 replaceState：replaceState 不会新增历史记录，
+  // 用户点导航切页后按浏览器"后退"会直接离开本站，而不是退回上一个视图 ——
+  // 注释里写的"可后退"必须真的成立。
+  // opt.restore / 首次进入时不写历史（避免刷新一次就多一条记录）。
+  const hashChanged = location.hash.slice(1) !== view;
+  if (hashChanged) {
+    if (opt.restore || opt.silent) history.replaceState(null, "", "#" + view);
+    else history.pushState(null, "", "#" + view);
+  }
   if (!opt.restore) saveNav({ view });
   // 恢复子页面时跳过默认加载，避免与子页面加载并发、互相覆盖
   if (opt.skipLoad) {
@@ -922,10 +996,31 @@ function switchView(view, opt = {}) {
   else if (view === "latest") loadLatest();
   else if (view === "plugins") renderPluginList();
   else if (view === "favorites") renderFavorites();
+  else if (view === "recent") renderRecent();
   else if (view === "settings") renderSettings();
   else empty("🎵", "输入关键词开始搜索", "结果按音源分组，点击歌曲即可播放");
 }
 document.querySelectorAll(".nav-item").forEach((btn) => { btn.onclick = () => switchView(btn.dataset.view); });
+
+// hash 路由监听：地址栏 hash 变了要跟着切视图。
+// 原先只在 init 时读一次 hash（深链首次打开有效），
+// 后果是「把分享链接粘到已打开的标签页」毫无反应 ——
+// hash 变成 #settings 了，界面还停在原页面。
+// 同时监听 popstate：浏览器前进/后退也会改 hash，两者都会触发 hashchange，
+// 但 popstate 更早，用它做兜底能覆盖 hash 没变、只有历史记录变化的情况。
+window.addEventListener("hashchange", () => {
+  const v = location.hash.replace("#", "");
+  if (!v || v === currentView) return;
+  // 未知 hash 不切视图（避免手输 #foo 把界面清空）
+  if (!document.querySelector(`.nav-item[data-view="${v}"]`)) return;
+  switchView(v, { silent: true });
+});
+window.addEventListener("popstate", () => {
+  const v = location.hash.replace("#", "");
+  if (!v || v === currentView) return;
+  if (!document.querySelector(`.nav-item[data-view="${v}"]`)) return;
+  switchView(v, { silent: true });
+});
 $("recommendSource").onchange = () => { if (currentView === "recommend") loadRecommendTags(); };
 $("toplistSource").onchange = () => { if (currentView === "toplists") loadToplists(); };
 $("menuBtn").onclick = () => toggleSidebar();
@@ -976,16 +1071,26 @@ async function doSearch(fresh = false) {
     if (!groups.length) return emptyResult("😔", "没有找到结果", "试试其他关键词，或检查左侧音源筛选");
     let idx = 0;
     const failCount = groups.filter((g) => g.error && !g.data.length).length;
+    // 分组可折叠：一次搜索可能返回十几个音源 × 几十首，页面会长到要滚动好几屏。
+    // 让用户能只展开关心的音源，而不是被迫一路滚到底。
+    // 折叠状态按音源名记忆（localStorage），下次搜同一个词还保持原样。
+    const collapsed = new Set(loadJSON("mf_collapsed_groups", []));
     $("content").innerHTML = `<div class="info-bar">搜索「<b>${esc(kw)}</b>」· ${groups.reduce((n, g) => n + g.data.length, 0)} 首结果${failCount ? ` · <span class="muted-note">${failCount} 个音源暂不可用</span>` : ""}</div>` +
       groups.map((g) => {
         if (g.error && !g.data.length) return `<div class="source-group source-group-failed"><div class="source-group-header"><span>${esc(g.platform)} <span class="source-state-badge">暂不可用</span></span><span class="source-error">${esc(g.error)}</span></div></div>`;
-        return `<div class="source-group">
-          <div class="source-group-header"><span>${esc(g.platform)}</span><span class="source-badge">${g.data.length} 首</span></div>
-          <div class="song-list">${g.data.map((s) => songRow(s, idx++)).join("")}</div>
+        const isCollapsed = collapsed.has(g.platform);
+        // 折叠头做成按钮：可聚焦、可回车触发，键盘用户也能展开/收起
+        return `<div class="source-group${isCollapsed ? " collapsed" : ""}" data-group="${esc(g.platform)}">
+          <button class="source-group-header group-toggle" aria-expanded="${!isCollapsed}" aria-controls="grp-${esc(g.platform)}">
+            <span class="group-caret" aria-hidden="true">${isCollapsed ? "▸" : "▾"}</span>
+            <span>${esc(g.platform)}</span><span class="source-badge">${g.data.length} 首</span>
+          </button>
+          <div class="song-list" id="grp-${esc(g.platform)}"${isCollapsed ? " hidden" : ""}>${g.data.map((s) => songRow(s, idx++)).join("")}</div>
         </div>`;
       }).join("");
     setCurrentList(groups.flatMap((g) => g.data || []));
     bindSongRows();
+    bindGroupToggles();
   } catch (e) {
     if (seq !== searchSeq) return;
     announce("搜索失败：" + e.message);
@@ -1058,16 +1163,19 @@ document.addEventListener("keydown", (e) => {
   }
 });
 
-function songRow(s, i) {
+function songRow(s, i, opt = {}) {
   const fav = favorites.some((f) => favKey(f) === favKey(s));
   // 可聚焦 + 显式 button 语义：播放列表原本是 div+onclick，键盘用户完全无法选歌。
   // aria-label 带上歌手，避免屏幕阅读器只读出「01 晴天」而分不清同名歌曲。
+  // opt.time 用于最近播放页：把播放时间显示在歌名下方，而不是占用时长列
+  // （最近播放没有可靠时长，用"3 分钟前"比空白列更有信息量）。
+  const metaExtra = opt.time ? " · " + esc(opt.time) : "";
   return `<div class="song-row" data-i="${i}" tabindex="0" role="button" aria-label="播放：${esc(s.title)} - ${esc(s.artist || "未知歌手")}">
     <div class="song-index">${String(i + 1).padStart(2, "0")}</div>
     ${s.artwork ? `<img class="song-art" src="${proxy(s.artwork)}" alt="" loading="lazy" onerror="imageFallback(this,'song-art')">` : `<div class="song-art song-art-ph">♪</div>`}
     <div class="song-main">
       <div class="song-title">${esc(s.title)}</div>
-      <div class="song-meta">${esc(s.artist)}${s.album ? " · " + esc(s.album) : ""}</div>
+      <div class="song-meta">${esc(s.artist)}${s.album ? " · " + esc(s.album) : ""}${metaExtra}</div>
     </div>
     <div class="song-duration">${s.duration ? fmtTime(s.duration) : ""}</div>
     <button class="row-fav ${fav ? "faved" : ""}" data-fav="${i}" title="收藏" aria-label="${fav ? "取消收藏" : "收藏"}：${esc(s.title)}" aria-pressed="${fav}">${fav ? "♥" : "♡"}</button>
@@ -1099,6 +1207,33 @@ function bindSongRows() {
       // 统一交给 toggleFavorite → updateFavBtn 同步所有位置：
       // 之前只更新被点的行，从播放器收藏键切换时列表行的 ♡/♥ 和 aria-pressed 不会跟着变。
       toggleFavorite(song);
+    };
+  });
+}
+
+/**
+ * 搜索结果分组折叠。
+ * 折叠状态按音源名持久化 —— 用户搜同一个词时，之前收起的音源仍然收起，
+ * 不用每次重新展开。
+ */
+function bindGroupToggles() {
+  const collapsed = new Set(loadJSON("mf_collapsed_groups", []));
+  document.querySelectorAll(".source-group[data-group]").forEach((group) => {
+    const btn = group.querySelector(".group-toggle");
+    const body = group.querySelector(".song-list");
+    if (!btn || !body) return;
+    btn.onclick = () => {
+      const nowCollapsed = !collapsed.has(group.dataset.group);
+      if (nowCollapsed) collapsed.add(group.dataset.group);
+      else collapsed.delete(group.dataset.group);
+      saveJSON("mf_collapsed_groups", [...collapsed]);
+      group.classList.toggle("collapsed", nowCollapsed);
+      btn.setAttribute("aria-expanded", String(!nowCollapsed));
+      const caret = btn.querySelector(".group-caret");
+      if (caret) caret.textContent = nowCollapsed ? "▸" : "▾";
+      if (nowCollapsed) body.setAttribute("hidden", "");
+      else body.removeAttribute("hidden");
+      announce(`${group.dataset.group} 已${nowCollapsed ? "收起" : "展开"}`);
     };
   });
 }
@@ -1205,13 +1340,15 @@ function renderSettings() {
       <div class="settings-actions" style="margin-top:12px">
         <button class="settings-btn" id="clearHistoryBtn">清空搜索记录</button>
         <button class="settings-btn" id="clearFavBtn">清空收藏</button>
+        <button class="settings-btn" id="clearRecentBtn">清空最近播放</button>
         <button class="settings-btn" id="resetAllBtn">恢复默认设置</button>
         <button class="settings-btn danger" id="clearCacheBtn">清除接口缓存</button>
       </div>
       <div class="settings-note">
         所有数据都保存在这台设备的浏览器本地（localStorage），不会上传到任何服务器。
-        收藏与搜索记录在换设备或清理浏览器数据后会丢失。
-        <b>清除接口缓存</b>会强制下次请求重新解析音源，接口较慢时会更慢一些，但能解决「音源链接过期」的问题。
+        收藏、搜索记录与最近播放在换设备或清理浏览器数据后会丢失。
+        <b>清除接口缓存</b>会同时清掉浏览器本地缓存与服务器端缓存，强制下次请求重新解析音源 ——
+        接口较慢时会更慢一些，但能解决「音源链接过期」「插件更新后仍返回旧数据」的问题。
       </div>
     </div>`;
 
@@ -1284,10 +1421,43 @@ function renderSettings() {
       ],
     });
   };
+  const clearRecent = $("clearRecentBtn");
+  if (clearRecent) clearRecent.onclick = () => {
+    if (!recentPlays.length) return toast("没有播放记录");
+    showModal({
+      icon: "🕘", title: "清空最近播放",
+      message: `确定要删除全部 ${recentPlays.length} 条播放记录吗？此操作无法撤销。`,
+      buttons: [
+        { label: "取消" },
+        { label: "确认清空", primary: true, onClick: () => {
+          recentPlays = [];
+          saveJSON("mf_recent_plays", []);
+          renderSettings();
+          toast("最近播放已清空");
+        } },
+      ],
+    });
+  };
   const clearCache = $("clearCacheBtn");
-  if (clearCache) clearCache.onclick = () => {
+  if (clearCache) clearCache.onclick = async () => {
+    // 原先只清浏览器 localStorage，服务端缓存（最长 60 分钟 TTL）原封不动 ——
+    // 用户清了半天还是拿到旧数据，行为与按钮文案不符。
+    // 现在两边都清：本地立即生效，服务端走 POST /api/clear-cache。
     clearApiCache();
-    toast("接口缓存已清除");
+    clearCache.disabled = true;
+    const old = clearCache.textContent;
+    clearCache.textContent = "清除中…";
+    try {
+      const r = await fetch("/api/clear-cache", { method: "POST" });
+      if (!r.ok) throw new Error("HTTP " + r.status);
+      const j = await r.json();
+      toast(`接口缓存已清除（${j.cleared || 0} 项服务端缓存）`);
+    } catch (e) {
+      toast("服务端缓存清除失败：" + e.message, "error");
+    } finally {
+      clearCache.disabled = false;
+      clearCache.textContent = old;
+    }
   };
   announce("设置页已打开");
 }
@@ -1318,6 +1488,54 @@ function renderFavorites() {
   bindSongRows();
   updateFavBtn();
   announce(`已收藏 ${songs.length} 首歌曲`);
+}
+
+// ── 最近播放 ────────────────────────────────────────────
+/**
+ * 记一次播放。挂在 audio.onplay 上而不是 playIndex 上：
+ * playIndex 只是"尝试播"，解析失败/被浏览器拦截时并没有真的放出声，
+ * 那样记进去会让最近播放变成"点过但没听过的歌"的垃圾列表。
+ */
+function recordRecentPlay() {
+  const s = currentSong;
+  if (!s || !s.title) return;
+  const key = favKey(s);
+  // 同���首歌再次播放要移到最前，而不是追加一条重复记录
+  recentPlays = recentPlays.filter((r) => favKey(r) !== key);
+  recentPlays.unshift({
+    platform: s.platform || "", id: s.id || "", title: s.title || "未知歌曲",
+    artist: s.artist || "未知歌手", artwork: s.artwork || "",
+    album: s.album || "", duration: s.duration || 0,
+    at: Date.now(),
+  });
+  if (recentPlays.length > RECENT_MAX) recentPlays = recentPlays.slice(0, RECENT_MAX);
+  saveJSON("mf_recent_plays", recentPlays);
+}
+function renderRecent() {
+  if (!recentPlays.length) {
+    empty("🕘", "还没有播放记录", "放过歌之后，这里会按时间倒序记录最近听过的曲目");
+    return;
+  }
+  const songs = recentPlays.map((r) => ({
+    platform: r.platform, id: r.id, title: r.title, artist: r.artist,
+    artwork: r.artwork, album: r.album, duration: r.duration,
+  }));
+  setCurrentList(songs);
+  // 相对时间比绝对时间戳有用："3 分钟前"比"2026-12-01T03:22:10Z"好读得多。
+  const ago = (ts) => {
+    const d = Date.now() - (ts || 0);
+    if (d < 60000) return "刚刚";
+    if (d < 3600000) return `${Math.floor(d / 60000)} 分钟前`;
+    if (d < 86400000) return `${Math.floor(d / 3600000)} 小时前`;
+    if (d < 604800000) return `${Math.floor(d / 86400000)} 天前`;
+    const dt = new Date(ts);
+    return `${dt.getMonth() + 1}月${dt.getDate()}日`;
+  };
+  $("content").innerHTML =
+    `<div class="info-bar">最近播放 <b>${songs.length}</b> 首 · 点击任意歌曲直接播放</div>` +
+    `<div class="song-list">${songs.map((s, i) => songRow(s, i, { time: ago(recentPlays[i].at) })).join("")}</div>`;
+  bindSongRows();
+  announce(`最近播放 ${songs.length} 首歌曲`);
 }
 function updateFavBtn() {
   // 列表里的收藏键先同步（即使当前没在播这首歌，用户也能直接点行内 ♡ 收藏）。
@@ -1552,6 +1770,9 @@ async function playIndex(i, opt = {}) {
   const token = ++playToken;
   currentIndex = i;
   const song = opt.song || playlist[i];
+  // 记住当前歌：audio.onplay 只知道"开始放了"，不知道"放的是哪首"，
+  // 记最近播放必须在这里留快照。
+  currentSong = song;
   // 只改标题文本节点：若对 #trackTitle 整体赋 textContent 会销毁其内嵌的 #trialBadge，
   // 导致紧接着访问 trialBadge.style 抛 TypeError、整个播放流程在解析音源前就中断。
   $("trackTitleText").textContent = song.title;
@@ -1872,7 +2093,7 @@ $("nextBtn").onclick = () => {
   const i = currentIndex < 0 ? 0 : (currentIndex + 1) % playlist.length;
   playIndex(i);
 };
-audio.onplay = syncPlayBtn;
+audio.onplay = () => { syncPlayBtn(); recordRecentPlay(); };
 audio.onpause = syncPlayBtn;
 // 播放结束自动下一首：currentIndex 为 -1 说明当前播放的歌已经不在列表里
 // （例如用户切了搜索结果，新列表不含这首歌）—— 此时不应自动跳到新列表第一首，
@@ -2233,7 +2454,7 @@ function restoreNav() {
   if (!nav || !nav.view) return;
   // 未知视图：五个分支全不命中会让页面停在初始空状态、导航高亮仍是"搜索"。
   // 直接回落到搜索视图，保证界面与状态一致。
-  const knownViews = ["search", "favorites", "recommend", "latest", "toplists", "plugins", "settings"];
+  const knownViews = ["search", "favorites", "recent", "recommend", "latest", "toplists", "plugins", "settings"];
   if (!knownViews.includes(nav.view)) {
     switchView("search");
     return;
@@ -2273,6 +2494,10 @@ function restoreNav() {
       // 少了它，刷新时页面会停在初始空状态、导航高亮还停在"搜索"。
       switchView("favorites", { restore: true, skipLoad: true });
       renderFavorites();
+    } else if (view === "recent") {
+      // 最近播放同样是纯本地数据，理由同上
+      switchView("recent", { restore: true, skipLoad: true });
+      renderRecent();
     } else if (view === "settings") {
       switchView("settings", { restore: true, skipLoad: true });
       renderSettings();

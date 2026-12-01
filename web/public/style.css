@@ -218,6 +218,24 @@ body {
   display: flex; align-items: center; gap: 9px; margin-bottom: 12px;
   font-weight: 700; font-size: 15px;
 }
+/* 可折叠分组头：做成 button 才能被键盘聚焦和回车触发。
+   宽度撑满让整行都是点击区，而不是只有文字那几个像素。 */
+.group-toggle {
+  width: 100%; text-align: left; background: none; border: none;
+  padding: 4px 6px; margin: -4px -6px 8px; border-radius: 7px;
+  color: inherit; font: inherit; font-weight: 700; font-size: 15px;
+  cursor: pointer; display: flex; align-items: center; gap: 9px;
+}
+.group-toggle:hover { background: var(--hover); }
+.group-toggle:focus-visible { outline: 2px solid var(--primary); outline-offset: 1px; }
+.group-caret {
+  font-size: 13px; color: var(--muted-strong); width: 14px;
+  flex-shrink: 0; text-align: center; line-height: 1;
+  /* 三角形字形本身偏细，用 text-shadow 加一点厚度保证在浅底上也能看清 */
+  text-shadow: 0 0 1px currentColor;
+}
+.source-group.collapsed { margin-bottom: 14px; }
+.source-group.collapsed .group-toggle { margin-bottom: 0; }
 .source-badge {
   background: var(--primary-soft); color: var(--primary); font-size: 11px;
   padding: 2px 8px; border-radius: 20px; font-weight: 600;
@@ -228,6 +246,10 @@ body {
 .source-state-badge { background: #ffeceb; color: #c0392b; font-size: 10px; font-weight: 600; padding: 2px 6px; border-radius: 4px; margin-left: 4px; vertical-align: middle; }
 .muted-note { color: #a04a20; opacity: .75; font-weight: 400; }
 .song-list { display: flex; flex-direction: column; gap: 2px; }
+/* [hidden] 的默认 display:none 会被上面的 display:flex 覆盖（类选择器优先级高于
+   属性选择器的 UA 样式）—— 折叠分组时 hidden 属性形同虚设，列表照样显示。
+   必须显式声明。 */
+.song-list[hidden] { display: none; }
 .song-row {
   display: flex; align-items: center; gap: 12px; padding: 9px 12px;
   border-radius: 8px; cursor: pointer; transition: background .12s;
@@ -303,10 +325,27 @@ body {
   padding: 14px 18px; margin-bottom: 10px; display: flex; align-items: center; gap: 14px;
 }
 .plugin-icon { width: 40px; height: 40px; border-radius: 9px; background: var(--primary-soft); color: var(--primary); display:flex;align-items:center;justify-content:center; font-size:18px; }
-.plugin-info { flex: 1; }
+/* 已关闭的音源：整卡变淡，与"已启用"一眼可分。
+   原先信息栏写着"灰色表示该音源在搜索中被关闭"，但没有这条规则 ——
+   所有卡片长得一模一样，用户根本看不出自己关掉了哪个源。 */
+.plugin-card.off { opacity: .55; }
+.plugin-card.off .plugin-icon { background: var(--hover); color: var(--muted-strong); }
+.plugin-info { flex: 1; min-width: 0; }
 .plugin-name { font-weight: 600; }
 .plugin-meta { font-size: 12px; color: var(--muted-strong); margin-top: 4px; }
-.plugin-methods { font-size: 11px; color: var(--primary); background: var(--primary-soft); padding: 3px 9px; border-radius: 20px; }
+.plugin-methods { font-size: 11px; color: var(--primary); background: var(--primary-soft); padding: 3px 9px; border-radius: 20px; flex-shrink: 0; max-width: 34%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+/* 实测状态徽章 */
+.plugin-badges { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 7px; }
+.plugin-badge {
+  font-size: 10px; padding: 2px 8px; border-radius: 20px;
+  border: 1px solid var(--border); color: var(--muted-strong); background: var(--bg);
+  white-space: nowrap;
+}
+.plugin-badge.st-ok { color: #16a34a; border-color: #b7e4c7; background: #f0faf3; }
+.plugin-badge.st-fail { color: #c0392b; border-color: #f0c8c4; background: #fff5f4; }
+.plugin-badge.st-empty { color: #a16207; border-color: #f0dfb0; background: #fffbeb; }
+.plugin-badge.st-unknown { color: var(--muted-strong); }
+.plugin-locked { color: var(--muted-strong); font-size: 18px; flex-shrink: 0; width: 44px; text-align: center; }
 
 /* 播放器 */
 .player {
@@ -826,6 +865,11 @@ body { background: linear-gradient(180deg, #fdfdfd 0%, #f7f7f9 100%); }
   :root:not([data-theme="light"]) .player-progress-fill { background: linear-gradient(90deg, #ff8c42, #ff7a45); }
   :root:not([data-theme="light"]) .lyric-panel { background: var(--panel); }
   :root:not([data-theme="light"]) .lyric-line.active { color: #ff9d6e; }
+  /* 音源状态徽章：浅色态在暗底上对比度不足，逐个换成深底亮字 */
+  :root:not([data-theme="light"]) .plugin-badge { background: #272730; border-color: #3d3d47; color: #b8b8c2; }
+  :root:not([data-theme="light"]) .plugin-badge.st-ok { background: #14311f; border-color: #245c38; color: #6ee7a0; }
+  :root:not([data-theme="light"]) .plugin-badge.st-fail { background: #3a1a18; border-color: #6b2a24; color: #ff9d95; }
+  :root:not([data-theme="light"]) .plugin-badge.st-empty { background: #332a12; border-color: #6b551f; color: #f2c66b; }
 }
 
 /* 显式深色：与上面完全相同的覆盖，但选择器换成 data-theme="dark" */
@@ -889,6 +933,11 @@ body { background: linear-gradient(180deg, #fdfdfd 0%, #f7f7f9 100%); }
 :root[data-theme="dark"] .player-progress-fill { background: linear-gradient(90deg, #ff8c42, #ff7a45); }
 :root[data-theme="dark"] .lyric-panel { background: var(--panel); }
 :root[data-theme="dark"] .lyric-line.active { color: #ff9d6e; }
+/* 音源状态徽章：与系统深色分支保持一致 */
+:root[data-theme="dark"] .plugin-badge { background: #272730; border-color: #3d3d47; color: #b8b8c2; }
+:root[data-theme="dark"] .plugin-badge.st-ok { background: #14311f; border-color: #245c38; color: #6ee7a0; }
+:root[data-theme="dark"] .plugin-badge.st-fail { background: #3a1a18; border-color: #6b2a24; color: #ff9d95; }
+:root[data-theme="dark"] .plugin-badge.st-empty { background: #332a12; border-color: #6b551f; color: #f2c66b; }
 
 /* ══════════════════════════════════════════════════════════════
    动态视口高度：移动端浏览器地址栏展开/收起会改变可视高度。

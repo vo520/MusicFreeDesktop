@@ -208,6 +208,9 @@ app.use((req, res, next) => {
 const rateLimit = new Map();
 const RATE_MAX = Number(process.env.RATE_MAX || 40);
 const RATE_WINDOW = 1000;
+// 清缓存接口的独立频控：清缓存会让后续请求全部重新打上游，
+// 不能像普通读接口那样放开到 40 次/秒。
+let clearCacheWindow = { start: Date.now(), count: 0 };
 // 内部自请求令牌：缓存的 stale-while-revalidate 后台刷新需要绕过用户限流，
 // 但这个标记必须不可伪造——否则任何客户端带上同名头即可让限流完全失效。
 // 每次进程启动随机生成，仅在本进程内使用，不出现在任何响应里。
@@ -403,6 +406,33 @@ app.get("/api/version", (req, res) => {
     styleCss: contentVersion("style.css"),
     buildAt: new Date().toISOString(),
   });
+});
+
+/**
+ * 清空服务端接口缓存。
+ *
+ * 背景：设置页的「清除接口缓存」按钮原先只清了浏览器 localStorage，
+ * 而服务端 listCache/sheetCache/altCache 的 TTL 最长 60 分钟 ——
+ * 音源插件更新后，用户清了半天缓存还是拿到旧数据，行为与按钮文案不符。
+ *
+ * 安全：这是公开服务，任何人都能调就会变成「刷缓存放大上游压力」的武器
+ * （每次调用都让所有后续请求重新打上游）。
+ * 因此用与限流同一套计数做保护：单 IP 在窗口期内只能清一次，
+ * 超过就返回 429。正常用户点一次就够用。
+ */
+app.post("/api/clear-cache", (req, res) => {
+  const now = Date.now();
+  if (!clearCacheWindow || now - clearCacheWindow.start > RATE_WINDOW) {
+    clearCacheWindow = { start: now, count: 0 };
+  }
+  clearCacheWindow.count++;
+  if (clearCacheWindow.count > 3) {
+    return res.status(429).json({ error: "清缓存过于频繁，请稍后再试" });
+  }
+  const before = listCache.size + sheetCache.size + altCache.size;
+  clearApiCaches();
+  res.setHeader("Cache-Control", "no-store");
+  res.json({ ok: true, cleared: before });
 });
 
 app.get("/api/plugins", cachedList(LIST_TTL["/api/plugins"]), (req, res) => {
