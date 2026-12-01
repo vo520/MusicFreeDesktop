@@ -711,13 +711,19 @@ body { background: linear-gradient(180deg, #fdfdfd 0%, #f7f7f9 100%); }
 }
 
 /* ══════════════════════════════════════════════════════════════
-   暗色模式（跟随系统 prefers-color-scheme: dark）
+   暗色模式
+   两种触发方式：
+     1) 用户在设置里选了「深色」→ <html data-theme="dark">
+     2) 用户选了「跟随系统」→ 系统 prefers-color-scheme: dark
+   用 CSS 变量 + 选择器列表实现，两种方式共用同一份覆盖规则：
+     :root[data-theme="dark"] 和 media dark 的规则必须写在同一块里，
+     否则系统深色时 data-theme="light" 反而压不过媒体查询。
    放在文件末尾：同优先级下后定义覆盖前面的浅色规则。
    只覆盖颜色，不改布局/尺寸 —— 前面的响应式规则继续生效。
    侧边栏本身就是深色，其内部硬编码的浅字/深底无需覆盖。
    ══════════════════════════════════════════════════════════════ */
 @media (prefers-color-scheme: dark) {
-  :root {
+  :root:not([data-theme="light"]) {
     color-scheme: dark;
     scrollbar-color: #4a4a54 #141418;
     scrollbar-width: thin;
@@ -734,57 +740,155 @@ body { background: linear-gradient(180deg, #fdfdfd 0%, #f7f7f9 100%); }
     --shadow-sm: 0 2px 8px rgba(0,0,0,.35);
     --shadow-md: 0 8px 28px rgba(0,0,0,.45);
   }
-  body { background: linear-gradient(180deg, #16161a 0%, #111114 100%); }
-  /* 顶栏的 rgba 白底（第 417 行质感层）必须覆盖，否则浅色顶栏配亮字看不清 */
-  .topbar { background: rgba(30,30,36,.92); }
-  /* 白底表单控件 → 深底；深色正文 → 亮字 */
-  .search-box input, .quality-select, .text-btn, .alt-item, .modal input, .modal textarea {
-    background: #272730; color: var(--text);
-  }
-  .search-box input::placeholder { color: #8a8a94; }
-  .search-box input:focus { background: #272730; }
-  .song-art-ph { background: #2a2a32; color: #8a8a94; }
-  .song-art, .track-art { background: #2a2a32; }
-  .player-progress { background: #33333c; }
-  .player-controls button { color: var(--text); }
-  .quality-select option { background: #272730; color: var(--text); }
-  /* 试听提示：浅橙底深棕字 → 深棕底亮橙字 */
-  .info-bar { background: #3a241b; color: #ffb08a; }
-  .muted-note { color: #ffb08a; opacity: 1; }
-  .trial-badge, .alt-btn { background: #3a241b; color: #ffab7a; border-color: #6b3a22; }
-  .alt-btn:hover { background: #4a2c1c; }
-  .trial-panel { background: #2a1e18; border-bottom-color: #6b3a22; }
-  .trial-panel-title { color: #ffb08a; }
-  .trial-panel-sub { color: #e0a882; }
-  .tag-chip.active, .toplist-card:hover, .sheet-card:hover { border-color: #6b3a22; }
-  /* 错误/失效态：浅红底深红字 → 深红底亮红字 */
-  .source-error, .toplist-off { color: #ff6b6b; }
-  .source-state-badge { background: #3d1f1f; color: #ff8a8a; }
-  .source-group-failed { background: #1c1c22; }
-  .usable-count { color: #4ade80; }
-  .toast.toast-error { background: #8f2a22; }
-  /* 通用深色文字（硬编码在规则里的） */
-  .alt-item-title, .play-gate-title { color: var(--text); }
-  .modal-msg, .modal-actions button:not(.primary) { color: var(--text); }
-  .modal { background: var(--panel); }
-  .play-gate { background: rgba(0,0,0,.75); }
-  .play-gate-card { background: var(--panel); }
-  /* 主色按钮在暗底上提亮一档：#f5632a 对比 3.1，#ff7a45 对比 3.6 */
-  .search-box > button, .retry-btn, .play-btn, .play-gate-card button,
-  .modal-actions button.primary, .tag-chip:hover, .nav-item.active {
-    background: #ff7a45; color: #141418;
-  }
-  .search-box > button:hover, .retry-btn:hover, .play-btn:hover,
-  .play-btn.loading, .play-gate-card button:hover, .modal-actions button.primary:hover {
-    background: #ff8f5f;
-  }
-  .brand-logo { background: linear-gradient(135deg, #ff8c42, #f5632a); }
-  .sheet-cover-ph { background: linear-gradient(135deg, #3a241b, #2a1e18); }
-  .player-progress-fill { background: linear-gradient(90deg, #ff8c42, #ff7a45); }
-  /* 歌词面板 */
-  .lyric-panel { background: var(--panel); }
-  .lyric-line.active { color: #ff9d6e; }
 }
+/* 用户显式选择深色（无论系统设置如何都生效） */
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  scrollbar-color: #4a4a54 #141418;
+  scrollbar-width: thin;
+  --bg: #141418;
+  --panel: #1e1e24;
+  --sidebar: #121216;
+  --primary-soft: #3a241b;
+  --text: #e8e8ec;
+  --muted: #9a9aa4;
+  --muted-strong: #b8b8c2;
+  --border: #34343d;
+  --hover: #2a2a32;
+  --shadow-sm: 0 2px 8px rgba(0,0,0,.35);
+  --shadow-md: 0 8px 28px rgba(0,0,0,.45);
+}
+
+/* 深色下的组件覆盖。
+   两种触发方式共用同一份规则：用 CSS 变量化的"主题作用域"选择器。
+   写法：把覆盖规则放在 :root[data-theme="dark"] 下，
+   系统深色时用 :root:not([data-theme="light"])。 */
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) body { background: linear-gradient(180deg, #16161a 0%, #111114 100%); }
+  :root:not([data-theme="light"]) .topbar { background: rgba(30,30,36,.92); }
+  :root:not([data-theme="light"]) .search-box input,
+  :root:not([data-theme="light"]) .quality-select,
+  :root:not([data-theme="light"]) .text-btn,
+  :root:not([data-theme="light"]) .alt-item,
+  :root:not([data-theme="light"]) .modal input,
+  :root:not([data-theme="light"]) .modal textarea { background: #272730; color: var(--text); }
+  :root:not([data-theme="light"]) .search-box input::placeholder { color: #8a8a94; }
+  :root:not([data-theme="light"]) .search-box input:focus { background: #272730; }
+  :root:not([data-theme="light"]) .song-art-ph { background: #2a2a32; color: #8a8a94; }
+  :root:not([data-theme="light"]) .song-art { background: #2a2a32; }
+  /* 占位图音符是 background-image（data-URI SVG），暗色块里用 background 简写
+     会把图片整个冲掉 —— 实测暗色下播放器封面变成一块纯色方块，音符不见了。
+     必须用 background-color 单独设底色，保留 background-image。 */
+  :root:not([data-theme="light"]) .track-art:not([src]),
+  :root:not([data-theme="light"]) .track-art[src=""] { background-color: #2a1e18; }
+  :root:not([data-theme="light"]) .player-progress { background: #33333c; }
+  :root:not([data-theme="light"]) .player-controls button { color: var(--text); }
+  :root:not([data-theme="light"]) .quality-select option { background: #272730; color: var(--text); }
+  :root:not([data-theme="light"]) .info-bar { background: #3a241b; color: #ffb08a; }
+  :root:not([data-theme="light"]) .muted-note { color: #ffb08a; opacity: 1; }
+  :root:not([data-theme="light"]) .trial-badge,
+  :root:not([data-theme="light"]) .alt-btn { background: #3a241b; color: #ffab7a; border-color: #6b3a22; }
+  :root:not([data-theme="light"]) .alt-btn:hover { background: #4a2c1c; }
+  :root:not([data-theme="light"]) .trial-panel { background: #2a1e18; border-bottom-color: #6b3a22; }
+  :root:not([data-theme="light"]) .trial-panel-title { color: #ffb08a; }
+  :root:not([data-theme="light"]) .trial-panel-sub { color: #e0a882; }
+  :root:not([data-theme="light"]) .tag-chip.active,
+  :root:not([data-theme="light"]) .toplist-card:hover,
+  :root:not([data-theme="light"]) .sheet-card:hover { border-color: #6b3a22; }
+  :root:not([data-theme="light"]) .source-error,
+  :root:not([data-theme="light"]) .toplist-off { color: #ff6b6b; }
+  :root:not([data-theme="light"]) .source-state-badge { background: #3d1f1f; color: #ff8a8a; }
+  :root:not([data-theme="light"]) .source-group-failed { background: #1c1c22; }
+  :root:not([data-theme="light"]) .usable-count { color: #4ade80; }
+  :root:not([data-theme="light"]) .toast.toast-error { background: #8f2a22; }
+  :root:not([data-theme="light"]) .alt-item-title,
+  :root:not([data-theme="light"]) .play-gate-title { color: var(--text); }
+  :root:not([data-theme="light"]) .modal-msg,
+  :root:not([data-theme="light"]) .modal-actions button:not(.primary) { color: var(--text); }
+  :root:not([data-theme="light"]) .modal { background: var(--panel); }
+  :root:not([data-theme="light"]) .play-gate { background: rgba(0,0,0,.75); }
+  :root:not([data-theme="light"]) .play-gate-card { background: var(--panel); }
+  :root:not([data-theme="light"]) .search-box > button,
+  :root:not([data-theme="light"]) .retry-btn,
+  :root:not([data-theme="light"]) .play-btn,
+  :root:not([data-theme="light"]) .play-gate-card button,
+  :root:not([data-theme="light"]) .modal-actions button.primary,
+  :root:not([data-theme="light"]) .tag-chip:hover,
+  :root:not([data-theme="light"]) .nav-item.active { background: #ff7a45; color: #141418; }
+  :root:not([data-theme="light"]) .search-box > button:hover,
+  :root:not([data-theme="light"]) .retry-btn:hover,
+  :root:not([data-theme="light"]) .play-btn:hover,
+  :root:not([data-theme="light"]) .play-btn.loading,
+  :root:not([data-theme="light"]) .play-gate-card button:hover,
+  :root:not([data-theme="light"]) .modal-actions button.primary:hover { background: #ff8f5f; }
+  :root:not([data-theme="light"]) .brand-logo { background: linear-gradient(135deg, #ff8c42, #f5632a); }
+  :root:not([data-theme="light"]) .sheet-cover-ph { background: linear-gradient(135deg, #3a241b, #2a1e18); }
+  :root:not([data-theme="light"]) .player-progress-fill { background: linear-gradient(90deg, #ff8c42, #ff7a45); }
+  :root:not([data-theme="light"]) .lyric-panel { background: var(--panel); }
+  :root:not([data-theme="light"]) .lyric-line.active { color: #ff9d6e; }
+}
+
+/* 显式深色：与上面完全相同的覆盖，但选择器换成 data-theme="dark" */
+:root[data-theme="dark"] body { background: linear-gradient(180deg, #16161a 0%, #111114 100%); }
+:root[data-theme="dark"] .topbar { background: rgba(30,30,36,.92); }
+:root[data-theme="dark"] .search-box input,
+:root[data-theme="dark"] .quality-select,
+:root[data-theme="dark"] .text-btn,
+:root[data-theme="dark"] .alt-item,
+:root[data-theme="dark"] .modal input,
+:root[data-theme="dark"] .modal textarea { background: #272730; color: var(--text); }
+:root[data-theme="dark"] .search-box input::placeholder { color: #8a8a94; }
+:root[data-theme="dark"] .search-box input:focus { background: #272730; }
+:root[data-theme="dark"] .song-art-ph { background: #2a2a32; color: #8a8a94; }
+:root[data-theme="dark"] .song-art { background: #2a2a32; }
+/* 同上：暗色下必须用 background-color，保留 background-image 里的音符 */
+:root[data-theme="dark"] .track-art:not([src]),
+:root[data-theme="dark"] .track-art[src=""] { background-color: #2a1e18; }
+:root[data-theme="dark"] .player-progress { background: #33333c; }
+:root[data-theme="dark"] .player-controls button { color: var(--text); }
+:root[data-theme="dark"] .quality-select option { background: #272730; color: var(--text); }
+:root[data-theme="dark"] .info-bar { background: #3a241b; color: #ffb08a; }
+:root[data-theme="dark"] .muted-note { color: #ffb08a; opacity: 1; }
+:root[data-theme="dark"] .trial-badge,
+:root[data-theme="dark"] .alt-btn { background: #3a241b; color: #ffab7a; border-color: #6b3a22; }
+:root[data-theme="dark"] .alt-btn:hover { background: #4a2c1c; }
+:root[data-theme="dark"] .trial-panel { background: #2a1e18; border-bottom-color: #6b3a22; }
+:root[data-theme="dark"] .trial-panel-title { color: #ffb08a; }
+:root[data-theme="dark"] .trial-panel-sub { color: #e0a882; }
+:root[data-theme="dark"] .tag-chip.active,
+:root[data-theme="dark"] .toplist-card:hover,
+:root[data-theme="dark"] .sheet-card:hover { border-color: #6b3a22; }
+:root[data-theme="dark"] .source-error,
+:root[data-theme="dark"] .toplist-off { color: #ff6b6b; }
+:root[data-theme="dark"] .source-state-badge { background: #3d1f1f; color: #ff8a8a; }
+:root[data-theme="dark"] .source-group-failed { background: #1c1c22; }
+:root[data-theme="dark"] .usable-count { color: #4ade80; }
+:root[data-theme="dark"] .toast.toast-error { background: #8f2a22; }
+:root[data-theme="dark"] .alt-item-title,
+:root[data-theme="dark"] .play-gate-title { color: var(--text); }
+:root[data-theme="dark"] .modal-msg,
+:root[data-theme="dark"] .modal-actions button:not(.primary) { color: var(--text); }
+:root[data-theme="dark"] .modal { background: var(--panel); }
+:root[data-theme="dark"] .play-gate { background: rgba(0,0,0,.75); }
+:root[data-theme="dark"] .play-gate-card { background: var(--panel); }
+:root[data-theme="dark"] .search-box > button,
+:root[data-theme="dark"] .retry-btn,
+:root[data-theme="dark"] .play-btn,
+:root[data-theme="dark"] .play-gate-card button,
+:root[data-theme="dark"] .modal-actions button.primary,
+:root[data-theme="dark"] .tag-chip:hover,
+:root[data-theme="dark"] .nav-item.active { background: #ff7a45; color: #141418; }
+:root[data-theme="dark"] .search-box > button:hover,
+:root[data-theme="dark"] .retry-btn:hover,
+:root[data-theme="dark"] .play-btn:hover,
+:root[data-theme="dark"] .play-btn.loading,
+:root[data-theme="dark"] .play-gate-card button:hover,
+:root[data-theme="dark"] .modal-actions button.primary:hover { background: #ff8f5f; }
+:root[data-theme="dark"] .brand-logo { background: linear-gradient(135deg, #ff8c42, #f5632a); }
+:root[data-theme="dark"] .sheet-cover-ph { background: linear-gradient(135deg, #3a241b, #2a1e18); }
+:root[data-theme="dark"] .player-progress-fill { background: linear-gradient(90deg, #ff8c42, #ff7a45); }
+:root[data-theme="dark"] .lyric-panel { background: var(--panel); }
+:root[data-theme="dark"] .lyric-line.active { color: #ff9d6e; }
 
 /* ══════════════════════════════════════════════════════════════
    动态视口高度：移动端浏览器地址栏展开/收起会改变可视高度。
@@ -813,3 +917,85 @@ body { background: linear-gradient(180deg, #fdfdfd 0%, #f7f7f9 100%); }
   .player-progress-fill { forced-color-adjust: none; background: Highlight; }
   .player-progress { forced-color-adjust: none; background: Canvas; }
 }
+
+/* ══════════════════════════════════════════════════════════════
+   设置页
+   ══════════════════════════════════════════════════════════════ */
+.settings-group { margin-bottom: 26px; }
+.settings-group-title {
+  font-size: 11px; color: var(--muted-strong); text-transform: uppercase;
+  letter-spacing: 1px; padding: 0 4px 10px;
+}
+.settings-card {
+  background: var(--panel); border: 1px solid var(--border);
+  border-radius: 12px; overflow: hidden;
+}
+.settings-row {
+  display: flex; align-items: center; gap: 14px;
+  padding: 14px 16px; border-bottom: 1px solid var(--border);
+}
+.settings-row:last-child { border-bottom: none; }
+.settings-info { flex: 1; min-width: 0; }
+.settings-label { font-size: 14px; font-weight: 500; }
+.settings-desc { font-size: 12px; color: var(--muted-strong); margin-top: 3px; line-height: 1.5; }
+.settings-row select, .settings-row input[type="number"] {
+  border: 1px solid var(--border); border-radius: 8px; padding: 8px 10px;
+  font-size: 13px; background: var(--bg); color: var(--text); min-height: 38px;
+}
+.settings-row select:focus-visible, .settings-row input:focus-visible {
+  outline: 2px solid var(--primary); outline-offset: 2px;
+}
+/* 主题分段控件：三选一（跟随系统 / 浅色 / 深色） */
+.theme-seg {
+  display: inline-flex; background: var(--bg); border: 1px solid var(--border);
+  border-radius: 9px; padding: 3px; gap: 3px;
+}
+.theme-seg button {
+  border: none; background: transparent; color: var(--muted-strong);
+  font-size: 12px; padding: 7px 12px; border-radius: 7px; cursor: pointer;
+  min-height: 34px; white-space: nowrap;
+}
+.theme-seg button:hover { color: var(--text); }
+.theme-seg button[aria-pressed="true"] {
+  background: var(--primary); color: #1a1a1f; font-weight: 600;
+}
+/* 设置页的开关行 */
+.switch {
+  position: relative; width: 44px; height: 26px; flex-shrink: 0;
+  border-radius: 999px; background: var(--border); border: none;
+  cursor: pointer; transition: background .18s; padding: 0;
+}
+.switch::after {
+  content: ""; position: absolute; top: 3px; left: 3px;
+  width: 20px; height: 20px; border-radius: 50%; background: #fff;
+  transition: transform .18s; box-shadow: 0 1px 3px rgba(0,0,0,.25);
+}
+.switch[aria-checked="true"] { background: var(--primary); }
+.switch[aria-checked="true"]::after { transform: translateX(18px); }
+.switch:focus-visible { outline: 2px solid var(--primary); outline-offset: 2px; }
+.settings-actions { display: flex; flex-wrap: wrap; gap: 10px; }
+.settings-btn {
+  border: 1px solid var(--border); background: var(--panel); color: var(--text);
+  border-radius: 9px; padding: 10px 16px; font-size: 13px; cursor: pointer;
+  min-height: 40px;
+}
+.settings-btn:hover { background: var(--hover); }
+.settings-btn.danger { color: #c0392b; border-color: #f0c8c4; }
+.settings-btn.danger:hover { background: #fff5f4; }
+.settings-btn.primary { background: var(--primary); color: #1a1a1f; border-color: transparent; font-weight: 600; }
+.settings-btn.primary:hover { background: #e85d2a; }
+.settings-btn:focus-visible { outline: 2px solid var(--primary); outline-offset: 2px; }
+/* 统计数字 */
+.settings-stats { display: flex; flex-wrap: wrap; gap: 10px; }
+.stat-tile {
+  flex: 1 1 120px; background: var(--panel); border: 1px solid var(--border);
+  border-radius: 12px; padding: 14px 16px;
+}
+.stat-num { font-size: 22px; font-weight: 700; color: var(--primary); line-height: 1.2; }
+.stat-label { font-size: 12px; color: var(--muted-strong); margin-top: 4px; }
+.settings-note {
+  font-size: 12px; color: var(--muted-strong); line-height: 1.7;
+  background: var(--bg); border: 1px solid var(--border);
+  border-radius: 10px; padding: 12px 14px; margin-top: 12px;
+}
+.settings-note b { color: var(--text); }

@@ -905,8 +905,8 @@ function switchView(view, opt = {}) {
   $("toplistSource").style.display = view === "toplists" ? "block" : "none";
   $("recommendSource").style.display = view === "recommend" ? "block" : "none";
   $("viewTitle").textContent = {
-    search: "搜索音乐", recommend: "推荐歌单", latest: "最新歌曲",
-    toplists: "排行榜", plugins: "音源管理",
+    search: "搜索音乐", favorites: "我的收藏", recommend: "推荐歌单", latest: "最新歌曲",
+    toplists: "排行榜", plugins: "音源管理", settings: "设置",
   }[view];
   closeSidebar();
   // 同步 URL hash（可分享、可后退），并持久化视图；opt.restore 时跳过避免覆盖子页面状态
@@ -921,6 +921,8 @@ function switchView(view, opt = {}) {
   else if (view === "recommend") loadRecommendTags();
   else if (view === "latest") loadLatest();
   else if (view === "plugins") renderPluginList();
+  else if (view === "favorites") renderFavorites();
+  else if (view === "settings") renderSettings();
   else empty("🎵", "输入关键词开始搜索", "结果按音源分组，点击歌曲即可播放");
 }
 document.querySelectorAll(".nav-item").forEach((btn) => { btn.onclick = () => switchView(btn.dataset.view); });
@@ -1108,6 +1110,214 @@ function toggleFavorite(song) {
   saveJSON("mf_favorites", favorites);
   toast(favorites.some((f) => favKey(f) === key) ? "已收藏" : "已取消收藏");
   updateFavBtn();
+  // 收藏页开着时必须同步刷新列表：否则取消收藏后那一行还留在页面上，
+  // 界面与数据已经不一致（用户以为取消了，其实只是没刷新）。
+  if (currentView === "favorites") renderFavorites();
+}
+
+// ── 主题 ────────────────────────────────────────────────
+/** 主题：auto（跟随系统）/ light / dark */
+const THEME_KEY = "mf_theme";
+let themeMode = loadJSON(THEME_KEY, "auto");
+function applyTheme(mode) {
+  const next = mode === "light" || mode === "dark" ? mode : "auto";
+  const changed = next !== themeMode;
+  themeMode = next;
+  const root = document.documentElement;
+  if (themeMode === "auto") root.removeAttribute("data-theme");
+  else root.setAttribute("data-theme", themeMode);
+  // 浏览器地址栏/工具栏颜色也跟着变：深色主题下顶栏是深色的，
+  // 不同步的话手机上会看到一条突兀的白色系统栏。
+  // 两个 meta 都带上 media，把它们的 content 都设成同一个颜色即可：
+  // 哪个 media 生效就用哪个，值相同所以结果一致。
+  const color = themeMode === "dark" ? "#1e1e24"
+    : themeMode === "light" ? "#fafafa"
+    : (window.matchMedia("(prefers-color-scheme: dark)").matches ? "#1e1e24" : "#fafafa");
+  document.querySelectorAll('meta[name="theme-color"]').forEach((m) => { m.content = color; });
+  if (changed) saveJSON(THEME_KEY, themeMode);
+  // 设置页开着时同步分段控件的选中态
+  document.querySelectorAll(".theme-seg button").forEach((b) => {
+    b.setAttribute("aria-pressed", String(b.dataset.theme === themeMode));
+  });
+}
+applyTheme(themeMode);
+// 跟随系统时，系统主题变化要实时跟随
+window.matchMedia("(prefers-color-scheme: dark)").addEventListener("change", () => {
+  if (themeMode === "auto") applyTheme("auto");
+});
+
+// ── 设置页 ──────────────────────────────────────────────
+function renderSettings() {
+  const favCount = favorites.length;
+  const histCount = searchHistory.length;
+  const enabled = [...enabledSources].length;
+  const themeBtns = ["auto", "light", "dark"].map((m) =>
+    `<button data-theme="${m}" aria-pressed="${themeMode === m}">${
+      m === "auto" ? "跟随系统" : m === "light" ? "浅色" : "深色"
+    }</button>`).join("");
+
+  $("content").innerHTML = `
+    <div class="settings-group">
+      <div class="settings-group-title">外观</div>
+      <div class="settings-card">
+        <div class="settings-row">
+          <div class="settings-info">
+            <div class="settings-label">主题</div>
+            <div class="settings-desc">选择浅色、深色，或跟随系统设置自动切换</div>
+          </div>
+          <div class="theme-seg" id="themeSeg" role="group" aria-label="主题">${themeBtns}</div>
+        </div>
+      </div>
+    </div>
+
+    <div class="settings-group">
+      <div class="settings-group-title">播放</div>
+      <div class="settings-card">
+        <div class="settings-row">
+          <div class="settings-info">
+            <div class="settings-label">默认音质</div>
+            <div class="settings-desc">切歌时使用的默认音质，随时可在播放器里改</div>
+          </div>
+          <select id="setQuality" aria-label="默认音质">
+            ${Object.entries(QUALITY_LABELS).map(([v, l]) =>
+              `<option value="${v}"${$("quality").value === v ? " selected" : ""}>${esc(l.full)}</option>`).join("")}
+          </select>
+        </div>
+        <div class="settings-row">
+          <div class="settings-info">
+            <div class="settings-label">记住音量</div>
+            <div class="settings-desc">下次打开时恢复上次的音量</div>
+          </div>
+          <button class="switch" id="setRememberVolume" role="switch" aria-checked="${rememberVolume}"
+            aria-label="记住音量"></button>
+        </div>
+      </div>
+    </div>
+
+    <div class="settings-group">
+      <div class="settings-group-title">数据</div>
+      <div class="settings-stats">
+        <div class="stat-tile"><div class="stat-num">${favCount}</div><div class="stat-label">收藏歌曲</div></div>
+        <div class="stat-tile"><div class="stat-num">${histCount}</div><div class="stat-label">搜索记录</div></div>
+        <div class="stat-tile"><div class="stat-num">${enabled}</div><div class="stat-label">启用音源</div></div>
+        <div class="stat-tile"><div class="stat-num">${plugins.length}</div><div class="stat-label">可用插件</div></div>
+      </div>
+      <div class="settings-actions" style="margin-top:12px">
+        <button class="settings-btn" id="clearHistoryBtn">清空搜索记录</button>
+        <button class="settings-btn" id="clearFavBtn">清空收藏</button>
+        <button class="settings-btn" id="resetAllBtn">恢复默认设置</button>
+        <button class="settings-btn danger" id="clearCacheBtn">清除接口缓存</button>
+      </div>
+      <div class="settings-note">
+        所有数据都保存在这台设备的浏览器本地（localStorage），不会上传到任何服务器。
+        收藏与搜索记录在换设备或清理浏览器数据后会丢失。
+        <b>清除接口缓存</b>会强制下次请求重新解析音源，接口较慢时会更慢一些，但能解决「音源链接过期」的问题。
+      </div>
+    </div>`;
+
+  // 主题切换
+  const seg = $("themeSeg");
+  if (seg) seg.querySelectorAll("button").forEach((b) => {
+    b.onclick = () => { applyTheme(b.dataset.theme); toast("主题已切换"); };
+  });
+  // 默认音质
+  const q = $("setQuality");
+  if (q) q.onchange = () => {
+    $("quality").value = q.value;
+    saveJSON("mf_quality", q.value);
+    applyQualityLabels(narrowQuality.matches);
+    toast("默认音质已设为「" + (QUALITY_LABELS[q.value]?.full || q.value) + "」");
+  };
+  // 记住音量开关
+  const sw = $("setRememberVolume");
+  if (sw) sw.onclick = () => {
+    rememberVolume = !rememberVolume;
+    sw.setAttribute("aria-checked", String(rememberVolume));
+    saveJSON("mf_remember_volume", rememberVolume);
+    if (rememberVolume) saveJSON("mf_volume", audio.volume);
+    toast(rememberVolume ? "将记住音量" : "已关闭音量记忆，刷新后恢复 80%");
+  };
+  // 数据操作
+  const clearHist = $("clearHistoryBtn");
+  if (clearHist) clearHist.onclick = () => {
+    searchHistory = [];
+    saveJSON("mf_history", []);
+    renderSearchHistory();
+    renderSettings();
+    toast("搜索记录已清空");
+  };
+  const clearFav = $("clearFavBtn");
+  if (clearFav) clearFav.onclick = () => {
+    if (!favorites.length) return toast("没有收藏");
+    showModal({
+      icon: "💛", title: "清空收藏",
+      message: `确定要删除全部 ${favorites.length} 首收藏吗？此操作无法撤销。`,
+      buttons: [
+        { label: "取消" },
+        { label: "确认清空", primary: true, onClick: () => {
+          favorites = [];
+          saveJSON("mf_favorites", []);
+          updateFavBtn();
+          renderSettings();
+          toast("收藏已清空");
+        } },
+      ],
+    });
+  };
+  const resetAll = $("resetAllBtn");
+  if (resetAll) resetAll.onclick = () => {
+    showModal({
+      icon: "↩", title: "恢复默认设置",
+      message: "将重置音量、音质、音源选择与主题设置。收藏与搜索记录会保留。",
+      buttons: [
+        { label: "取消" },
+        { label: "确认恢复", primary: true, onClick: () => {
+          audio.volume = 0.8; saveJSON("mf_volume", 0.8); $("volume").value = 0.8; syncVolumeIcon();
+          $("quality").value = "standard"; saveJSON("mf_quality", "standard"); applyQualityLabels(narrowQuality.matches);
+          enabledSources = new Set(PREFERRED_SOURCES);
+          saveJSON("mf_source_choice", [...enabledSources]);
+          renderSources();
+          applyTheme("auto");
+          renderSettings();
+          toast("已恢复默认设置");
+        } },
+      ],
+    });
+  };
+  const clearCache = $("clearCacheBtn");
+  if (clearCache) clearCache.onclick = () => {
+    clearApiCache();
+    toast("接口缓存已清除");
+  };
+  announce("设置页已打开");
+}
+
+/**
+ * 收藏只存了 platform/id/title/artist/artwork，缺 album/duration。
+ * 播放时后端要按 platform+id 重新解析，缺少的字段不影响播放，
+ * 但列表显示会空着 —— 这里用已知的字段尽量补齐显示。
+ */
+function favSongs() {
+  return favorites.map((f) => ({
+    platform: f.platform, id: f.id, title: f.title || "未知歌曲",
+    artist: f.artist || "未知歌手", artwork: f.artwork || "",
+    album: f.album || "", duration: f.duration || 0,
+  }));
+}
+function renderFavorites() {
+  const songs = favSongs();
+  if (!songs.length) {
+    empty("💛", "还没有收藏", "在任意歌曲上点 ♡ 收藏，这里就能统一管理");
+    return;
+  }
+  // 收藏页是可播放列表：点歌即播，"下一首"也会在收藏内顺序播放
+  setCurrentList(songs);
+  $("content").innerHTML =
+    `<div class="info-bar">共 <b>${songs.length}</b> 首收藏 · 点击任意歌曲直接播放</div>` +
+    `<div class="song-list">${songs.map((s, i) => songRow(s, i)).join("")}</div>`;
+  bindSongRows();
+  updateFavBtn();
+  announce(`已收藏 ${songs.length} 首歌曲`);
 }
 function updateFavBtn() {
   // 列表里的收藏键先同步（即使当前没在播这首歌，用户也能直接点行内 ♡ 收藏）。
@@ -1818,13 +2028,16 @@ function syncVolumeIcon() {
 }
 $("volume").oninput = (e) => {
   audio.volume = parseFloat(e.target.value);
-  saveJSON("mf_volume", audio.volume);
+  if (rememberVolume) saveJSON("mf_volume", audio.volume);
   syncVolumeIcon();
 };
+// 「记住音量」开关：关闭后每次刷新都回到默认 80%。
+// 用独立键而不是删掉 mf_volume —— 删掉会让"重新打开时恢复"这个行为无法还原。
+let rememberVolume = loadJSON("mf_remember_volume", true) !== false;
 // 音量做数值域校验：localStorage 里被写成 "abc" 或 5 时，赋值会抛 IndexSizeError，
 // 而这行在顶层，异常会中断后面所有初始化（音质、歌词、快捷键、导航恢复全部失效）。
 const savedVolume = Number(loadJSON("mf_volume", 0.8));
-audio.volume = Number.isFinite(savedVolume) ? Math.min(1, Math.max(0, savedVolume)) : 0.8;
+audio.volume = rememberVolume && Number.isFinite(savedVolume) ? Math.min(1, Math.max(0, savedVolume)) : 0.8;
 $("volume").value = audio.volume;
 syncVolumeIcon();
 syncPlayBtn();
@@ -2020,7 +2233,7 @@ function restoreNav() {
   if (!nav || !nav.view) return;
   // 未知视图：五个分支全不命中会让页面停在初始空状态、导航高亮仍是"搜索"。
   // 直接回落到搜索视图，保证界面与状态一致。
-  const knownViews = ["search", "recommend", "latest", "toplists", "plugins"];
+  const knownViews = ["search", "favorites", "recommend", "latest", "toplists", "plugins", "settings"];
   if (!knownViews.includes(nav.view)) {
     switchView("search");
     return;
@@ -2055,6 +2268,14 @@ function restoreNav() {
     } else if (view === "plugins") {
       switchView("plugins", { restore: true, skipLoad: true });
       renderPluginList();
+    } else if (view === "favorites") {
+      // 收藏页是纯本地数据，必须显式补一个分支：
+      // 少了它，刷新时页面会停在初始空状态、导航高亮还停在"搜索"。
+      switchView("favorites", { restore: true, skipLoad: true });
+      renderFavorites();
+    } else if (view === "settings") {
+      switchView("settings", { restore: true, skipLoad: true });
+      renderSettings();
     }
   } finally {
     // 子页面加载函数是异步的，用宏任务延迟解除抑制，确保它们内部的 saveNav 被忽略
