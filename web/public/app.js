@@ -1549,8 +1549,12 @@ function renderRecent() {
   }));
   setCurrentList(songs);
   // 相对时间比绝对时间戳有用："3 分钟前"比"2026-12-01T03:22:10Z"好读得多。
+  // at 缺失（早期版本的 localStorage 数据没有这个字段）时不能当成 0：
+  // Date.now() - 0 会得到 56 年前，再往下走会显示成 1970 年 1 月 1 日，纯属胡说。
   const ago = (ts) => {
-    const d = Date.now() - (ts || 0);
+    if (!ts || !Number.isFinite(ts)) return "时间未知";
+    const d = Date.now() - ts;
+    if (d < 0) return "刚刚"; // 系统时钟被回拨过
     if (d < 60000) return "刚刚";
     if (d < 3600000) return `${Math.floor(d / 60000)} 分钟前`;
     if (d < 86400000) return `${Math.floor(d / 3600000)} 小时前`;
@@ -1684,6 +1688,44 @@ function updateFavBtn() {
   btn.disabled = false;
 }
 $("favBtn").onclick = () => { if (playlist[currentIndex]) toggleFavorite(playlist[currentIndex]); };
+
+/**
+ * 换源后刷新列表里当前那一行的显示。
+ *
+ * 只改文本，不整页重绘 —— 整页重绘会把滚动位置、折叠状态、用户刚展开的分组全丢掉。
+ * 行内结构（索引/封面/标题/歌手/时长/收藏键）与 songRow 一致，按 data-i 定位当前行。
+ */
+function refreshCurrentRow() {
+  if (currentIndex < 0) return;
+  const song = playlist[currentIndex];
+  if (!song) return;
+  const row = document.querySelector(`.song-row[data-i="${currentIndex}"]`);
+  if (!row) return;
+  const titleEl = row.querySelector(".song-title");
+  const metaEl = row.querySelector(".song-meta");
+  if (titleEl) titleEl.textContent = song.title || "未知歌曲";
+  if (metaEl) {
+    // song-meta 的原始结构是「歌手 · 专辑」，最近播放页后面还会追加「· 时间」。
+    // 这里只重建前两段，保留可选的时间后缀。
+    const extra = metaEl.textContent.match(/·\s*\d+\s*(分钟|小时|天)前$/) || metaEl.textContent.match(/·\s*\d+月\d+日$/);
+    metaEl.textContent = `${song.artist || "未知歌手"}${song.album ? " · " + song.album : ""}` + (extra ? " · " + extra[0].replace(/^·\s*/, "") : "");
+  }
+  // 收藏态跟着新歌走：换源后 ♡/♥ 必须与当前实际播放的歌一致
+  const favBtn = row.querySelector(".row-fav");
+  if (favBtn) {
+    const faved = favorites.some((f) => favKey(f) === favKey(song));
+    favBtn.classList.toggle("faved", faved);
+    favBtn.textContent = faved ? "♥" : "♡";
+    favBtn.setAttribute("aria-pressed", String(faved));
+    favBtn.setAttribute("aria-label", `${faved ? "取消收藏" : "收藏"}：${song.title || "未知歌曲"}`);
+  }
+  const artEl = row.querySelector(".song-art");
+  if (artEl && song.artwork) {
+    artEl.src = proxy(song.artwork);
+    artEl.onerror = () => imageFallback(artEl, "song-art");
+  }
+  updateFavBtn();
+}
 
 // ── 推荐歌单 ───────────────────────────────────────────
 async function loadRecommendTags(fresh = false) {
@@ -2180,8 +2222,20 @@ function switchAltSource(index) {
       song: { ...c.song, platform: c.song.platform || c.platform },
       index: altIndex,
     };
+    // 换源成功后必须把 playlist 里当前这一行换成新音源的版本。
+    // 否则：列表显示的还是原平台/原歌（用户看到「网易云」实际在放「B 站」），
+    // 点收藏存的是原歌、播的是换源后的歌 —— 收藏与播放对不上；
+    // 「最近播放」记的也是原平台，下次按记录找歌会找不到。
+    const altSong = { ...c.song, platform: c.song.platform || c.platform };
+    if (currentIndex >= 0 && currentIndex < playlist.length) {
+      playlist[currentIndex] = altSong;
+      window.__songs = playlist;
+      currentSong = altSong;
+      // 重绘列表行，让平台名/标题与实际播放源一致（收藏态由 updateFavBtn 统一处理）
+      refreshCurrentRow();
+    }
     // 换源后加载该平台的歌词，避免面板里留着上一首歌的歌词
-    loadLyric({ ...c.song, platform: c.song.platform || c.platform }, token);
+    loadLyric(altSong, token);
   }
   syncAltUi();
   if (!deferred) safePlay();

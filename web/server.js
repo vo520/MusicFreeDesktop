@@ -1222,13 +1222,25 @@ function isPrivateAddress(hostname) {
   // 否则 h === "::1" / h.startsWith("fc") 全部落空 —— 内网 IPv6 直接放行。
   const h = hostname.toLowerCase().replace(/^\[|\]$/g, "");
   if (h === "localhost" || h.endsWith(".localhost") || h === "0.0.0.0") return true;
+  // 整个 0.0.0.0/8 段都是"本机"（0.0.0.1 在 Linux 上等于 127.0.0.1）
+  if (/^0\.\d+\.\d+\.\d+$/.test(h)) return true;
   if (/^127\./.test(h) || /^10\./.test(h) || /^192\.168\./.test(h)) return true;
   if (/^169\.254\./.test(h) || /^172\.(1[6-9]|2\d|3[01])\./.test(h)) return true;
   if (/^100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\./.test(h)) return true; // CGNAT
-  if (h === "::1" || h === "::" || h.startsWith("fc") || h.startsWith("fd") || h.startsWith("fe80")) return true;
-  // IPv4 映射地址：::ffff:127.0.0.1 与 NAT64 前缀 64:ff9b::/96 都能指向内网 IPv4
-  if (h.startsWith("::ffff:")) return true;
-  if (h.startsWith("64:ff9b::")) return true;
+  // IPv6 判断必须先确认"这确实是 IPv6 字面量"。
+  // 原实现直接 h.startsWith("fc")/("fd")/("fe80")，把 fc.example.com、fdmusic.com、
+  // fe80.example.com 这类正常域名全当成内网拦掉 —— 白名单里正好有 fc/fe80 开头的
+  // 合法 CDN 时就会误伤（表现为"图加载不出来"却查不出原因）。
+  // 判据：含冒号（IPv6 字面量必含）且不是普通域名。
+  if (h.includes(":")) {
+    if (h === "::1" || h === "::") return true;
+    // fc00::/7（唯一本地地址）、fe80::/10（链路本地）
+    if (/^f[cd][0-9a-f]{0,2}:/.test(h)) return true;
+    if (/^fe[89ab][0-9a-f]?:/.test(h)) return true;
+    // IPv4 映射地址：::ffff:127.0.0.1 与 NAT64 前缀 64:ff9b::/96 都能指向内网 IPv4
+    if (h.startsWith("::ffff:")) return true;
+    if (h.startsWith("64:ff9b::")) return true;
+  }
   return false;
 }
 
