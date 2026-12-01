@@ -43,7 +43,40 @@ let searchSeq = 0;          // 搜索请求序号：旧响应不得覆盖新关�
 let listSeq = 0;            // 列表加载序号：快切视图后旧响应不得覆盖新页面
 let searchHistory = loadJSON("mf_history", []);
 let favorites = loadJSON("mf_favorites", []);
-const favKey = (s) => `${s.platform}::${s.id}`;
+/**
+ * 收藏/去重的键。
+ *
+ * 必须处理 id 缺失：部分插件返回的歌曲没有 id 字段，若直接拼成 `${platform}::${id}`，
+ * 该源下的所有歌都会得到同一个键（"platform::undefined"）——
+ * 收藏其中一首等于收藏全部，取消收藏会连带取消别的歌。
+ * 缺 id 时退化成用「歌名+歌手+专辑」组合键，至少能区分不同的歌。
+ *
+ * 兼容旧数据：早期版本用 `${platform}::${id}` 且 id 缺失时得到 "platform::undefined"。
+ * 新键带上 "name:" 前缀，与旧键不会碰撞 —— 旧的坏数据自然失效（它本来就是坏的）。
+ */
+function favKey(s) {
+  const platform = s?.platform || "";
+  const id = s?.id;
+  if (id !== undefined && id !== null && id !== "") return `${platform}::${id}`;
+  const name = `${s?.title || ""}|${s?.artist || ""}|${s?.album || ""}`;
+  return `${platform}::name:${name}`;
+}
+/**
+ * 判断两首歌是不是同一首。
+ * 与 favKey 同一套规则：id 缺失时不能只比 undefined（会把所有缺 id 的歌都当成同一首）。
+ */
+function sameSong(a, b) {
+  if (!a || !b) return false;
+  if (a.platform !== b.platform) return false;
+  const aid = a.id, bid = b.id;
+  const hasA = aid !== undefined && aid !== null && aid !== "";
+  const hasB = bid !== undefined && bid !== null && bid !== "";
+  // 一首有 id 一首没有：无法确定是同一首（id 缺失的那首可能是任意歌），判为不同
+  if (hasA !== hasB) return false;
+  if (hasA) return String(aid) === String(bid);
+  // 两首都没有 id：只能靠歌名+歌手比对
+  return (a.title || "") === (b.title || "") && (a.artist || "") === (b.artist || "");
+}
 // 最近播放：与"搜索历史"是两回事 —— 搜索历史记的是搜过什么，最近播放记的是放过什么。
 // 播放器缺这一块时用户只能靠记忆回忆"上次那首叫什么"，换设备更是完全找不回。
 const RECENT_MAX = 100;   // 上限 100 条：够回溯，又不至于把 localStorage 撑爆
@@ -57,7 +90,7 @@ function setCurrentList(songs) {
   playlist = (Array.isArray(songs) ? songs : []).filter((s) => s && typeof s === "object");
   window.__songs = playlist;
   if (prev) {
-    const idx = playlist.findIndex((s) => String(s.id) === String(prev.id) && s.platform === prev.platform);
+    const idx = playlist.findIndex((s) => sameSong(s, prev));
     currentIndex = idx; // 当前歌不在新列表时置 -1，下次点"下一首"从新列表第 1 首开始
   } else {
     currentIndex = -1;
@@ -302,14 +335,39 @@ function imageFallback(el, cls) {
   el.replaceWith(ph);
 }
 
+/**
+ * 秒 → "m:ss"。
+ *
+ * 边界处理：
+ *  - 非有限值（NaN / Infinity）：audio.duration 在流式加载时是 Infinity → 显示 0:00
+ *  - 负数：Math.floor(-30 % 60) = -30，padStart 补不出效果 → 会显示 "-1:-30" 这种鬼样子。
+ *    插件返回的脏数据里确实有负时长，必须夹到 0。
+ *  - 秒数取整：用 Math.round 而不是 floor —— floor 会把 59.9 秒显示成 0:59，
+ *    进度条每秒跳一次时看起来"卡住不动"。round 让最后一秒的显示更贴近真实时间。
+ */
 function fmtTime(s) {
-  if (!isFinite(s)) return "0:00";
-  const m = Math.floor(s / 60);
-  return `${m}:${String(Math.floor(s % 60)).padStart(2, "0")}`;
+  const n = Number(s);
+  if (!Number.isFinite(n) || n < 0) return "0:00";
+  const total = Math.round(n);
+  const m = Math.floor(total / 60);
+  const sec = total % 60;
+  return `${m}:${String(sec).padStart(2, "0")}`;
 }
 
+/**
+ * 生成代理 URL。
+ *
+ * 不是所有图片/音频地址都该走代理：
+ *  - data: URI（插件返回的内联 base64 图）走代理必然 400（服务端只收 http/https），
+ *    但它本来就能直接用 —— 原样返回。
+ *  - 已经是本站代理地址的，别再套一层（会出现 /api/proxy?url=/api/proxy?...）。
+ *  - 相对路径同理，本地资源不需要代理。
+ */
 function proxy(url, referer) {
-  return `/api/proxy?url=${encodeURIComponent(url)}${referer ? "&referer=" + encodeURIComponent(referer) : ""}`;
+  const u = String(url || "");
+  if (!u) return "";
+  if (/^data:/i.test(u) || u.startsWith("/api/") || u.startsWith("blob:")) return u;
+  return `/api/proxy?url=${encodeURIComponent(u)}${referer ? "&referer=" + encodeURIComponent(referer) : ""}`;
 }
 
 /**
@@ -2538,8 +2596,19 @@ function highlightLyric(t) {
     else break;
   }
   if (active === lastLyric) return;
+  const prev = lastLyric;
   lastLyric = active;
-  document.querySelectorAll(".lyric-line").forEach((el, i) => el.classList.toggle("active", i === active));
+  // 只改「旧高亮行」和「新高亮行」两处，不要每次全量遍历所有歌词行：
+  // highlightLyric 挂在 audio.ontimeupdate 上（约 4 次/秒），
+  // 100 行歌词每首歌词变化一次就重建 100 元素的 NodeList —— 白白烧 CPU。
+  if (prev >= 0) {
+    const old = document.querySelector(`.lyric-line[data-i="${prev}"]`);
+    if (old) old.classList.remove("active");
+  }
+  if (active >= 0) {
+    const now = document.querySelector(`.lyric-line[data-i="${active}"]`);
+    if (now) now.classList.add("active");
+  }
   // 面板未打开时不要滚动定位：此时 .lyric-content 宽度为 0、内容不可见，
   // scrollIntoView 找不到可滚动空间会连带滚动整个页面，把用户从当前阅读位置拽走。
   // 用户手动滚上去看别处时不能每行都把他拽回来 —— 这会让人以为歌词面板卡死。
