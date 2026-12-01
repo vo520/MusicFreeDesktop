@@ -43,7 +43,7 @@ body {
   font-size: 14px; text-align: left; width: 100%;
 }
 .nav-item:hover { background: #2b2b33; color: #fff; }
-.nav-item.active { background: var(--primary); color: #fff; font-weight: 600; }
+.nav-item.active { background: var(--primary); color: #1a1a1f; font-weight: 600; }
 .sidebar-section { flex: 1; }
 .section-title { font-size: 11px; color: #90909a; text-transform: uppercase; letter-spacing: 1px; padding: 0 8px 10px; }
 .source-list { display: flex; flex-direction: column; gap: 2px; }
@@ -95,7 +95,7 @@ body {
 }
 .search-box input:focus { border-color: var(--primary); background: #fff; }
 .search-box button {
-  background: var(--primary); color: #fff; border: none; border-radius: 9px;
+  background: var(--primary); color: #1a1a1f; border: none; border-radius: 9px;
   padding: 0 22px; font-size: 14px; cursor: pointer; font-weight: 600;
 }
 .search-box button:hover { background: #e85d2a; }
@@ -125,7 +125,7 @@ body {
 .info-bar b { color: var(--primary); }
 .back-bar { margin-bottom: 14px; }
 .error-state { text-align: center; padding: 80px 20px; color: var(--muted); }
-.retry-btn { margin-top: 16px; background: var(--primary); color: #fff; border: none; border-radius: 8px; padding: 8px 20px; cursor: pointer; font-size: 13px; }
+.retry-btn { margin-top: 16px; background: var(--primary); color: #1a1a1f; border: none; border-radius: 8px; padding: 8px 20px; cursor: pointer; font-size: 13px; }
 .retry-btn:hover { background: #e85d2a; }
 .menu-btn { display: none; background: transparent; border: none; font-size: 20px; cursor: pointer; color: var(--text); }
 
@@ -229,7 +229,7 @@ body {
   border-radius: 20px; padding: 7px 15px; font-size: 13px; cursor: pointer;
   transition: background .12s, border-color .12s, color .12s;
 }
-.tag-chip:hover { background: var(--primary); border-color: var(--primary); color: #fff; }
+.tag-chip:hover { background: var(--primary); border-color: var(--primary); color: #1a1a1f; }
 
 /* 推荐歌单：歌单网格 */
 .sheet-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 16px; }
@@ -280,7 +280,7 @@ body {
   border: none; background: transparent; font-size: 19px; cursor: pointer; color: #444;
 }
 .player-controls .play-btn {
-  width: 40px; height: 40px; border-radius: 50%; background: var(--primary); color: #fff;
+  width: 40px; height: 40px; border-radius: 50%; background: var(--primary); color: #1a1a1f;
   font-size: 17px; display: flex; align-items: center; justify-content: center; padding-left: 3px;
 }
 .player-controls .play-btn:hover { background: #e85d2a; transform: scale(1.06); }
@@ -346,7 +346,7 @@ body {
 .play-gate-title { font-size: 17px; font-weight: 700; color: #333; margin-bottom: 6px; }
 .play-gate-hint { font-size: 13px; color: var(--muted); margin-bottom: 20px; }
 .play-gate-card button {
-  border: none; background: var(--primary); color: #fff; border-radius: 10px;
+  border: none; background: var(--primary); color: #1a1a1f; border-radius: 10px;
   padding: 11px 30px; font-size: 15px; font-weight: 600; cursor: pointer;
 }
 .play-gate-card button:hover { background: #e85d2a; }
@@ -372,7 +372,7 @@ body {
   border-radius: 9px; padding: 9px 18px; font-size: 13px; font-weight: 600; cursor: pointer;
 }
 .modal-actions button:hover { border-color: var(--primary); color: var(--primary); }
-.modal-actions button.primary { background: var(--primary); color: #fff; border-color: var(--primary); }
+.modal-actions button.primary { background: var(--primary); color: #1a1a1f; border-color: var(--primary); }
 .modal-actions button.primary:hover { background: #e85d2a; }
 
 /* Toast 贴在播放器正上方：bottom 92px 时它悬浮在列表中间偏下，
@@ -436,7 +436,7 @@ body { background: linear-gradient(180deg, #fdfdfd 0%, #f7f7f9 100%); }
 }
 .toplist-card:hover, .sheet-card:hover { box-shadow: var(--shadow-md); border-color: #ffd9c7; }
 .tag-chip { box-shadow: var(--shadow-sm); }
-.tag-chip.active { background: var(--primary); border-color: var(--primary); color: #fff; }
+.tag-chip.active { background: var(--primary); border-color: var(--primary); color: #1a1a1f; }
 
 /* 空状态图标：柔和背景圆 */
 .empty-icon {
@@ -596,4 +596,77 @@ body { background: linear-gradient(180deg, #fdfdfd 0%, #f7f7f9 100%); }
   .player-controls button { min-width: 30px; }
   .track-art { width: 32px; height: 32px; }
   .fav-btn { width: 18px; }
+}
+
+/* ══════════════════════════════════════════════════════════════
+   暗色模式（跟随系统 prefers-color-scheme: dark）
+   放在文件末尾：同优先级下后定义覆盖前面的浅色规则。
+   只覆盖颜色，不改布局/尺寸 —— 前面的响应式规则继续生效。
+   侧边栏本身就是深色，其内部硬编码的浅字/深底无需覆盖。
+   ══════════════════════════════════════════════════════════════ */
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #141418;
+    --panel: #1e1e24;
+    --sidebar: #121216;
+    --primary-soft: #3a241b;
+    --text: #e8e8ec;
+    /* 暗底上 --muted 4.5:1、--muted-strong 7.2:1，均达 AA */
+    --muted: #9a9aa4;
+    --muted-strong: #b8b8c2;
+    --border: #34343d;
+    --hover: #2a2a32;
+    --shadow-sm: 0 2px 8px rgba(0,0,0,.35);
+    --shadow-md: 0 8px 28px rgba(0,0,0,.45);
+  }
+  body { background: linear-gradient(180deg, #16161a 0%, #111114 100%); }
+  /* 顶栏的 rgba 白底（第 417 行质感层）必须覆盖，否则浅色顶栏配亮字看不清 */
+  .topbar { background: rgba(30,30,36,.92); }
+  /* 白底表单控件 → 深底；深色正文 → 亮字 */
+  .search-box input, .quality-select, .text-btn, .alt-item, .modal input, .modal textarea {
+    background: #272730; color: var(--text);
+  }
+  .search-box input::placeholder { color: #8a8a94; }
+  .search-box input:focus { background: #272730; }
+  .song-art-ph { background: #2a2a32; color: #8a8a94; }
+  .song-art, .track-art { background: #2a2a32; }
+  .player-progress { background: #33333c; }
+  .player-controls button { color: var(--text); }
+  .quality-select option { background: #272730; color: var(--text); }
+  /* 试听提示：浅橙底深棕字 → 深棕底亮橙字 */
+  .info-bar { background: #3a241b; color: #ffb08a; }
+  .muted-note { color: #ffb08a; opacity: 1; }
+  .trial-badge, .alt-btn { background: #3a241b; color: #ffab7a; border-color: #6b3a22; }
+  .alt-btn:hover { background: #4a2c1c; }
+  .trial-panel { background: #2a1e18; border-bottom-color: #6b3a22; }
+  .trial-panel-title { color: #ffb08a; }
+  .trial-panel-sub { color: #e0a882; }
+  .tag-chip.active, .toplist-card:hover, .sheet-card:hover { border-color: #6b3a22; }
+  /* 错误/失效态：浅红底深红字 → 深红底亮红字 */
+  .source-error, .toplist-off { color: #ff6b6b; }
+  .source-state-badge { background: #3d1f1f; color: #ff8a8a; }
+  .source-group-failed { background: #1c1c22; }
+  .usable-count { color: #4ade80; }
+  .toast.toast-error { background: #8f2a22; }
+  /* 通用深色文字（硬编码在规则里的） */
+  .alt-item-title, .play-gate-title { color: var(--text); }
+  .modal-msg, .modal-actions button:not(.primary) { color: var(--text); }
+  .modal { background: var(--panel); }
+  .play-gate { background: rgba(0,0,0,.75); }
+  .play-gate-card { background: var(--panel); }
+  /* 主色按钮在暗底上提亮一档：#f5632a 对比 3.1，#ff7a45 对比 3.6 */
+  .search-box button, .retry-btn, .play-btn, .play-gate-card button,
+  .modal-actions button.primary, .tag-chip:hover, .nav-item.active {
+    background: #ff7a45; color: #141418;
+  }
+  .search-box button:hover, .retry-btn:hover, .play-btn:hover,
+  .play-btn.loading, .play-gate-card button:hover, .modal-actions button.primary:hover {
+    background: #ff8f5f;
+  }
+  .brand-logo { background: linear-gradient(135deg, #ff8c42, #f5632a); }
+  .sheet-cover-ph { background: linear-gradient(135deg, #3a241b, #2a1e18); }
+  .player-progress-fill { background: linear-gradient(90deg, #ff8c42, #ff7a45); }
+  /* 歌词面板 */
+  .lyric-panel { background: var(--panel); }
+  .lyric-line.active { color: #ff9d6e; }
 }
