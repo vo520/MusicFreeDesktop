@@ -47,6 +47,12 @@ let miniWindow = null;
 let miniTimer = 0;
 // 列表视图：card（默认，紧凑卡片）/ table（对齐桌面端的可排序表格）
 let listViewMode = loadJSON("mf_list_view", "card") === "table" ? "table" : "card";
+// 表格隐藏列：对齐桌面端 normal.musicListColumnsShown 的 duration/platform 两项。
+// 只认这两个值，坏配置（字符串/数字/嵌套对象）一律回退为空数组，避免 .includes 抛错。
+const HIDABLE_COLS = ["duration", "platform"];
+const HIDABLE_LABELS = { duration: "时长", platform: "音源" };
+const savedHiddenCols = loadJSON("mf_hidden_cols", []);
+let hiddenCols = Array.isArray(savedHiddenCols) ? savedHiddenCols.filter((c) => HIDABLE_COLS.includes(c)) : [];
 // 当前播放的歌曲快照：onplay 事件里拿不到"是哪首歌"，
 // 必须在这里存一份，才能在真正开始播放时记入最近播放。
 let currentSong = null;
@@ -1338,7 +1344,13 @@ function fillRecommendSources() {
 }
 
 // ── 搜索历史 ───────────────────────────────────────────
-const HISTORY_MAX = 20; // 存储与展示使用同一上限，避免存了却点不到
+// 对齐桌面端 setting-view/Normal 的 maxHistoryLength（默认 30，可选 15/30/50/100/200）。
+// 存储与展示必须用同一个上限，否则存了却点不到。
+const HISTORY_MAX_OPTIONS = [15, 30, 50, 100, 200];
+function historyMax() {
+  const n = Number(loadJSON("mf_history_max", 30));
+  return HISTORY_MAX_OPTIONS.includes(n) ? n : 30; // 坏配置自愈，不能让 0/NaN 清空历史
+}
 let historyIndex = -1;  // 键盘高亮的下拉项索引：-1 = 未进入列表
 function renderSearchHistory() {
   const box = $("searchHistory");
@@ -1346,7 +1358,7 @@ function renderSearchHistory() {
   box.innerHTML = `<div class="history-title">最近搜索 <button id="clearHistory">清空</button></div>` +
     // 展示上限与存储上限保持一致：存 20 条只显示 8 条时，第 9~20 条永远点不到
     `<div class="history-list" role="listbox" aria-label="最近搜索">` +
-    searchHistory.slice(0, HISTORY_MAX).map((k, i) => `<div class="history-item" role="option" id="history-opt-${i}" data-k="${esc(k)}" aria-selected="false" tabindex="-1">${esc(k)}</div>`).join("") +
+    searchHistory.slice(0, historyMax()).map((k, i) => `<div class="history-item" role="option" id="history-opt-${i}" data-k="${esc(k)}" aria-selected="false" tabindex="-1">${esc(k)}</div>`).join("") +
     `</div>`;
   box.querySelectorAll(".history-item").forEach((el) => {
     el.onclick = () => { $("searchInput").value = el.dataset.k; closeHistory(); doSearch(); };
@@ -1380,7 +1392,7 @@ function highlightHistory(i) {
   }
 }
 function addHistory(kw) {
-  const next = [kw, ...searchHistory.filter((k) => k !== kw)].slice(0, HISTORY_MAX);
+  const next = [kw, ...searchHistory.filter((k) => k !== kw)].slice(0, historyMax());
   // 写失败就回滚，避免界面显示一条实际没存下的历史记录
   if (!saveJSON("mf_history", next)) {
     toast("搜索历史保存失败：浏览器存储不可用", "error");
@@ -1490,6 +1502,12 @@ function switchView(view, opt = {}) {
   else if (view === "settings") renderSettings();
   else if (view === "theme") renderTheme();
   else if (view === "shortcuts") renderShortcuts();
+  else if (view === "search") {
+    // 与 backToSearch() 一致：搜索结果留在内存里，从其它视图切回来不该清空。
+    // 桌面端 SearchResult 由全局 store 保留，Web 这边对应 searchMoreState。
+    if (searchMoreState) renderSearchResult(searchMoreState);
+    else empty("🎵", "输入关键词开始搜索", "结果按音源分组，点击歌曲即可播放");
+  }
   else empty("🎵", "输入关键词开始搜索", "结果按音源分组，点击歌曲即可播放");
 }
 document.querySelectorAll(".nav-item").forEach((btn) => { btn.onclick = () => switchView(btn.dataset.view); });
@@ -1814,8 +1832,8 @@ function songRow(s, i, opt = {}) {
     </div>
     <span class="cell-artist">${esc(s.artist || "")}</span>
     <span class="cell-album">${esc(s.album || "")}</span>
-    <span class="cell-platform">${esc(s.platform || "")}</span>
     <div class="song-duration">${s.duration ? fmtTime(s.duration) : ""}</div>
+    <span class="cell-platform">${esc(s.platform || "")}</span>
     <button class="row-fav ${fav ? "faved" : ""}" data-fav="${i}" title="收藏" aria-label="${fav ? "取消收藏" : "收藏"}：${esc(s.title)}" aria-pressed="${fav}">${fav ? "♥" : "♡"}</button>
     <div class="play-hint">▶</div>
   </div>`;
@@ -1941,12 +1959,24 @@ function renderSheetTree() {
 }
 let navSheetId = null; // 当前打开的歌单 id（本地歌单或 platform::id）
 
+/**
+ * 侧栏树上直接点击歌单进入子页面时，同步地址栏 hash 与导航高亮。
+ * switchView 覆盖的是从导航按钮进入的路径，树上点击进入不会经过它 ——
+ * 结果 hash 停在上一页，复制出来的分享链接打开后是完全不同的页面。
+ */
+function syncTreeNav(view) {
+  document.querySelectorAll(".nav-item").forEach((b) => b.classList.toggle("active", b.dataset.view === view));
+  // 刷新恢复期间不写历史，否则每刷新一次就多一条记录
+  if (!navRestoring && location.hash.slice(1) !== view) history.pushState(null, "", "#" + view);
+}
+
 // 歌单详情（本地）
 function renderSheetView(id) {
   const sheet = findSheet(id);
   if (!sheet) { empty("📁", "歌单不存在", "可能已经被删除了"); return; }
   navSheetId = id;
   currentView = "sheet";
+  syncTreeNav("sheet");
   saveNav({ view: "sheet", sub: { type: "sheet", id } });
   $("viewTitle").textContent = sheet.title;
   setCurrentList(sheet.songs);
@@ -1997,6 +2027,7 @@ async function openStarredSheet(key) {
   if (!s) return empty("✦", "歌单不存在", "可能已取消收藏");
   navSheetId = key;
   currentView = "starredSheet";
+  syncTreeNav("starredSheet");
   $("viewTitle").textContent = s.title;
   renderSheetTree();
   saveNav({ view: "starredSheet", sub: { type: "starredSheet", key } });
@@ -2066,9 +2097,20 @@ function updateListViewBtn() {
   btn.title = listViewMode === "table" ? "当前表格视图（点表头排序），点击切回卡片" : "当前卡片视图，点击切换为表格";
 }
 
+/** 把隐藏列状态同步到所有已渲染的表头与列表（CSS 负责实际收列，DOM 保持完整以免排序索引错位） */
+function applyHiddenCols() {
+  document.querySelectorAll(".song-table-head, .song-list").forEach((el) => {
+    el.classList.toggle("hide-duration", hiddenCols.includes("duration"));
+    el.classList.toggle("hide-platform", hiddenCols.includes("platform"));
+  });
+}
+
 function injectTableHead(list) {
   // content.innerHTML 重渲染会销毁旧表头，所以要检查 isConnected 而不能只看引用
-  if (list._tableHead && list._tableHead.isConnected && list._tableHead.nextElementSibling === list) return;
+  if (list._tableHead && list._tableHead.isConnected && list._tableHead.nextElementSibling === list) {
+    applyHiddenCols();
+    return;
+  }
   const head = document.createElement("div");
   head.className = "song-table-head";
   head.setAttribute("role", "row");
@@ -2082,6 +2124,7 @@ function injectTableHead(list) {
   };
   list.parentNode.insertBefore(head, list);
   list._tableHead = head;
+  applyHiddenCols();
   // 表头在重新渲染后是新建的，恢复上一次的排序方向显示
   const st = list._sortState;
   if (st && st.dir) {
@@ -2495,7 +2538,7 @@ const BACKUP_KEYS = ["mf_favorites", "mf_history", "mf_recent_plays", "mf_sheets
   "mf_volume", "mf_remember_volume", "mf_nav_state", "mf_collapsed_groups",
   // 桌面歌词样式、列表视图、歌词关联、本地音乐视图都是用户调过/建过的数据，换设备/重装后要跟着备份走
   "mf_dl_config", "mf_list_view", "mf_linked_lyrics", "mf_local_view",
-  "mf_play_error", "mf_auto_load_more"];
+  "mf_play_error", "mf_auto_load_more", "mf_history_max", "mf_hidden_cols"];
 function exportBackup() {
   const data = {};
   BACKUP_KEYS.forEach((k) => { const v = localStorage.getItem(k); if (v !== null) data[k] = v; });
@@ -2611,6 +2654,28 @@ function renderSettings() {
     </div>
 
     <div class="settings-group">
+      <div class="settings-group-title">列表与历史</div>
+      <div class="settings-card">
+        <div class="settings-row">
+          <div class="settings-info">
+            <div class="settings-label">搜索历史条数</div>
+            <div class="settings-desc">最多保留多少条最近搜索，对齐桌面端的「历史记录上限」</div>
+          </div>
+          <select id="setHistoryMax" aria-label="搜索历史条数">
+            ${HISTORY_MAX_OPTIONS.map((n) => `<option value="${n}"${historyMax() === n ? " selected" : ""}>${n} 条</option>`).join("")}
+          </select>
+        </div>
+        ${HIDABLE_COLS.map((c) => `<div class="settings-row">
+          <div class="settings-info">
+            <div class="settings-label">隐藏${HIDABLE_LABELS[c]}列</div>
+            <div class="settings-desc">表格视图中隐藏「${HIDABLE_LABELS[c]}」列，卡片视图不受影响</div>
+          </div>
+          <button class="switch" id="setHide_${c}" role="switch" aria-checked="${hiddenCols.includes(c)}" aria-label="隐藏${HIDABLE_LABELS[c]}列"></button>
+        </div>`).join("")}
+      </div>
+    </div>
+
+    <div class="settings-group">
       <div class="settings-group-title">数据</div>
       <div class="settings-stats">
         <div class="stat-tile"><div class="stat-num">${favCount}</div><div class="stat-label">收藏歌曲</div></div>
@@ -2718,6 +2783,34 @@ function renderSettings() {
     if (!saveJSON("mf_auto_load_more", autoLoadMore)) toast("保存失败", "error");
     else toast(autoLoadMore ? "已开启自动加载更多" : "已关闭自动加载更多");
   };
+  // 搜索历史上限（对齐桌面端 maxHistoryLength）
+  const hm = $("setHistoryMax");
+  if (hm) hm.onchange = () => {
+    const n = Number(hm.value);
+    if (!HISTORY_MAX_OPTIONS.includes(n)) return;
+    if (!saveJSON("mf_history_max", n)) { hm.value = String(historyMax()); return toast("保存失败", "error"); }
+    // 缩小上限时多余的旧记录要立刻裁掉，否则界面与存储不一致
+    const next = searchHistory.slice(0, n);
+    if (next.length !== searchHistory.length) {
+      searchHistory = next;
+      saveJSON("mf_history", next);
+    }
+    renderSearchHistory();
+    toast("搜索历史上限已改为 " + n + " 条");
+  };
+  // 表格隐藏列（对齐桌面端 musicListColumnsShown）
+  HIDABLE_COLS.forEach((c) => {
+    const btn = $("setHide_" + c);
+    if (!btn) return;
+    btn.onclick = () => {
+      const next = hiddenCols.includes(c) ? hiddenCols.filter((x) => x !== c) : [...hiddenCols, c];
+      if (!saveJSON("mf_hidden_cols", next)) return toast("保存失败", "error");
+      hiddenCols = next;
+      btn.setAttribute("aria-checked", String(next.includes(c)));
+      applyHiddenCols();
+      toast(next.includes(c) ? `已隐藏「${HIDABLE_LABELS[c]}」列` : `已显示「${HIDABLE_LABELS[c]}」列`);
+    };
+  });
   // 数据操作
   const clearHist = $("clearHistoryBtn");
   if (clearHist) clearHist.onclick = () => {
@@ -2763,6 +2856,8 @@ function renderSettings() {
           applyTheme("auto");
           playErrorMode = "auto"; saveJSON("mf_play_error", "auto");
           autoLoadMore = false; saveJSON("mf_auto_load_more", false);
+          saveJSON("mf_history_max", 30); saveJSON("mf_hidden_cols", []);
+          hiddenCols = []; applyHiddenCols(); renderSearchHistory();
           renderSettings();
           toast("已恢复默认设置");
         } },
@@ -3729,6 +3824,33 @@ async function playIndex(i, opt = {}) {
   }
 }
 
+/**
+ * 播放条复位：清空队列后数据层已经没有当前歌曲，但标题/封面/歌词/收藏按钮
+ * 还停留在上一首，用户会以为仍在播放一首已不存在的歌。所有派生 UI 一起清。
+ */
+function resetPlayerUI() {
+  $("trackTitleText").textContent = "未选歌曲";
+  $("trackArtist").textContent = "--";
+  document.title = "MusicFree Web";
+  const art = $("trackArt");
+  if (art) { art.removeAttribute("src"); art.classList.remove("art-error"); }
+  $("trialBadge").style.display = "none";
+  $("altBtn").style.display = "none";
+  $("trialPanel").style.display = "none";
+  $("lyricSong").textContent = "--";
+  $("lyricContent").innerHTML = '<div class="loading">暂无歌词</div>';
+  $("timeInfo").textContent = "0:00 / 0:00";
+  const fill = $("progressFill");
+  if (fill) fill.style.width = "0%";
+  const wrap = $("progressWrap");
+  if (wrap) wrap.setAttribute("aria-valuenow", "0");
+  lrcLines = [];
+  lastLyric = -1;
+  updateFavBtn();
+  syncPlayBtn();
+  broadcastMini(true);
+}
+
 /** 播放键的图形 + 可读标签必须一起更新：▶/⏸ 是符号，读屏读不出当前是播放还是暂停 */
 function syncPlayBtn() {
   const btn = $("playBtn");
@@ -3941,13 +4063,14 @@ $("queueClear").onclick = () => {
   stopMse();
   stopHls();
   audio.removeAttribute("src");
+  try { audio.load(); } catch { /* 浏览器拒绝时忽略，src 已移除 */ }
   playlist = [];
   window.__songs = [];
   currentIndex = -1;
   currentSong = null;
   shuffleHistory = [];
+  resetPlayerUI();
   renderQueue();
-  syncPlayBtn();
   toast("播放队列已清空");
 };
 $("queueList").onclick = (e) => {
