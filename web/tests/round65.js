@@ -88,7 +88,7 @@ window.__origSetItem = Storage.prototype.setItem;
     await cdp.evaluate(`document.querySelector('.nav-item[data-view="settings"]').click()`);
     await waitFor(cdp, `!!document.querySelector('#setHistoryMax')`, 8000);
     ck.ok(await cdp.evaluate(`document.querySelector('#setHistoryMax').value`) === '100', '历史条数设置界面生效');
-    ck.ok(await cdp.evaluate(`document.querySelector('#setHide_duration').getAttribute('aria-checked')`) === 'true', '隐藏列开关界面生效');
+    ck.ok(await cdp.evaluate(`document.querySelector('#setHiddenCols .col-chip[data-col="duration"]').getAttribute('aria-pressed')`) === 'true', '隐藏列多选组界面生效');
 
     // 7. 坏备份：data 非对象被拒绝，不覆盖现有数据
     const before = await cdp.evaluate(`localStorage.getItem('mf_favorites')`);

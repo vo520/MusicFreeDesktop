@@ -112,6 +112,14 @@
       } else if (msg.type === "bye") {
         // 主窗口关闭/退出桌面歌词模式时，本窗口自行关闭
         try { window.close(); } catch { /* 浏览器可能拒绝脚本关闭非脚本打开的窗口 */ }
+      } else if (msg.type === "config" && msg.cfg && typeof msg.cfg === "object") {
+        // 主窗口设置页改了歌词配色/锁定，推过来同步
+        if (typeof msg.cfg.color === "string" && /^#[0-9a-fA-F]{6}$/.test(msg.cfg.color)) cfg.color = msg.cfg.color;
+        if (typeof msg.cfg.stroke === "string" && /^#[0-9a-fA-F]{6}$/.test(msg.cfg.stroke)) cfg.stroke = msg.cfg.stroke;
+        if (typeof msg.cfg.locked === "boolean") cfg.locked = msg.cfg.locked;
+        saveCfg();
+        applyCfg();
+        if (cfg.locked) $("dlSettings").style.display = "none";
       }
     };
   } else {
@@ -157,6 +165,8 @@
     const handle = $("dlResize");
     let drag = null;
     handle.addEventListener("pointerdown", (e) => {
+      // 锁定态禁用缩放：锁定就是「别动我的窗口」，缩放把手不该还能拖
+      if (cfg.locked) return;
       drag = { x: e.clientX, y: e.clientY, w: window.outerWidth, h: window.outerHeight };
       handle.setPointerCapture(e.pointerId);
       e.preventDefault();

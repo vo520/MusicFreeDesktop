@@ -38,7 +38,15 @@ const URL = process.env.MF_URL || 'http://127.0.0.1:8080/';
     ck.ok(row && /next/.test(actions) && /sheet/.test(actions) && /fav/.test(actions) && /detail/.test(actions) && /download/.test(actions), '右键菜单核心动作齐全', actions);
 
     // 4. 加入歌单：点 sheet 动作 → 选刚建的歌单
-    await cdp.evaluate(`document.querySelector('#ctxMenu .ctx-item[data-action="sheet"]').click()`);
+    await cdp.evaluate(`(() => {
+      const p=document.querySelector('#ctxMenu .ctx-item-parent');
+      p.dispatchEvent(new MouseEvent('mouseover',{bubbles:true}));
+    })()`);
+    await sleep(250);
+    await cdp.evaluate(`(() => {
+      const items=[...document.querySelectorAll('#ctxSubMenu .ctx-item')];
+      const t=items.find(x=>/新建歌单/.test(x.textContent)); if(t) t.click();
+    })()`);
     await sleep(300);
     const picked = await cdp.evaluate(`(() => { const items=[...document.querySelectorAll('#pickerList [data-sheet]')]; const t=items.find(x=>x.textContent.includes(${JSON.stringify(sheetName)})); if(!t)return false; t.click(); return true; })()`);
     await sleep(300);

@@ -149,7 +149,8 @@
       <div class="volume-wrap" id="volumeWrap">
         <button class="volume-icon" id="volumeIcon" title="音量" aria-label="静音">🔊</button>
         <input id="volume" class="volume" type="range" min="0" max="1" step="0.01" value="0.8" title="音量" aria-label="音量">
-        <div class="volume-bubble" id="volumeBubble" style="display:none">
+        <div class="volume-bubble" id="volumeBubble" style="display:none" role="group" aria-label="音量调节">
+          <input id="volumeBubbleRange" class="volume-bubble-range" type="range" min="0" max="1" step="0.01" value="0.8" aria-label="音量调节滑块" orient="vertical">
           <span id="volumeValue">80%</span>
         </div>
       </div>
@@ -163,8 +164,27 @@
   <div class="queue-header">
     <span class="queue-title">播放队列 · <span id="queueTotal">0</span> 首</span>
     <div class="queue-tools">
+      <button id="queueSelectAll" class="mini-btn" title="全选队列（Ctrl+A）" aria-label="全选队列">全选</button>
       <button id="queueClear" class="mini-btn" title="清空播放队列">清空</button>
       <button id="queueClose" class="mini-btn" title="关闭队列" aria-label="关闭队列">✕</button>
+    </div>
+  </div>
+  <div class="queue-cover-head" id="queueCoverHead" hidden>
+    <!-- 不写 src=""：空 src 会立刻触发 error 事件，而 HTML 解析阶段 app.js 尚未执行，
+         内联 onerror 里的 imageFallback 此时还不存在 → ReferenceError。
+         没有 src 时图片不会发起请求，封面由 renderQueueCover() 按需设置。 -->
+    <img class="queue-cover-art" id="queueCoverArt" alt="" onerror="imageFallback(this,'queue-cover-art')">
+    <div class="queue-cover-info">
+      <div class="queue-cover-title" id="queueCoverTitle">--</div>
+      <div class="queue-cover-sub" id="queueCoverSub">--</div>
+    </div>
+  </div>
+  <div class="queue-batch-bar" id="queueBatchBar" hidden>
+    <span class="queue-batch-count" id="queueBatchCount">已选 0 首</span>
+    <div class="queue-batch-actions">
+      <button class="mini-btn" id="queueBatchNext">下一首播放</button>
+      <button class="mini-btn" id="queueBatchRemove">移出队列</button>
+      <button class="mini-btn" id="queueBatchClear">取消选择</button>
     </div>
   </div>
   <div class="queue-list" id="queueList"><div class="empty">队列是空的</div></div>
@@ -175,6 +195,8 @@
   <div class="lyric-header">
     <span class="lyric-header-title">歌词 · <span id="lyricSong">--</span></span>
     <div class="lyric-tools">
+      <button id="lyricFollowBtn" class="lyric-tool" title="自动跟随播放位置" aria-label="自动跟随播放位置" aria-pressed="true">⇣</button>
+      <input type="number" id="lyricSizeInput" class="lyric-size-input mini" min="8" max="32" step="1" value="14" aria-label="歌词字号">
       <button id="lyricSmaller" class="lyric-tool" title="缩小歌词" aria-label="缩小歌词">A−</button>
       <button id="lyricBigger" class="lyric-tool" title="放大歌词" aria-label="放大歌词">A+</button>
       <button id="lyricCopy" class="lyric-tool" title="复制歌词文本" aria-label="复制歌词文本">⧉</button>
@@ -215,6 +237,7 @@
 
 <!-- 歌曲右键菜单：对齐桌面端 showMusicContextMenu -->
 <div class="ctx-menu" id="ctxMenu" role="menu" aria-label="歌曲操作" style="display:none"></div>
+<div class="ctx-menu ctx-submenu" id="ctxSubMenu" role="menu" aria-label="子菜单" style="display:none"></div>
 
 <!-- 歌曲详情：对齐桌面端 MusicDetail 的元信息展示 -->
 <div class="detail-backdrop" id="detailBackdrop" style="display:none">

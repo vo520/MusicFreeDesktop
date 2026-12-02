@@ -49,8 +49,8 @@ const URL = process.env.MF_URL || 'http://127.0.0.1:8080/';
 
     // 2. 隐藏列后 grid 列数一致，表头与剩余单元格仍对齐
     await cdp.evaluate(`document.querySelector('.nav-item[data-view="settings"]').click()`);
-    await waitFor(cdp, `!!document.querySelector('#setHide_duration')`, 8000);
-    await cdp.evaluate(`document.querySelector('#setHide_duration').click()`);
+    await waitFor(cdp, `!!document.querySelector('#setHiddenCols .col-chip[data-col="duration"]')`, 8000);
+    await cdp.evaluate(`document.querySelector('#setHiddenCols .col-chip[data-col="duration"]').click()`);
     await sleep(200);
     ck.ok((await cdp.evaluate(`JSON.parse(localStorage.getItem('mf_hidden_cols')||'[]')`)).includes('duration'), '隐藏时长列已保存');
     await cdp.evaluate(`document.querySelector('.nav-item[data-view="search"]').click()`);
@@ -76,7 +76,7 @@ const URL = process.env.MF_URL || 'http://127.0.0.1:8080/';
     // 复原
     await cdp.evaluate(`document.querySelector('.nav-item[data-view="settings"]').click()`);
     await sleep(250);
-    await cdp.evaluate(`document.querySelector('#setHide_duration').click()`);
+    await cdp.evaluate(`document.querySelector('#setHiddenCols .col-chip[data-col="duration"]').click()`);
     await sleep(200);
     await cdp.evaluate(`document.querySelector('.nav-item[data-view="search"]').click()`);
     await sleep(300);

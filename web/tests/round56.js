@@ -36,11 +36,11 @@ const URL = process.env.MF_URL || 'http://127.0.0.1:8080/';
     for (let i = 0; i < 30; i++) await cdp.evaluate(`document.querySelector('#lyricSmaller').click()`);
     await sleep(200);
     const fmin = await cdp.evaluate(`JSON.parse(localStorage.getItem('mf_lyric_font')||'14')`);
-    ck.ok(fmin >= 11, '字号下限钳制生效', String(fmin));
+    ck.ok(fmin >= 8, '字号下限钳制生效', String(fmin));
     for (let i = 0; i < 40; i++) await cdp.evaluate(`document.querySelector('#lyricBigger').click()`);
     await sleep(200);
     const fmax = await cdp.evaluate(`JSON.parse(localStorage.getItem('mf_lyric_font')||'14')`);
-    ck.ok(fmax <= 26, '字号上限钳制生效', String(fmax));
+    ck.ok(fmax <= 32, '字号上限钳制生效', String(fmax));
     await cdp.evaluate(`(() => { for(let i=0;i<40;i++) document.querySelector('#lyricSmaller').click(); })()`);
 
     // 3. 复制歌词：有歌词时提示成功，无歌词时明确提示

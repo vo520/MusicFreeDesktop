@@ -83,10 +83,21 @@ let lyricFollow = true; // 是否自动把当前歌词滚到视野中央：用�
 // 歌词字号：14px 为默认，范围 11~26px。用 CSS 变量下发到 .lyric-content，
 // 字号变化不需要重渲染歌词 DOM。
 const LYRIC_FONT_DEFAULT = 14;
-const LYRIC_FONT_MIN = 11;
-const LYRIC_FONT_MAX = 26;
+const LYRIC_FONT_MIN = 8;
+const LYRIC_FONT_MAX = 32;
 let lyricFontSize = Math.min(LYRIC_FONT_MAX, Math.max(LYRIC_FONT_MIN,
   Number(loadJSON("mf_lyric_font", LYRIC_FONT_DEFAULT)) || LYRIC_FONT_DEFAULT));
+// 歌词颜色与描边：对齐桌面端 Lyric 设置的 fontColor / strokeColor。
+// 用 CSS 变量下发，改色不重渲染歌词 DOM（重渲染会丢滚动位置与高亮）。
+// 颜色值必须是合法 hex：外部写入的坏值会让整条 CSS 声明失效，歌词退回默认色。
+const LYRIC_COLOR_KEY = "mf_lyric_color";
+const LYRIC_STROKE_KEY = "mf_lyric_stroke";
+function normHexColor(v, fallback) {
+  const s = String(v == null ? "" : v).trim();
+  return /^#[0-9a-fA-F]{6}$/.test(s) ? s.toLowerCase() : fallback;
+}
+let lyricColor = normHexColor(loadJSON(LYRIC_COLOR_KEY, ""), "#e8e8ef");
+let lyricStroke = normHexColor(loadJSON(LYRIC_STROKE_KEY, ""), "transparent");
 let currentView = "search";
 let playToken = 0; // 防止并发播放解析竞态
 let altSources = [];   // 试听片段的换源候选
@@ -164,6 +175,50 @@ function downloadedKeysSet() {
   return downloadedKeys;
 }
 function invalidateDownloadedKeys() { downloadedKeys = null; }
+/**
+ * 单曲下载状态：对齐桌面端 MusicDownloaded 的三态图标。
+ *   done    → ✓ 已下载
+ *   pending → ⧗ 下载中（含等待解析与失败可重试）
+ *   none    → ⬇ 可下载
+ * 只看 status 为 done 的才算已下载；pending/fail 都还允许再点一次重下。
+ *
+ * 结果按 favKey 缓存：一次搜索 88 行，若每行都去 parse 一遍 localStorage，
+ * 就是 88 次 JSON.parse + 数组过滤 —— 渲染耗时随行数线性放大。
+ * 下载记录变化时（persistDownloads）统一失效缓存。
+ */
+let downloadStateCache = null;
+let downloadStateRaw = null;
+/**
+ * 下载状态表：用「localStorage 原始字符串」做缓存键。
+ * 只在 persistDownloads 里失效缓存是不够的 —— 备份导入、另一标签页写入、
+ * 用户在 DevTools 里改值都会让缓存与存储不一致（行内标记与真实状态对不上）。
+ * 原始字符串一变就重建缓存，既避免每行都 parse 一遍（88 行 = 88 次 JSON.parse），
+ * 又保证外部改动立刻可见。
+ */
+function downloadStateMap() {
+  let raw = "";
+  try { raw = localStorage.getItem("mf_downloads") || ""; } catch { raw = ""; }
+  if (!downloadStateCache || downloadStateRaw !== raw) {
+    const map = new Map();
+    try {
+      const list = JSON.parse(raw);
+      if (Array.isArray(list)) {
+        list.forEach((d) => {
+          if (!d || !d.key) return;
+          if (d.status === "done") map.set(d.key, "done");
+          else if (!map.has(d.key)) map.set(d.key, d.status === "pending" || d.status === "waiting" || d.status === "downloading" ? "pending" : "none");
+        });
+      }
+    } catch { /* 坏 JSON：按无下载处理 */ }
+    downloadStateCache = map;
+    downloadStateRaw = raw;
+  }
+  return downloadStateCache;
+}
+function downloadStateOf(song) {
+  if (!song) return "none";
+  return downloadStateMap().get(favKey(song)) || "none";
+}
 
 /** 统一切换当前歌曲列表：playlist 必须与界面展示的 __songs 同步，否则"下一首"会播放上一个视图的歌 */
 function setCurrentList(songs) {
@@ -291,12 +346,14 @@ function renderQueue() {
   bindQueueDrag();
   $("queueCount").textContent = String(playlist.length);
   $("queueTotal").textContent = String(playlist.length);
+  renderQueueCover();
+  renderQueueBatchBar();
   if (!playlist.length) {
     list.innerHTML = `<div class="queue-empty">队列是空的 · 在歌曲列表里点「下一首播放」添加</div>`;
     return;
   }
   list.innerHTML = playlist.map((s, i) => `
-    <div class="queue-row${i === currentIndex ? " playing" : ""}" data-i="${i}" draggable="true" tabindex="0" role="button" aria-label="拖动排序；播放：${esc(s.title || "未命名")}">
+    <div class="queue-row${i === currentIndex ? " playing" : ""}${queueSelection.has(i) ? " selected" : ""}" data-i="${i}" draggable="true" tabindex="0" role="button" aria-label="拖动排序；播放：${esc(s.title || "未命名")}"${queueSelection.has(i) ? ' aria-selected="true"' : ""}>
       <span class="q-index">${i === currentIndex ? "♪" : i + 1}</span>
       <div class="q-main">
         <div class="q-title">${esc(s.title || "未命名")}</div>
@@ -304,6 +361,75 @@ function renderQueue() {
       </div>
       <button class="q-remove" data-remove="${i}" title="从队列移除" aria-label="从队列移除">✕</button>
     </div>`).join("");
+}
+/**
+ * 队列封面头：对齐桌面端 Panel/PlayList 的 coverHeader。
+ * 桌面端是面板上移盖住顶栏露出当前歌曲封面；Web 的队列面板是独立侧滑，
+ * 等价做法是在面板顶部加一条当前歌曲信息（封面 + 歌名 + 歌手），让用户
+ * 打开队列时立刻知道「现在在放哪首」，而不是只看到一串列表。
+ */
+function renderQueueCover() {
+  const head = $("queueCoverHead");
+  if (!head) return;
+  const song = currentSong;
+  if (!song) {
+    head.hidden = true;
+    return;
+  }
+  head.hidden = false;
+  const art = song.artwork ? escUrl(proxy(song.artwork)) : "";
+  const img = $("queueCoverArt");
+  // 有封面才设 src；无封面时移除 src 并隐藏，否则残留的旧封面会误导用户
+  if (art) { img.src = art; img.hidden = false; } else { img.removeAttribute("src"); img.hidden = true; }
+  $("queueCoverTitle").textContent = song.title || "未命名";
+  $("queueCoverSub").textContent = `${song.artist || "未知歌手"}${song.platform ? " · " + song.platform : ""}`;
+}
+
+// ── 队列多选（对齐桌面端 PlayList 的 Ctrl+A / Shift / Ctrl）────
+// 队列索引与列表索引是两套，不能复用 selectedRows：
+// 同一个歌可能在搜索结果里是第 3 行、在队列里是第 1 行。
+let queueSelection = new Set();
+let lastQueueSelected = -1;
+function clearQueueSelection() { queueSelection = new Set(); lastQueueSelected = -1; }
+function applyQueueSelection() {
+  const list = $("queueList");
+  if (!list) return;
+  list.querySelectorAll(".queue-row").forEach((row) => {
+    const on = queueSelection.has(Number(row.dataset.i));
+    row.classList.toggle("selected", on);
+    row.setAttribute("aria-selected", String(on));
+  });
+  renderQueueBatchBar();
+}
+function updateQueueSelection(i, evt) {
+  if (i < 0 || i >= playlist.length) return;
+  if (evt.shiftKey) {
+    const start = lastQueueSelected >= 0 ? lastQueueSelected : i;
+    queueSelection = new Set();
+    for (let k = Math.min(start, i); k <= Math.max(start, i); k++) queueSelection.add(k);
+  } else if (evt.ctrlKey || evt.metaKey) {
+    if (queueSelection.has(i)) queueSelection.delete(i);
+    else queueSelection.add(i);
+    lastQueueSelected = i;
+  } else {
+    queueSelection = new Set([i]);
+    lastQueueSelected = i;
+  }
+  applyQueueSelection();
+}
+/** 批量操作条：没有选中时隐藏 */
+function renderQueueBatchBar() {
+  const bar = $("queueBatchBar");
+  if (!bar) return;
+  const n = queueSelection.size;
+  bar.hidden = n === 0;
+  $("queueBatchCount").textContent = `已选 ${n} 首`;
+  const all = $("queueSelectAll");
+  if (all) all.textContent = n > 0 && n === playlist.length ? "取消全选" : "全选";
+}
+/** 取选中的队列条目（按索引升序） */
+function selectedQueueSongs() {
+  return [...queueSelection].filter((i) => i >= 0 && i < playlist.length).sort((a, b) => a - b).map((i) => playlist[i]);
 }
 function toggleQueuePanel(force) {
   const panel = $("queuePanel");
@@ -699,6 +825,26 @@ function imageFallback(el, cls) {
   ph.textContent = "♪";
   ph.setAttribute("aria-hidden", "true");
   el.replaceWith(ph);
+}
+// HTML 里写的是内联 onerror="imageFallback(...)"，内联属性在全局作用域执行，
+// 普通函数声明不在 window 上 → 抛 ReferenceError（图片加载失败时占位图不生效）。
+window.imageFallback = imageFallback;
+/**
+ * 给容器里的封面 img 绑定加载失败兜底。
+ *
+ * 不用内联 onerror="imageFallback(...)"：内联属性在全局作用域执行，
+ * 普通函数声明不在 window 上 → ReferenceError（占位图不生效）。
+ * 而且内联属性是**事件监听器**：搜索结果 88 行就是 88 个内联监听器，
+ * 每重绘一次就新建一批（旧节点等 GC 才回收），内存峰值与渲染成本都被放大。
+ * 统一在这里用 addEventListener 绑定，同样能兜底，且不占内联监听器名额。
+ */
+function bindArtFallback(root) {
+  if (!root || typeof root.querySelectorAll !== "function") return;
+  root.querySelectorAll("img[data-art]").forEach((img) => {
+    if (img._artFallbackBound) return;
+    img._artFallbackBound = true;
+    img.addEventListener("error", () => imageFallback(img, img.dataset.art), { once: true });
+  });
 }
 
 /**
@@ -2066,7 +2212,10 @@ async function doSearch(fresh = false) {
 /** 媒体卡片的点击/键盘事件：委托到内容容器，避免每次搜索叠加监听器 */
 function bindMediaCards() {
   const root = $("content");
-  if (!root || root._mediaCardsBound) return;
+  if (!root) return;
+  // 封面兜底每次渲染都要重新绑定（新节点是全新的）
+  bindArtFallback(root);
+  if (root._mediaCardsBound) return;
   root._mediaCardsBound = true;
   const open = (card) => {
     const item = (window.__mediaItems || [])[+card.dataset.i];
@@ -2155,7 +2304,7 @@ function renderSearchResult(st) {
           const badge = mediaBadge(item);
           return `<div class="media-card ${st.type}" data-i="${i}" tabindex="0" role="button" aria-label="打开${label}：${esc(title)}">
             <div class="media-art-wrap">
-              ${art ? `<img class="media-art" src="${art}" alt="" loading="lazy" onerror="imageFallback(this,'media-art')">` : `<div class="media-art media-art-ph">♪</div>`}
+              ${art ? `<img class="media-art" src="${art}" alt="" loading="lazy" data-art="media-art">` : `<div class="media-art media-art-ph">♪</div>`}
               ${badge ? `<div class="media-badge-info">${badge}</div>` : ""}
             </div>
             <div class="media-card-title" title="${esc(title)}">${esc(title)}</div>
@@ -2315,6 +2464,9 @@ document.addEventListener("keydown", (e) => {
 
 function songRow(s, i, opt = {}) {
   const fav = favorites.some((f) => favKey(f) === favKey(s));
+  // 表格专用的列（歌手/专辑/时长/音源）在卡片视图用不上：
+  // 每行少渲染 4 个节点，88 行就是 352 个节点 —— 搜索结果反复重绘时能明显省下内存与时间。
+  const tableCols = opt.tableCols !== undefined ? opt.tableCols : listViewMode === "table";
   // 可聚焦 + 显式 button 语义：播放列表原本是 div+onclick，键盘用户完全无法选歌。
   // aria-label 带上歌手，避免屏幕阅读器只读出「01 晴天」而分不清同名歌曲。
   // opt.time 用于最近播放页：把播放时间显示在歌名下方，而不是占用时长列
@@ -2326,17 +2478,27 @@ function songRow(s, i, opt = {}) {
     data-platform="${esc(s.platform || "")}"
     tabindex="0" role="button" aria-label="播放：${esc(s.title)} - ${esc(s.artist || "未知歌手")}">
     <div class="song-index">${String(i + 1).padStart(2, "0")}</div>
-    ${s.artwork ? `<img class="song-art" src="${escUrl(proxy(s.artwork))}" alt="" loading="lazy" onerror="imageFallback(this,'song-art')">` : `<div class="song-art song-art-ph">♪</div>`}
+    ${s.artwork ? `<img class="song-art" src="${escUrl(proxy(s.artwork))}" alt="" loading="lazy" data-art="song-art">` : `<div class="song-art song-art-ph">♪</div>`}
     <div class="song-main">
       <div class="song-title">${esc(s.title)}</div>
       <div class="song-meta">${esc(s.artist)}${s.album ? " · " + esc(s.album) : ""}${metaExtra}</div>
     </div>
-    <span class="cell-artist">${esc(s.artist || "")}</span>
+    ${tableCols ? `<span class="cell-artist">${esc(s.artist || "")}</span>
     <span class="cell-album">${esc(s.album || "")}</span>
     <div class="song-duration">${s.duration ? fmtTime(s.duration) : ""}</div>
-    <span class="cell-platform">${esc(s.platform || "")}</span>
+    <span class="cell-platform">${esc(s.platform || "")}</span>` : ""}
     <div class="song-ops">
-      ${downloadedKeysSet().has(favKey(s)) ? `<span class="row-downloaded" title="已下载到本地" aria-label="已下载到本地">↓</span>` : ""}
+      ${(() => {
+        // 对齐桌面端 MusicDownloaded：可下载 ⬇ / 下载中 ⧗ / 已下载 ✓
+        const st = s._local ? "done" : downloadStateOf(s);
+        if (st === "done") {
+          return `<span class="row-downloaded" title="已下载到本地" aria-label="已下载到本地">✓</span>`;
+        }
+        if (st === "pending") {
+          return `<span class="row-downloaded pending" title="下载中" aria-label="下载中">⧗</span>`;
+        }
+        return `<button class="row-download-btn" data-dl="${i}" title="下载到本地" aria-label="下载到本地：${esc(s.title)}">⬇</button>`;
+      })()}
       <button class="row-fav ${fav ? "faved" : ""}" data-fav="${i}" title="收藏" aria-label="${fav ? "取消收藏" : "收藏"}：${esc(s.title)}" aria-pressed="${fav}">${fav ? "♥" : "♡"}</button>
     </div>
     <div class="play-hint">▶</div>
@@ -2394,6 +2556,35 @@ function placeContextMenu(menu, x, y) {
   const first = menu.querySelector(".ctx-item");
   if (first) first.focus();
 }
+
+/**
+ * 子菜单：对齐桌面端 ContextMenu 的 subMenu。
+ * 桌面端是「悬浮展开」的二级菜单；Web 用同一套 DOM（#ctxSubMenu），
+ * 悬停父项时显示、移出时隐藏，键盘可用 →/← 进入与返回。
+ */
+let ctxSubItems = null; // 当前子菜单的候选项
+function ctxShowSubMenu(anchor, items) {
+  const sub = $("ctxSubMenu");
+  if (!sub) return;
+  ctxSubItems = items;
+  sub.innerHTML = items.map((it, i) =>
+    `<button class="ctx-item" role="menuitem" data-sub="${i}"><span class="ctx-icon">${esc(it.icon || "•")}</span>${esc(it.label)}</button>`
+  ).join("");
+  sub.style.display = "flex";
+  // 贴着父项右侧；右侧放不下就翻到左侧
+  const a = anchor.getBoundingClientRect();
+  const r = sub.getBoundingClientRect();
+  let left = a.right - 4;
+  if (left + r.width > window.innerWidth - 8) left = Math.max(8, a.left - r.width + 4);
+  sub.style.left = left + "px";
+  sub.style.top = Math.max(8, Math.min(a.top - 6, window.innerHeight - r.height - 8)) + "px";
+}
+function ctxHideSubMenu() {
+  const sub = $("ctxSubMenu");
+  if (sub) sub.style.display = "none";
+  ctxSubItems = null;
+}
+
 function showContextMenu(x, y, song, extra = []) {
   if (!song) return;
   ctxSong = song;
@@ -2401,13 +2592,18 @@ function showContextMenu(x, y, song, extra = []) {
   ctxExtra = extra;
   const menu = $("ctxMenu");
   const fav = favorites.some((f) => favKey(f) === favKey(song));
+  // 「添加到歌单」做成子菜单：直接列出本地歌单，省掉再开一个选择器
+  const sheetItems = localSheets.length
+    ? localSheets.map((s) => ({ label: s.title, icon: "♪", sheetId: s.id }))
+    : [];
+  sheetItems.push({ label: "新建歌单…", icon: "＋", openPicker: true });
   menu.innerHTML = `
     <div class="ctx-head">
       <div class="ctx-title">${esc(song.title || "未命名")}</div>
       <div class="ctx-sub">${esc(song.artist || "未知歌手")}${song.album ? " · " + esc(song.album) : ""}</div>
     </div>
     <button class="ctx-item" role="menuitem" data-action="next"><span class="ctx-icon">⏭</span>下一首播放</button>
-    <button class="ctx-item" role="menuitem" data-action="sheet"><span class="ctx-icon">＋</span>添加到歌单</button>
+    <button class="ctx-item ctx-item-parent" role="menuitem" aria-haspopup="true" aria-expanded="false" data-action="sheet-sub"><span class="ctx-icon">＋</span>添加到歌单<span class="ctx-caret">▸</span></button>
     <button class="ctx-item" role="menuitem" data-action="fav"><span class="ctx-icon">${fav ? "♥" : "♡"}</span>${fav ? "取消收藏" : "收藏歌曲"}</button>
     <div class="ctx-divider"></div>
     <button class="ctx-item" role="menuitem" data-action="detail"><span class="ctx-icon">ⓘ</span>歌曲详情</button>
@@ -2415,6 +2611,8 @@ function showContextMenu(x, y, song, extra = []) {
     <button class="ctx-item" role="menuitem" data-action="copy"><span class="ctx-icon">⧉</span>复制歌曲信息</button>
     ${song._local ? "" : `<button class="ctx-item" role="menuitem" data-action="download"><span class="ctx-icon">⬇</span>下载到本地</button>`}
     ${extra.map((it) => `<button class="ctx-item" role="menuitem" data-action="${esc(it.action)}"><span class="ctx-icon">${esc(it.icon || "•")}</span>${esc(it.label)}</button>`).join("")}`;
+  // 子菜单项的点击数据
+  window.__ctxSheetItems = sheetItems;
   placeContextMenu(menu, x, y);
 }
 /** 批量右键：菜单项与桌面端 showMusicContextMenu(array) 保持一致 */
@@ -2451,6 +2649,7 @@ function showSimpleContextMenu(x, y, title, items) {
 function hideContextMenu() {
   const menu = $("ctxMenu");
   if (menu) menu.style.display = "none";
+  ctxHideSubMenu();
   ctxSong = null;
   ctxSongs = [];
   ctxExtra = [];
@@ -2859,9 +3058,24 @@ function applyListView() {
 function toggleListView() {
   listViewMode = listViewMode === "table" ? "card" : "table";
   saveJSON("mf_list_view", listViewMode);
-  applyListView();
+  // 表格列是否渲染随视图模式变化（卡片视图不渲染表格专用列以省节点），
+  // 所以切换必须重建列表，否则切到表格后列不会出现。
+  rerenderCurrentList();
   updateListViewBtn();
   toast(listViewMode === "table" ? "已切换为表格视图，点击表头可排序" : "已切换为卡片视图");
+}
+/** 按当前视图重新渲染列表（切换列表视图模式后行结构会变，必须重建） */
+function rerenderCurrentList() {
+  if (currentView === "search") {
+    if (searchMoreState) renderSearchResult(searchMoreState);
+    return;
+  }
+  if (currentView === "favorites") { renderFavorites(); return; }
+  if (currentView === "recent") { renderRecent(); return; }
+  if (currentView === "sheet" && navSheetId) { renderSheetView(navSheetId); return; }
+  if (currentView === "local") { renderLocalMusic(); return; }
+  if (currentView === "download") { renderDownloads(); return; }
+  applyListView();
 }
 const listViewBtn = $("listViewBtn");
 if (listViewBtn) listViewBtn.onclick = toggleListView;
@@ -2898,6 +3112,8 @@ function bindSongRows() {
   // 每次渲染后都要重挂表头与歌曲引用：innerHTML 换掉的节点是全新的，
   // 旧表头/旧 _song 引用会随节点一起消失。这段必须在守卫之前。
   applyListView();
+  // 封面加载失败兜底：渲染后统一绑定（不用内联 onerror，避免每行一个内联监听器）
+  bindArtFallback(root);
   // 内容被整体替换，旧索引指向的是另一批歌曲，必须清空选中态，
   // 否则切到搜索结果后右键会把上一页的歌当成本页批量操作对象。
   clearRowSelection();
@@ -2907,6 +3123,16 @@ function bindSongRows() {
   root._songRowsBound = true;
 
   root.addEventListener("click", (e) => {
+    // 下载按钮优先：它嵌在行内，点它不该触发播放
+    const dlBtn = e.target.closest && e.target.closest(".row-download-btn");
+    if (dlBtn) {
+      e.stopPropagation();
+      e.preventDefault();
+      const song = (window.__songs || [])[+dlBtn.dataset.dl];
+      if (!song) return;
+      downloadSong(song);
+      return;
+    }
     // 收藏按钮优先：它嵌在行内，点它不该触发播放
     const favBtn = e.target.closest && e.target.closest(".row-fav");
     if (favBtn) {
@@ -3015,6 +3241,17 @@ document.addEventListener("keydown", (e) => {
   if (!(e.ctrlKey || e.metaKey) || (e.key || "").toLowerCase() !== "a") return;
   const active = document.activeElement;
   if (active && (active.matches && (active.matches("input, textarea, select") || active.isContentEditable))) return;
+  // 队列面板打开时，Ctrl+A 作用于队列（桌面端在 PlayList 内单独绑定了 Ctrl+A）
+  const qp = $("queuePanel");
+  if (qp && qp.classList.contains("open")) {
+    if (!playlist.length) return;
+    e.preventDefault();
+    queueSelection = new Set(playlist.map((_, i) => i));
+    lastQueueSelected = playlist.length - 1;
+    applyQueueSelection();
+    announce(`已选中队列中 ${playlist.length} 首`);
+    return;
+  }
   const inList = active && active.closest && active.closest("#content .song-row");
   const hasVisibleRows = document.querySelector("#content .song-row:not(.download-row)");
   if (!inList && !hasVisibleRows) return;
@@ -3249,7 +3486,7 @@ const BACKUP_KEYS = ["mf_favorites", "mf_history", "mf_recent_plays", "mf_sheets
   // 桌面歌词样式、列表视图、歌词关联、本地音乐视图都是用户调过/建过的数据，换设备/重装后要跟着备份走
   "mf_dl_config", "mf_list_view", "mf_linked_lyrics", "mf_local_view",
   "mf_play_error", "mf_auto_load_more", "mf_history_max", "mf_hidden_cols", "mf_click_mode", "mf_case_sensitive",
-  "mf_quality_missing", "mf_plugin_view", "mf_play_trigger"];
+  "mf_quality_missing", "mf_plugin_view", "mf_play_trigger", "mf_lyric_color", "mf_lyric_stroke"];
 function exportBackup() {
   const data = {};
   BACKUP_KEYS.forEach((k) => { const v = localStorage.getItem(k); if (v !== null) data[k] = v; });
@@ -3400,6 +3637,45 @@ function renderSettings() {
           </div>
           <button class="settings-btn" id="openDesktopLyricBtn">打开窗口</button>
         </div>
+        <div class="settings-row">
+          <div class="settings-info">
+            <div class="settings-label">锁定桌面歌词</div>
+            <div class="settings-desc">锁定后控制条自动隐藏，鼠标移入 1 秒才唤出，避免误触</div>
+          </div>
+          <button class="switch" id="setLockDesktopLyric" role="switch" aria-checked="${desktopLyricLocked()}"
+            aria-label="锁定桌面歌词"></button>
+        </div>
+      </div>
+    </div>
+
+    <div class="settings-group">
+      <div class="settings-group-title">歌词样式</div>
+      <div class="settings-card">
+        <div class="settings-row">
+          <div class="settings-info">
+            <div class="settings-label">字号</div>
+            <div class="settings-desc">歌词面板与桌面歌词窗同步</div>
+          </div>
+          <div class="lyric-size-ctl">
+            <button class="mini-btn" id="setLyricSmaller" title="减小字号" aria-label="减小歌词字号">A−</button>
+            <input type="number" id="setLyricSizeInput" class="lyric-size-input" min="8" max="32" step="1" value="${lyricFontSize}" aria-label="歌词字号">
+            <button class="mini-btn" id="setLyricBigger" title="增大字号" aria-label="增大歌词字号">A+</button>
+          </div>
+        </div>
+        <div class="settings-row">
+          <div class="settings-info">
+            <div class="settings-label">文字颜色</div>
+            <div class="settings-desc">歌词正文颜色</div>
+          </div>
+          <input type="color" id="setLyricColor" class="color-input" value="${lyricColor}" aria-label="歌词文字颜色">
+        </div>
+        <div class="settings-row">
+          <div class="settings-info">
+            <div class="settings-label">描边颜色</div>
+            <div class="settings-desc">文字描边，默认透明</div>
+          </div>
+          <input type="color" id="setLyricStroke" class="color-input" value="${lyricStroke === "transparent" ? "#000000" : lyricStroke}" aria-label="歌词描边颜色">
+        </div>
       </div>
     </div>
 
@@ -3415,13 +3691,16 @@ function renderSettings() {
             ${HISTORY_MAX_OPTIONS.map((n) => `<option value="${n}"${historyMax() === n ? " selected" : ""}>${n} 条</option>`).join("")}
           </select>
         </div>
-        ${HIDABLE_COLS.map((c) => `<div class="settings-row">
+        <div class="settings-row">
           <div class="settings-info">
-            <div class="settings-label">隐藏${HIDABLE_LABELS[c]}列</div>
-            <div class="settings-desc">表格视图中隐藏「${HIDABLE_LABELS[c]}」列，卡片视图不受影响</div>
+            <div class="settings-label">隐藏列</div>
+            <div class="settings-desc">表格视图中隐藏所选列，卡片视图不受影响（对齐桌面端 musicListColumnsShown 多选组）</div>
           </div>
-          <button class="switch" id="setHide_${c}" role="switch" aria-checked="${hiddenCols.includes(c)}" aria-label="隐藏${HIDABLE_LABELS[c]}列"></button>
-        </div>`).join("")}
+          <div class="col-picker" id="setHiddenCols" role="group" aria-label="隐藏列">
+            ${HIDABLE_COLS.map((c) => `<button class="col-chip${hiddenCols.includes(c) ? " active" : ""}" data-col="${c}"
+              aria-pressed="${hiddenCols.includes(c)}" aria-label="${hiddenCols.includes(c) ? "显示" : "隐藏"}${HIDABLE_LABELS[c]}列">${HIDABLE_LABELS[c]}</button>`).join("")}
+          </div>
+        </div>
       </div>
     </div>
 
@@ -3477,6 +3756,30 @@ function renderSettings() {
   // 快捷键入口：设置页是用户找"怎么用"的地方，快捷键表放这里最顺手
   const dlBtn = $("openDesktopLyricBtn");
   if (dlBtn) dlBtn.onclick = openDesktopLyric;
+  // 歌词样式：字号 ±、文字色、描边色（对齐桌面端 Lyric 设置）
+  const lyBigger = $("setLyricBigger");
+  if (lyBigger) lyBigger.onclick = () => { changeLyricFont(1); renderSettings(); };
+  const lySmaller = $("setLyricSmaller");
+  if (lySmaller) lySmaller.onclick = () => { changeLyricFont(-1); renderSettings(); };
+  const lySizeInput = $("setLyricSizeInput");
+  if (lySizeInput) lySizeInput.onchange = (e) => {
+    const n = Math.round(Number(e.target.value));
+    if (!Number.isFinite(n)) { e.target.value = String(lyricFontSize); return; }
+    setLyricFontSize(n);
+    renderSettings();
+  };
+  const lyColor = $("setLyricColor");
+  if (lyColor) lyColor.oninput = (e) => setLyricColor("color", e.target.value);
+  const lyStroke = $("setLyricStroke");
+  if (lyStroke) lyStroke.oninput = (e) => setLyricColor("stroke", e.target.value);
+  // 锁定桌面歌词（对齐桌面端 lyric.lockLyric）
+  const lockDl = $("setLockDesktopLyric");
+  if (lockDl) lockDl.onclick = () => {
+    const next = !desktopLyricLocked();
+    setDesktopLyricLocked(next);
+    lockDl.setAttribute("aria-checked", String(next));
+    toast(next ? "桌面歌词已锁定" : "已解除锁定");
+  };
   const goShortcuts = $("goShortcutsBtn");
   if (goShortcuts) goShortcuts.onclick = () => switchView("shortcuts");
   const goTheme = $("goThemeBtn");
@@ -3582,19 +3885,24 @@ function renderSettings() {
     renderSearchHistory();
     toast("搜索历史上限已改为 " + n + " 条");
   };
-  // 表格隐藏列（对齐桌面端 musicListColumnsShown）
-  HIDABLE_COLS.forEach((c) => {
-    const btn = $("setHide_" + c);
-    if (!btn) return;
-    btn.onclick = () => {
+  // 表格隐藏列（对齐桌面端 musicListColumnsShown 的多选组）
+  const colPicker = $("setHiddenCols");
+  if (colPicker) {
+    colPicker.onclick = (e) => {
+      const chip = e.target.closest(".col-chip");
+      if (!chip) return;
+      const c = chip.dataset.col;
+      if (!HIDABLE_COLS.includes(c)) return;
       const next = hiddenCols.includes(c) ? hiddenCols.filter((x) => x !== c) : [...hiddenCols, c];
       if (!saveJSON("mf_hidden_cols", next)) return toast("保存失败", "error");
       hiddenCols = next;
-      btn.setAttribute("aria-checked", String(next.includes(c)));
+      chip.classList.toggle("active", next.includes(c));
+      chip.setAttribute("aria-pressed", String(next.includes(c)));
+      chip.setAttribute("aria-label", `${next.includes(c) ? "显示" : "隐藏"}${HIDABLE_LABELS[c]}列`);
       applyHiddenCols();
       toast(next.includes(c) ? `已隐藏「${HIDABLE_LABELS[c]}」列` : `已显示「${HIDABLE_LABELS[c]}」列`);
     };
-  });
+  }
   // 数据操作
   const clearHist = $("clearHistoryBtn");
   if (clearHist) clearHist.onclick = () => {
@@ -3632,7 +3940,7 @@ function renderSettings() {
       buttons: [
         { label: "取消" },
         { label: "确认恢复", primary: true, onClick: () => {
-          audio.volume = 0.8; saveJSON("mf_volume", 0.8); $("volume").value = 0.8; syncVolumeIcon();
+          setVolume(0.8, { remember: false }); saveJSON("mf_volume", 0.8);
           $("quality").value = "standard"; saveJSON("mf_quality", "standard"); applyQualityLabels(narrowQuality.matches);
           qualityMissingMode = "lower"; saveJSON("mf_quality_missing", "lower");
           enabledSources = new Set(PREFERRED_SOURCES);
@@ -4090,7 +4398,7 @@ async function loadRecommendSheets(tag) {
     $("content").innerHTML = bar +
       `<div class="back-bar"><button class="text-btn" onclick="loadRecommendTags()">← 返回分类</button></div>
       <div class="sheet-grid">${sheets.map((s, i) => `<div class="sheet-card" data-i="${i}" tabindex="0" role="button" aria-label="打开歌单：${esc(s.title)}">
-        ${s.artwork ? `<img class="sheet-cover" src="${escUrl(proxy(s.artwork))}" alt="" loading="lazy" onerror="imageFallback(this,'sheet-cover')">` : `<div class="sheet-cover sheet-cover-ph">♪</div>`}
+        ${s.artwork ? `<img class="sheet-cover" src="${escUrl(proxy(s.artwork))}" alt="" loading="lazy" data-art="sheet-cover">` : `<div class="sheet-cover sheet-cover-ph">♪</div>`}
         <div class="sheet-title">${esc(s.title)}</div>
         ${s.songCount ? `<div class="sheet-count">${s.songCount} 首</div>` : ""}
       </div>`).join("")}</div>`;
@@ -4191,7 +4499,7 @@ function mediaHeaderHtml(opts) {
   if (count != null) info.push(`<span>${esc(countLabel || "曲目")} ${esc(String(count))}</span>`);
   return `<div class="media-header">
     <div class="media-header-art">
-      ${art ? `<img src="${escUrl(proxy(art))}" alt="${esc(title || "")}" loading="lazy" onerror="imageFallback(this,'media-header-art-img')">`
+      ${art ? `<img src="${escUrl(proxy(art))}" alt="${esc(title || "")}" loading="lazy" data-art="media-header-art-img">`
         : `<div class="media-header-art media-header-art-ph">♪</div>`}
     </div>
     <div class="media-header-info">
@@ -4288,6 +4596,7 @@ function downloadIsPending(d) {
 }
 function persistDownloads() {
   invalidateDownloadedKeys();
+  downloadStateCache = null; // 下载状态缓存随记录变化失效
   if (!saveJSON("mf_downloads", downloads)) toast("下载记录保存失败", "error");
 }
 function safeFileName(s) { return String(s || "未命名").replace(/[\\/:*?"<>|]/g, "_").slice(0, 80); }
@@ -4300,6 +4609,7 @@ async function downloadSong(song) {
   downloads.unshift(rec);
   persistDownloads();
   if (currentView === "download") renderDownloads();
+  else refreshDownloadMarks();
   try {
     const r = await resolveMediaUrl(song);
     if (!r.url) throw new Error(r.error || "没有可用的音频地址");
@@ -4326,6 +4636,59 @@ async function downloadSong(song) {
   if (downloads.length > 200) downloads.length = 200;
   persistDownloads();
   if (currentView === "download") renderDownloads();
+  else refreshDownloadMarks();
+}
+
+/**
+ * 刷新行内下载标记：下载状态变了（可下载 → 下载中 → 已下载），
+ * 行上的图标必须跟着变，否则用户点了没反应、也不知道结果。
+ * 只重画操作区，不重建整个列表（重建会丢滚动位置与选中态）。
+ */
+function refreshDownloadMarks() {
+  const songs = window.__songs || [];
+  document.querySelectorAll("#content .song-row:not(.download-row)").forEach((row) => {
+    const idx = Number(row.dataset.i);
+    const song = songs[idx];
+    if (!song) return;
+    const ops = row.querySelector(".song-ops");
+    if (!ops) return;
+    const st = song._local ? "done" : downloadStateOf(song);
+    const cur = ops.querySelector(".row-downloaded, .row-download-btn");
+    const wantDone = st === "done";
+    const wantPending = st === "pending";
+    if (wantDone) {
+      if (cur && cur.classList.contains("row-downloaded") && !cur.classList.contains("pending")) return;
+      ops.querySelector(".row-download-btn")?.remove();
+      ops.querySelector(".row-downloaded")?.remove();
+      const span = document.createElement("span");
+      span.className = "row-downloaded";
+      span.title = "已下载到本地";
+      span.setAttribute("aria-label", "已下载到本地");
+      span.textContent = "✓";
+      ops.insertBefore(span, ops.firstChild);
+    } else if (wantPending) {
+      if (cur && cur.classList.contains("pending")) return;
+      ops.querySelector(".row-download-btn")?.remove();
+      ops.querySelector(".row-downloaded")?.remove();
+      const span = document.createElement("span");
+      span.className = "row-downloaded pending";
+      span.title = "下载中";
+      span.setAttribute("aria-label", "下载中");
+      span.textContent = "⧗";
+      ops.insertBefore(span, ops.firstChild);
+    } else {
+      if (cur && cur.classList.contains("row-download-btn")) return;
+      ops.querySelector(".row-download-btn")?.remove();
+      ops.querySelector(".row-downloaded")?.remove();
+      const btn = document.createElement("button");
+      btn.className = "row-download-btn";
+      btn.dataset.dl = String(idx);
+      btn.title = "下载到本地";
+      btn.setAttribute("aria-label", `下载到本地：${song.title || "未知歌曲"}`);
+      btn.textContent = "⬇";
+      ops.insertBefore(btn, ops.firstChild);
+    }
+  });
 }
 function renderDownloads() {
   currentView = "download";
@@ -4713,12 +5076,13 @@ async function playIndex(i, opt = {}) {
   currentIndex = i;
   // 追加模式下队列索引是末尾，但 DOM 行仍是用户点的那一行，必须分开记。
   currentRowIndex = Number.isInteger(opt.rowIndex) ? opt.rowIndex : i;
-  // 队列面板打开时同步高亮当前首（面板可能只开着不常驻渲染）
-  if ($("queuePanel") && $("queuePanel").classList.contains("open")) renderQueue();
   const song = opt.song || playlist[i];
   // 记住当前歌：audio.onplay 只知道"开始放了"，不知道"放的是哪首"，
   // 记最近播放必须在这里留快照。
   currentSong = song;
+  // 队列面板打开时同步高亮当前首（面板可能只开着不常驻渲染）
+  // 必须在 currentSong 赋值之后：封面头要显示当前歌曲，先渲染会拿到上一首。
+  if ($("queuePanel") && $("queuePanel").classList.contains("open")) renderQueue();
   // 切歌时先清掉上一首的歌词快照：桌面歌词窗口此刻收到的应该是「只有歌名」，
   // 而不是新歌名配旧歌词。新歌词由 loadLyric 解析后再次 force 广播。
   lrcLines = [];
@@ -5160,6 +5524,37 @@ document.addEventListener("click", (e) => {
 $("queueBtn").onclick = () => toggleQueuePanel();
 $("queueClose").onclick = closeQueue;
 $("queueScrim").onclick = closeQueue;
+// 队列全选 / 批量操作（对齐桌面端 PlayList 的 Ctrl+A 与多选操作）
+$("queueSelectAll").onclick = () => {
+  if (!playlist.length) return toast("播放队列是空的");
+  if (queueSelection.size === playlist.length) { clearQueueSelection(); applyQueueSelection(); return; }
+  queueSelection = new Set(playlist.map((_, i) => i));
+  applyQueueSelection();
+};
+$("queueBatchClear").onclick = () => { clearQueueSelection(); applyQueueSelection(); };
+$("queueBatchNext").onclick = () => {
+  const items = selectedQueueSongs();
+  if (!items.length) return;
+  // 已在队列里的歌再「下一首播放」会重复插入：先剔除同一首（按 favKey 比较）
+  const inQueue = new Set(playlist.map((s) => favKey(s)));
+  const fresh = items.filter((s) => !inQueue.has(favKey(s)));
+  if (!fresh.length) return toast("所选歌曲已在队列中");
+  addToQueue(fresh);
+  clearQueueSelection();
+  applyQueueSelection();
+};
+$("queueBatchRemove").onclick = () => {
+  const idx = [...queueSelection].filter((i) => i >= 0 && i < playlist.length).sort((a, b) => b - a);
+  if (!idx.length) return;
+  // 从后往前删，否则删前面的会让后面的索引整体前移，删错行
+  idx.forEach((i) => playlist.splice(i, 1));
+  window.__songs = playlist;
+  // 当前播放项被删掉时把索引指到相邻项，避免 currentIndex 指向错位
+  if (currentIndex >= playlist.length) currentIndex = playlist.length - 1;
+  clearQueueSelection();
+  renderQueue();
+  toast(`已移出 ${idx.length} 首`);
+};
 $("queueClear").onclick = () => {
   if (!playlist.length) return toast("播放队列已经是空的");
   audio.pause();
@@ -5172,6 +5567,7 @@ $("queueClear").onclick = () => {
   currentIndex = -1;
   currentSong = null;
   shuffleHistory = [];
+  clearQueueSelection();
   resetPlayerUI();
   renderQueue();
   toast("播放队列已清空");
@@ -5180,7 +5576,17 @@ $("queueList").onclick = (e) => {
   const rm = e.target.closest("[data-remove]");
   if (rm) { e.stopPropagation(); removeFromQueue(Number(rm.dataset.remove)); return; }
   const row = e.target.closest(".queue-row");
-  if (row) playIndex(Number(row.dataset.i));
+  if (!row) return;
+  const i = Number(row.dataset.i);
+  // 修饰键点击只改选中态，不切歌（对齐桌面端 MusicList 的 Ctrl/Shift 语义）
+  if (e.ctrlKey || e.metaKey || e.shiftKey) {
+    e.preventDefault();
+    updateQueueSelection(i, e);
+    return;
+  }
+  clearQueueSelection();
+  applyQueueSelection();
+  playIndex(i);
 };
 $("queueList").addEventListener("contextmenu", (e) => {
   const row = e.target.closest(".queue-row");
@@ -5192,16 +5598,34 @@ $("queueList").addEventListener("keydown", (e) => {
   if (e.key !== "Enter" && e.key !== " ") return;
   if (e.target.closest(".q-remove")) return; // 让按钮走原生 click
   const row = e.target.closest(".queue-row");
-  if (row) { e.preventDefault(); playIndex(Number(row.dataset.i)); }
+  if (!row) return;
+  const i = Number(row.dataset.i);
+  if (e.ctrlKey || e.metaKey || e.shiftKey) {
+    e.preventDefault();
+    updateQueueSelection(i, e);
+    return;
+  }
+  e.preventDefault();
+  playIndex(i);
 });
 
 // ── 右键菜单 / 歌曲详情：事件绑定 ───────────────────────────
 $("ctxMenu").addEventListener("click", (e) => {
   const item = e.target.closest(".ctx-item");
   if (!item) return;
+  const action = item.dataset.action;
+  // 父项（子菜单入口）要先处理：它不能走「点击即关闭菜单」的通用路径，
+  // 否则菜单会当场消失，键盘用户激活父项毫无反应。
+  if (action === "sheet-sub") {
+    const parent = item;
+    ctxShowSubMenu(parent, window.__ctxSheetItems || []);
+    parent.setAttribute("aria-expanded", "true");
+    const first = $("ctxSubMenu").querySelector(".ctx-item");
+    if (first) first.focus();
+    return;
+  }
   const song = ctxSong;
   const extra = ctxExtra;
-  const action = item.dataset.action;
   const batch = ctxSongs.slice();
   hideContextMenu();
   if (action.startsWith("batch:")) {
@@ -5241,9 +5665,78 @@ $("ctxMenu").addEventListener("keydown", (e) => {
   if (e.key === "ArrowDown") { e.preventDefault(); items[(idx + 1) % items.length].focus(); }
   else if (e.key === "ArrowUp") { e.preventDefault(); items[(idx - 1 + items.length) % items.length].focus(); }
   else if (e.key === "Escape") { e.preventDefault(); hideContextMenu(); }
+  else if (e.key === "ArrowRight") {
+    // 进入子菜单（对齐桌面端 subMenu 的键盘可达）
+    const el = document.activeElement;
+    if (el && el.classList.contains("ctx-item-parent")) {
+      e.preventDefault();
+      const sub = $("ctxSubMenu");
+      if (sub && sub.style.display !== "none") {
+        const first = sub.querySelector(".ctx-item");
+        if (first) first.focus();
+      }
+    }
+  } else if (e.key === "ArrowLeft") {
+    e.preventDefault();
+    ctxHideSubMenu();
+    const parent = $("ctxMenu").querySelector(".ctx-item-parent");
+    if (parent) parent.focus();
+  }
+});
+// 子菜单：父项悬停/聚焦展开
+$("ctxMenu").addEventListener("mouseover", (e) => {
+  const parent = e.target.closest && e.target.closest(".ctx-item-parent");
+  if (!parent) return;
+  const items = window.__ctxSheetItems || [];
+  ctxShowSubMenu(parent, items);
+  parent.setAttribute("aria-expanded", "true");
+});
+$("ctxMenu").addEventListener("mouseout", (e) => {
+  const parent = e.target.closest && e.target.closest(".ctx-item-parent");
+  if (!parent) return;
+  // 移到子菜单里不算离开
+  if (e.relatedTarget && e.relatedTarget.closest && e.relatedTarget.closest("#ctxSubMenu")) return;
+  ctxHideSubMenu();
+  parent.setAttribute("aria-expanded", "false");
+});
+$("ctxSubMenu").addEventListener("mouseover", (e) => {
+  const parent = $("ctxMenu").querySelector(".ctx-item-parent");
+  if (parent) parent.setAttribute("aria-expanded", "true");
+});
+$("ctxSubMenu").addEventListener("mouseout", (e) => {
+  if (e.relatedTarget && e.relatedTarget.closest && e.relatedTarget.closest("#ctxSubMenu")) return;
+  ctxHideSubMenu();
+  const parent = $("ctxMenu").querySelector(".ctx-item-parent");
+  if (parent) parent.setAttribute("aria-expanded", "false");
+});
+$("ctxSubMenu").addEventListener("click", (e) => {
+  const item = e.target.closest(".ctx-item");
+  if (!item) return;
+  const meta = (window.__ctxSheetItems || [])[Number(item.dataset.sub)];
+  if (!meta) return;
+  const song = ctxSong; // hideContextMenu 会清空 ctxSong，必须先取
+  hideContextMenu();
+  if (meta.openPicker) {
+    if (song) openAddToSheet(song);
+    return;
+  }
+  if (song) addSongsToSheet(meta.sheetId, [song]);
+});
+$("ctxSubMenu").addEventListener("keydown", (e) => {
+  const items = [...$("ctxSubMenu").querySelectorAll(".ctx-item")];
+  if (!items.length) return;
+  const idx = items.indexOf(document.activeElement);
+  if (e.key === "ArrowDown") { e.preventDefault(); items[(idx + 1) % items.length].focus(); }
+  else if (e.key === "ArrowUp") { e.preventDefault(); items[(idx - 1 + items.length) % items.length].focus(); }
+  else if (e.key === "Escape" || e.key === "ArrowLeft") {
+    e.preventDefault();
+    ctxHideSubMenu();
+    const parent = $("ctxMenu").querySelector(".ctx-item-parent");
+    if (parent) parent.focus();
+  }
 });
 document.addEventListener("click", (e) => {
-  if (e.target.closest && !e.target.closest("#ctxMenu")) hideContextMenu();
+  if (e.target.closest && !e.target.closest("#ctxMenu") && !e.target.closest("#ctxSubMenu")) hideContextMenu();
 });
 $("detailClose").onclick = closeSongDetail;
 $("detailBackdrop").onclick = (e) => { if (e.target === $("detailBackdrop")) closeSongDetail(); };
@@ -5631,6 +6124,9 @@ function syncVolumeIcon() {
   $("volume").title = title;
   const val = $("volumeValue");
   if (val) val.textContent = Math.round(v * 100) + "%";
+  // 气泡里的竖向滑块要跟主滑块同值，否则用户看到两处音量不一致
+  const br = $("volumeBubbleRange");
+  if (br && Math.abs(Number(br.value) - v) > 0.005) br.value = String(v);
 }
 /** 静音/取消静音：对齐桌面端 VolumeBtn 的点击行为（0 → 恢复上次音量 → 0） */
 let volumeBeforeMute = 0.8;
@@ -5646,15 +6142,33 @@ function toggleMute() {
   if (rememberVolume) saveJSON("mf_volume", audio.volume);
   syncVolumeIcon();
 }
+/** 统一设置音量的入口：主滑块与气泡滑块都走这里，保证持久化与图标同步 */
+function setVolume(v, { remember = true } = {}) {
+  const val = Math.min(1, Math.max(0, Number(v)));
+  if (!Number.isFinite(val)) return;
+  audio.volume = val;
+  $("volume").value = val;
+  // 拖动滑块恢复音量时，静音前音量也要跟着更新，否则下次点图标会跳回旧值
+  if (val > 0) volumeBeforeMute = val;
+  if (remember && rememberVolume) saveJSON("mf_volume", val);
+  syncVolumeIcon();
+}
 $("volumeIcon").onclick = toggleMute;
 $("volumeIcon").addEventListener("mouseenter", () => { $("volumeBubble").style.display = "flex"; });
 $("volumeWrap").addEventListener("mouseleave", () => { $("volumeBubble").style.display = "none"; });
+// 气泡内的竖向滑块：调音量而不是静音（桌面端气泡内 stopPropagation，不冒泡到图标）
+const bubbleRange = $("volumeBubbleRange");
+if (bubbleRange) {
+  bubbleRange.oninput = (e) => {
+    e.stopPropagation();
+    setVolume(parseFloat(e.target.value));
+  };
+  bubbleRange.onclick = (e) => e.stopPropagation();
+}
+// 点气泡本体（不是滑块）不应触发图标静音
+$("volumeBubble").onclick = (e) => e.stopPropagation();
 $("volume").oninput = (e) => {
-  audio.volume = parseFloat(e.target.value);
-  // 拖动滑块恢复音量时，静音前音量也要跟着更新，否则下次点图标会跳回旧值
-  if (audio.volume > 0) volumeBeforeMute = audio.volume;
-  if (rememberVolume) saveJSON("mf_volume", audio.volume);
-  syncVolumeIcon();
+  setVolume(parseFloat(e.target.value));
 };
 // 「记住音量」开关：关闭后每次刷新都回到默认 80%。
 // 用独立键而不是删掉 mf_volume —— 删掉会让"重新打开时恢复"这个行为无法还原。
@@ -5667,8 +6181,10 @@ $("volume").value = audio.volume;
 syncVolumeIcon();
 syncPlayBtn();
 updateFavBtn(); // 初始化收藏态：未选歌时禁用并给出可读标签
-// 应用持久化的歌词字号（必须在顶层：面板打开前就要有正确的字号）
+// 应用持久化的歌词字号与配色（必须在顶层：面板打开前就要有正确的样式）
 $("lyricPanel").style.setProperty("--lyric-font", lyricFontSize + "px");
+$("lyricPanel").style.setProperty("--lyric-color", lyricColor);
+$("lyricPanel").style.setProperty("--lyric-stroke", lyricStroke);
 // 音质是 select 的 value：坏持久化值会让 value 变成空串，之后所有 /api/url 都收到空音质。
 // 按实际 option 列表校验，既不硬编码也不依赖 QUALITY_LABELS 的声明顺序。
 (() => {
@@ -5896,6 +6412,7 @@ function parseLyric(text) {
   lyricFollow = true; // 换歌后恢复跟随，并收起上一首歌的「回到当前歌词」按钮
   const locate = $("lyricLocate");
   if (locate && locate.style) locate.style.display = "none";
+  syncLyricFollowBtn();
   // 一行可能有多个时间戳（副歌重复写法：[00:10.00][00:30.00]同样的词），
   // 每个时间戳都要生成一行；正文取最后一个时间戳之后的内容。
   const lineRegex = /((?:\[\d{1,3}:\d{1,2}(?:\.\d+)?\])+)(.*)/g;
@@ -5956,15 +6473,31 @@ function pauseLyricFollow() {
   lyricFollow = false;
   const btn = $("lyricLocate");
   if (btn && btn.style) btn.style.display = "block";
+  syncLyricFollowBtn();
 }
 function resumeLyricFollow() {
   lyricFollow = true;
   const btn = $("lyricLocate");
   if (btn && btn.style) btn.style.display = "none";
+  syncLyricFollowBtn();
   const panel = $("lyricPanel");
   if (!panel || !panel.classList.contains("open") || lastLyric < 0) return;
   const el = document.querySelector(`.lyric-line[data-i="${lastLyric}"]`);
   if (el) el.scrollIntoView({ behavior: "smooth", block: "center" });
+}
+/**
+ * 跟随开关的可见状态：对齐桌面端歌词面板的显式跟随控制。
+ * 之前跟随状态只体现在「回到当前歌词」按钮出不出现 —— 用户看不到自己处于
+ * 暂停跟随态，只能靠猜。按钮把当前状态说清楚：开启=⇣，暂停=⇡ 且高亮。
+ */
+function syncLyricFollowBtn() {
+  const btn = $("lyricFollowBtn");
+  if (!btn) return;
+  btn.textContent = lyricFollow ? "⇣" : "⇡";
+  btn.setAttribute("aria-pressed", String(lyricFollow));
+  btn.setAttribute("aria-label", lyricFollow ? "自动跟随播放位置（已开启）" : "自动跟随播放位置（已暂停）");
+  btn.title = lyricFollow ? "自动跟随播放位置（点击暂停）" : "已暂停跟随（点击恢复）";
+  btn.classList.toggle("off", !lyricFollow);
 }
 // wheel 覆盖桌面，touchmove 覆盖手机，pointerdown 覆盖键盘/触摸点击滚动条。
 // 只监听输入事件而不是 scroll：程序自身的 scrollIntoView 也会触发 scroll，
@@ -5977,6 +6510,13 @@ function resumeLyricFollow() {
   );
   const btn = $("lyricLocate");
   if (btn) btn.onclick = resumeLyricFollow;
+  // 显式跟随开关：点一下在「跟随」与「暂停」之间切换
+  const followBtn = $("lyricFollowBtn");
+  if (followBtn) followBtn.onclick = () => {
+    if (lyricFollow) pauseLyricFollow();
+    else resumeLyricFollow();
+  };
+  syncLyricFollowBtn();
 })();
 // 歌词面板的开关统一走这两个函数，保证「面板状态」与「遮罩状态」永远同步。
 // 之前只切面板的 .open 类，遮罩（.lyric-scrim）无从得知面板开没开。
@@ -6010,19 +6550,68 @@ $("lyricBtn").onclick = toggleLyric;
 $("lyricClose").onclick = () => closeLyric(true);
 
 /**
- * 应用歌词字号。
+ * 应用歌词字号与配色。
  * 用 CSS 变量下发，不重渲染歌词 DOM —— 重渲染会丢掉滚动位置和高亮状态。
  */
 function applyLyricFont() {
   const panel = $("lyricPanel");
-  if (panel) panel.style.setProperty("--lyric-font", lyricFontSize + "px");
+  if (panel) {
+    panel.style.setProperty("--lyric-font", lyricFontSize + "px");
+    panel.style.setProperty("--lyric-color", lyricColor);
+    panel.style.setProperty("--lyric-stroke", lyricStroke);
+  }
   saveJSON("mf_lyric_font", lyricFontSize);
+  saveJSON(LYRIC_COLOR_KEY, lyricColor);
+  saveJSON(LYRIC_STROKE_KEY, lyricStroke);
+  // 字号输入框（面板与设置页各一个）都要回填当前值
+  ["lyricSizeInput", "setLyricSizeInput"].forEach((id) => {
+    const el = $(id);
+    if (el && String(el.value) !== String(lyricFontSize)) el.value = String(lyricFontSize);
+  });
+  // 桌面歌词窗是独立窗口，不共享主窗 CSS 变量 —— 通过 config 消息把配色推过去
+  syncLyricWindowStyle();
   // 字号变了，当前高亮行可能已经滚出视野 —— 重新定位一次
   if (lastLyric >= 0 && panel && panel.classList.contains("open")) {
     const el = document.querySelector(`.lyric-line[data-i="${lastLyric}"]`);
     if (el) el.scrollIntoView({ behavior: "smooth", block: "center" });
   }
   announce(`歌词字号 ${lyricFontSize}px`);
+}
+/** 把主窗的歌词字号/配色推给桌面歌词窗（它有自己的一套配置存储） */
+function syncLyricWindowStyle() {
+  if (!dlChannel) return;
+  let cfg = loadJSON("mf_dl_config", {});
+  if (!cfg || typeof cfg !== "object" || Array.isArray(cfg)) cfg = {};
+  cfg = { ...cfg, color: lyricColor, stroke: lyricStroke };
+  saveJSON("mf_dl_config", cfg);
+  try { dlChannel.postMessage({ type: "config", from: MINI_TAB_ID, cfg }); } catch { /* 窗口已关 */ }
+}
+/**
+ * 桌面歌词锁定状态：对齐桌面端 lyric.lockLyric。
+ * 锁定后歌词窗隐藏控制条（鼠标移入 1 秒才唤出），避免用户误点走歌词。
+ * 状态存在 mf_dl_config.locked —— 桌面歌词窗自己也用这个键。
+ */
+function desktopLyricLocked() {
+  const cfg = loadJSON("mf_dl_config", {});
+  return !!(cfg && typeof cfg === "object" && !Array.isArray(cfg) && cfg.locked === true);
+}
+/** 设置锁定状态并推给歌词窗 */
+function setDesktopLyricLocked(v) {
+  let cfg = loadJSON("mf_dl_config", {});
+  if (!cfg || typeof cfg !== "object" || Array.isArray(cfg)) cfg = {};
+  cfg = { ...cfg, locked: !!v };
+  saveJSON("mf_dl_config", cfg);
+  if (dlChannel) {
+    try { dlChannel.postMessage({ type: "config", from: MINI_TAB_ID, cfg }); } catch { /* 窗口已关 */ }
+  }
+}
+/** 设置歌词颜色 / 描边色 */
+function setLyricColor(kind, value) {
+  const v = normHexColor(value, null);
+  if (!v) return toast("颜色格式不正确", "error");
+  if (kind === "stroke") lyricStroke = v;
+  else lyricColor = v;
+  applyLyricFont();
 }
 function changeLyricFont(delta) {
   const next = Math.min(LYRIC_FONT_MAX, Math.max(LYRIC_FONT_MIN, lyricFontSize + delta));
@@ -6034,10 +6623,38 @@ function changeLyricFont(delta) {
   lyricFontSize = next;
   applyLyricFont();
 }
+/**
+ * 直接设定歌词字号（对齐桌面端 Lyric 面板的数字输入框）。
+ * 越界值夹到合法区间；非数字回落当前值 —— 输入框允许临时留空，
+ * 空值提交不能把字号变成 NaN（NaN 写进 CSS 会让整条声明失效）。
+ */
+function setLyricFontSize(n) {
+  const num = Math.round(Number(n));
+  if (!Number.isFinite(num)) {
+    toast("字号必须是数字", "error");
+    return false;
+  }
+  const next = Math.min(LYRIC_FONT_MAX, Math.max(LYRIC_FONT_MIN, num));
+  if (next === lyricFontSize) return true;
+  lyricFontSize = next;
+  applyLyricFont();
+  return true;
+}
 const lyricBigger = $("lyricBigger");
 if (lyricBigger) lyricBigger.onclick = () => changeLyricFont(1);
 const lyricSmaller = $("lyricSmaller");
 if (lyricSmaller) lyricSmaller.onclick = () => changeLyricFont(-1);
+// 歌词面板里的数字输入（对齐桌面端 Lyric 面板的 font-size number input）
+const lyricSizeInput = $("lyricSizeInput");
+if (lyricSizeInput) {
+  lyricSizeInput.value = String(lyricFontSize);
+  lyricSizeInput.onchange = (e) => {
+    const n = Math.round(Number(e.target.value));
+    if (!Number.isFinite(n)) { e.target.value = String(lyricFontSize); return; }
+    setLyricFontSize(n);
+    e.target.value = String(lyricFontSize); // 越界时回填夹紧后的值
+  };
+}
 // 复制歌词：navigator.clipboard 在非 HTTPS 环境不可用（本地 http 访问时），
 // 降级到 execCommand 老方案，否则按钮在本地开发环境里完全没反应。
 const lyricCopy = $("lyricCopy");
@@ -6095,6 +6712,12 @@ document.addEventListener("keydown", (e) => {
   if (typing) return;
   // 弹窗打开时不能响应播放/切歌快捷键：否则空格会触发弹窗背后开始/停止播放
   if ($("modal") && $("modal").style.display !== "none") return;
+  // 右键菜单打开时方向键属于菜单（↑↓ 移动、→ 进子菜单、← 返回），
+  // 不能被「上一首/下一首」抢走 —— 否则在菜单里按 → 会直接跳歌。
+  const ctxOpen = $("ctxMenu") && $("ctxMenu").style.display !== "none";
+  if (ctxOpen) return;
+  // 歌词面板打开时方向键属于歌词滚动（用户手动翻词），不能被切歌快捷键抢走
+  if ($("lyricPanel") && $("lyricPanel").classList.contains("open")) return;
   // 焦点在按钮上时，空格/回车属于这个按钮（HTML 原生行为），不能抢来当播放快捷键。
   // 之前只判断了 INPUT/TEXTAREA/SELECT，按钮被漏掉：实测在「搜索」按钮上按空格，
   // 触发的却是播放/暂停，搜索按钮自己完全没反应。

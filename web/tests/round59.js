@@ -30,6 +30,16 @@ const URL = process.env.MF_URL || 'http://127.0.0.1:8080/';
     // 2. 弹窗焦点与 Esc
     await cdp.evaluate(`document.querySelector('.nav-item[data-view="settings"]').click()`);
     await waitFor(cdp, `!!document.querySelector('#clearFavBtn')`, 8000);
+    // 「清空收藏」在没有收藏时只弹 toast、不开模态框 —— 先造一条收藏再点
+    await cdp.evaluate(`(() => {
+      localStorage.setItem('mf_favorites', JSON.stringify([
+        { platform:'test', id:'fav1', title:'焦点收藏', artist:'甲' }
+      ]));
+    })()`);
+    await cdp.navigate(URL); await cdp.waitReady(500);
+    await waitFor(cdp, `document.querySelectorAll('#sourceList .source-item').length > 0`, 12000);
+    await cdp.evaluate(`document.querySelector('.nav-item[data-view="settings"]').click()`);
+    await waitFor(cdp, `!!document.querySelector('#clearFavBtn')`, 8000);
     await cdp.evaluate(`document.querySelector('#clearFavBtn').click()`);
     await sleep(250);
     ck.ok(await cdp.evaluate(`document.activeElement.tagName === 'BUTTON' && document.querySelector('#modal').contains(document.activeElement)`), '弹窗打开后焦点进入弹窗');

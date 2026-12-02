@@ -155,7 +155,8 @@ async function press(cdp, name, opts = {}) {
     ck.ok(s0 !== s1, '音源项空格切换开关', `${s0} -> ${s1}`);
     ck.ok(await cdp.evaluate(`document.querySelector('#playBtn').getAttribute('aria-label')`) === g0, '音源项空格不误触播放');
 
-    const real = errs.filter((e) => !/favicon|net::ERR|502|该歌曲暂无音源/i.test(e));
+    // 429 是服务端限流的业务响应（密集回归时会触发），与 502 同类，不是前端 bug
+    const real = errs.filter((e) => !/favicon|net::ERR|502|429|该歌曲暂无音源/i.test(e));
     ck.ok(real.length === 0, '无真实 console 错误', real.slice(0,3).join(' | '));
     ck.report();
   } finally {

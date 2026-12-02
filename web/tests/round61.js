@@ -41,7 +41,8 @@ const URL = process.env.MF_URL || 'http://127.0.0.1:8080/';
     const mi = JSON.parse(m);
     ck.ok(mi.shown, '右键菜单打开');
     ck.ok(mi.head && mi.title.length > 0 && mi.sub.length > 0, '菜单头显示歌曲/歌手信息', m);
-    for (const a of ['next','sheet','fav','detail','search','copy','download']) {
+    // 「添加到歌单」现在是子菜单父项（sheet-sub），子项在 #ctxSubMenu 里
+    for (const a of ['next','sheet-sub','fav','detail','search','copy','download']) {
       ck.ok(mi.acts.includes(a), `菜单含 ${a} 项`, m);
     }
     ck.ok(mi.focus === mi.acts[0], '打开时焦点落在第一项', m);
@@ -79,7 +80,15 @@ const URL = process.env.MF_URL || 'http://127.0.0.1:8080/';
     ck.ok(await cdp.evaluate(`document.querySelector('#ctxMenu .ctx-item[data-action="fav"]').textContent.includes('取消收藏')`), '再次右键显示「取消收藏」');
 
     // 5. 添加到歌单：picker 打开且能新建
-    await cdp.evaluate(`document.querySelector('#ctxMenu .ctx-item[data-action="sheet"]').click()`);
+    await cdp.evaluate(`(() => {
+      const p=document.querySelector('#ctxMenu .ctx-item-parent');
+      p.dispatchEvent(new MouseEvent('mouseover',{bubbles:true}));
+    })()`);
+    await sleep(250);
+    await cdp.evaluate(`(() => {
+      const items=[...document.querySelectorAll('#ctxSubMenu .ctx-item')];
+      const t=items.find(x=>/新建歌单/.test(x.textContent)); if(t) t.click();
+    })()`);
     await sleep(200);
     ck.ok(await cdp.evaluate(`getComputedStyle(document.querySelector('#sheetPicker')).display !== 'none'`), '添加到歌单弹窗打开');
     await cdp.evaluate(`(() => { document.querySelector('#pickerNewName').value='右键测试歌单'; document.querySelector('#pickerCreate').click(); })()`);
@@ -138,7 +147,8 @@ const URL = process.env.MF_URL || 'http://127.0.0.1:8080/';
     await sleep(100);
     ck.ok(await cdp.evaluate(`getComputedStyle(document.querySelector('#ctxMenu')).display === 'none'`), '点击外部关闭菜单');
 
-    const real = errs.filter((e) => !/favicon|net::ERR|502|该歌曲暂无音源/i.test(e));
+    // 429 是服务端限流的业务响应（密集回归会触发），与 502 同类，不是前端 bug
+    const real = errs.filter((e) => !/favicon|net::ERR|502|429|该歌曲暂无音源/i.test(e));
     ck.ok(real.length === 0, '无真实 console 错误', real.slice(0,3).join(' | '));
     ck.report();
   } finally {

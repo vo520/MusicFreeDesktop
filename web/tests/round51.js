@@ -84,6 +84,16 @@ const APP = fs.readFileSync(path.join(__dirname, '../public/app.js'), 'utf8');
     ck.ok(await cdp.evaluate(`document.querySelector('#themeSeg button[data-theme="light"]').getAttribute('aria-pressed') === 'true'`), '刷新后主题保持');
 
     // 8. 清空数据必须有确认框（防误触）
+    // 先造一条收藏：没有收藏时「清空收藏」只弹 toast、不开确认框（是产品设计）
+    await cdp.evaluate(`(() => {
+      localStorage.setItem('mf_favorites', JSON.stringify([
+        { platform:'test', id:'cf1', title:'待清空收藏', artist:'甲' }
+      ]));
+    })()`);
+    await cdp.navigate(URL); await cdp.waitReady(500);
+    await waitFor(cdp, `document.querySelectorAll('#sourceList .source-item').length > 0`, 12000);
+    await cdp.evaluate(`document.querySelector('.nav-item[data-view="settings"]').click()`);
+    await waitFor(cdp, `!!document.querySelector('#clearFavBtn')`, 8000);
     await cdp.evaluate(`document.querySelector('#clearFavBtn').click()`);
     await sleep(250);
     ck.ok(await cdp.evaluate(`getComputedStyle(document.querySelector('#modal')).display !== 'none' && document.querySelector('#modalMsg').textContent.length > 0`), '清空收藏有确认弹窗');
@@ -102,9 +112,9 @@ const APP = fs.readFileSync(path.join(__dirname, '../public/app.js'), 'utf8');
     await cdp.evaluate(`(() => { const s=document.querySelector('#setHistoryMax'); s.value='15'; s.dispatchEvent(new Event('change',{bubbles:true})); })()`);
     await sleep(250);
     ck.ok((await cdp.evaluate(`JSON.parse(localStorage.getItem('mf_history_max')||'null')`)) === 15, '搜索历史上限写入持久化');
-    const hideBtns = await cdp.evaluate(`['#setHide_duration','#setHide_platform'].map(s=>!!document.querySelector(s)).join(',')`);
-    ck.ok(hideBtns === 'true,true', '时长/音源列隐藏开关齐全', hideBtns);
-    await cdp.evaluate(`document.querySelector('#setHide_duration').click()`);
+    const hideBtns = await cdp.evaluate(`[...document.querySelectorAll('#setHiddenCols .col-chip')].map(c=>c.dataset.col).join(',')`);
+    ck.ok(hideBtns === 'duration,platform', '时长/音源列隐藏多选组齐全', hideBtns);
+    await cdp.evaluate(`document.querySelector('#setHiddenCols .col-chip[data-col="duration"]').click()`);
     await sleep(250);
     ck.ok((await cdp.evaluate(`JSON.parse(localStorage.getItem('mf_hidden_cols')||'[]')`)).includes('duration'), '隐藏列写入持久化');
 
