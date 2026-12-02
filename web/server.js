@@ -152,6 +152,18 @@ function loadPlugin(code, filePath) {
   }
 }
 
+// 实测失效的插件黑名单：搜索被上游拒绝、或能搜到但 100% 播不出来。
+// 保留插件文件不动，只是不加载 —— 想恢复直接从这里删掉即可。
+// 禁用它们是为了避免搜索结果里出现"有歌但点开就失败"的假源。
+const DISABLED_PLUGINS = new Set([
+  "bilibili",      // 搜索接口 HTTP 400（B 站 wbi 签名失效），有 Z·哔哩哔哩 替代
+  "Z·酷狗",        // 能搜到但取链 100% 失败
+  "Z·QQ音乐",      // 同上
+  "音悦台",        // 网络连接失败
+  "Audiomack",     // 请求超时
+  "歌曲宝",        // 需要授权
+  "Navidrome",     // 需用户自建服务，空响应
+]);
 let plugins = [];
 function loadAllPlugins() {
   plugins = [];
@@ -162,7 +174,12 @@ function loadAllPlugins() {
     try {
       const code = fs.readFileSync(filePath, "utf8");
       const plugin = loadPlugin(code, filePath);
-      if (plugin) plugins.push(plugin);
+      if (!plugin) continue;
+      if (DISABLED_PLUGINS.has(plugin.name)) {
+        console.warn(`[plugins] 已禁用实测失效的插件: ${plugin.name} (${name})`);
+        continue;
+      }
+      plugins.push(plugin);
     } catch (e) {
       console.error("读取插件失败:", name, e.message);
     }
@@ -349,6 +366,17 @@ let bgRefreshActive = 0;
 // 一个 [null] 会让 .map(item => item.id) 抛错，把同批所有正常结果一起毁掉
 // （搜索里是整个音源被标记不可用，推荐歌单里是整个请求 502）。
 const safeItems = (arr) => (Array.isArray(arr) ? arr : []).filter((x) => x && typeof x === "object");
+// 归一化时必须保留插件私有字段：bilibili 的 cid/bvid、部分源的 aid 等，
+// 播放时插件要靠它们定位资源；只留通用字段会让 getMediaSource 直接崩。
+// 过滤危险键，避免上游 JSON 里的 __proto__ 污染原型。
+function keepPluginFields(item, normalized) {
+  const extra = {};
+  for (const [k, v] of Object.entries(item || {})) {
+    if (k === "__proto__" || k === "constructor" || k === "prototype") continue;
+    extra[k] = v;
+  }
+  return { ...extra, ...normalized };
+}
 const LIST_TTL = {
   "/api/plugins": 30 * 60 * 1000,
   "/api/search": 10 * 60 * 1000,
@@ -576,7 +604,7 @@ app.get("/api/search", cachedList(LIST_TTL["/api/search"]), async (req, res) => 
         return {
           platform: p.name,
           isEnd: r?.isEnd ?? true,
-          data: data.map((item) => ({
+          data: data.map((item) => keepPluginFields(item, {
             id: item.id,
             platform: p.name,
             title: item.title || item.name || "未知",
@@ -1100,7 +1128,7 @@ app.get("/api/toplist", cachedList(LIST_TTL["/api/toplist"]), async (req, res) =
     // extractSongs 已统一处理 musicList/data/list 三种字段；safeItems 再挡住 null 元素
     const data = safeItems(extractSongs(r));
     res.json({
-      data: data.map((item) => ({
+      data: data.map((item) => keepPluginFields(item, {
         id: item.id,
         platform,
         title: item.title || item.name || "未知",
@@ -1270,7 +1298,7 @@ app.get("/api/sheet", cachedList(LIST_TTL["/api/sheet"]), async (req, res) => {
     // extractSongs 已统一处理 musicList/data/list 三种字段；safeItems 再挡住 null 元素
     const data = safeItems(extractSongs(r));
     res.json({
-      data: data.map((item) => ({
+      data: data.map((item) => keepPluginFields(item, {
         id: item.id,
         platform: ownerPlatform,
         title: item.title || item.name || "未知",
@@ -1287,7 +1315,7 @@ app.get("/api/sheet", cachedList(LIST_TTL["/api/sheet"]), async (req, res) => {
 });
 
 /** 最新歌曲：聚合各音源的"新歌/最新/飙升"榜单 */
-const normalizeSong = (item, platform) => ({
+const normalizeSong = (item, platform) => keepPluginFields(item, {
   id: item.id,
   platform,
   title: item.title || item.name || "未知",
