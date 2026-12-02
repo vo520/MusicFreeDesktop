@@ -1,0 +1,147 @@
+/**
+ * 桌面歌词窗口。
+ *
+ * 浏览器没有 Electron 的透明置顶无边框窗口，这里用 popup + 透明 body 逼近：
+ * 控制条默认隐藏、hover 唤回、锁定后延迟 1 秒唤回，字体/字号/颜色/描边可配。
+ * 与主窗口通过 BroadcastChannel 同步：主窗口广播歌曲/歌词/进度/播放态，
+ * 本窗口只发控制命令（上一首/播放/下一首）与关闭通知。
+ */
+(function () {
+  "use strict";
+  const CHANNEL = "musicfree-desktop-lyric";
+  const CFG_KEY = "mf_dl_config";
+  const $ = (id) => document.getElementById(id);
+  const channel = "BroadcastChannel" in window ? new BroadcastChannel(CHANNEL) : null;
+
+  const DEFAULT_CFG = {
+    size: 48, font: "", color: "#ffffff", stroke: "#000000", strokeWidth: 3, locked: false,
+  };
+  function loadCfg() {
+    try { return Object.assign({}, DEFAULT_CFG, JSON.parse(localStorage.getItem(CFG_KEY) || "{}")); }
+    catch { return Object.assign({}, DEFAULT_CFG); }
+  }
+  let cfg = loadCfg();
+  let state = { title: "", artist: "", lines: [], active: -1, playing: false };
+  let renderKey = "";
+
+  function saveCfg() {
+    try { localStorage.setItem(CFG_KEY, JSON.stringify(cfg)); } catch { /* 隐私模式忽略 */ }
+  }
+  function send(msg) { if (channel) channel.postMessage(msg); }
+
+  function applyCfg() {
+    const root = document.documentElement;
+    root.style.setProperty("--dl-size", cfg.size + "px");
+    root.style.setProperty("--dl-font", cfg.font || "inherit");
+    root.style.setProperty("--dl-color", cfg.color);
+    root.style.setProperty("--dl-stroke", cfg.stroke);
+    root.style.setProperty("--dl-sw", cfg.strokeWidth + "px");
+    $("dlWrap").classList.toggle("locked", !!cfg.locked);
+    $("dlLock").textContent = cfg.locked ? "🔒" : "🔓";
+    $("dlSize").value = cfg.size;
+    $("dlSizeVal").textContent = cfg.size;
+    $("dlFont").value = cfg.font;
+    $("dlColor").value = cfg.color;
+    $("dlStroke").value = cfg.stroke;
+    $("dlStrokeWidth").value = cfg.strokeWidth;
+    $("dlStrokeVal").textContent = cfg.strokeWidth;
+  }
+
+  function render() {
+    const key = [state.title, state.artist, state.active, state.playing, (state.lines || []).length].join("|");
+    if (key === renderKey) return; // 进度每 250ms 广播一次，无变化就别重设文本（会闪烁）
+    renderKey = key;
+    const lines = state.lines || [];
+    const i = state.active;
+    const current = i >= 0 && lines[i] ? lines[i].content : "";
+    $("dlCurrent").textContent = current || (
+      state.title ? state.title + (state.artist ? " - " + state.artist : "") : "♪"
+    );
+    $("dlPrevLine").textContent = i > 0 && lines[i - 1] ? lines[i - 1].content : "";
+    $("dlNextLine").textContent = i >= 0 && lines[i + 1] ? lines[i + 1].content : "";
+    $("dlPlay").textContent = state.playing ? "⏸" : "▶";
+    document.title = state.title ? "桌面歌词 · " + state.title : "桌面歌词";
+  }
+
+  if (channel) {
+    channel.onmessage = (e) => {
+      const msg = e.data;
+      if (!msg || typeof msg !== "object") return;
+      if (msg.type === "state") {
+        state = {
+          title: msg.title || "", artist: msg.artist || "",
+          lines: Array.isArray(msg.lines) ? msg.lines : [],
+          active: Number.isFinite(msg.active) ? msg.active : -1,
+          playing: !!msg.playing,
+        };
+        render();
+      } else if (msg.type === "bye") {
+        // 主窗口关闭/退出桌面歌词模式时，本窗口自行关闭
+        try { window.close(); } catch { /* 浏览器可能拒绝脚本关闭非脚本打开的窗口 */ }
+      }
+    };
+  } else {
+    $("dlCurrent").textContent = "当前浏览器不支持跨窗口歌词同步";
+  }
+
+  // 控制命令
+  $("dlPrev").onclick = () => send({ type: "command", action: "prev" });
+  $("dlPlay").onclick = () => send({ type: "command", action: "toggle" });
+  $("dlNext").onclick = () => send({ type: "command", action: "next" });
+  $("dlClose").onclick = () => { send({ type: "command", action: "close" }); try { window.close(); } catch {} };
+
+  $("dlSetting").onclick = () => {
+    const box = $("dlSettings");
+    box.style.display = box.style.display === "none" ? "flex" : "none";
+  };
+  $("dlLock").onclick = () => {
+    cfg.locked = !cfg.locked;
+    saveCfg();
+    applyCfg();
+    if (cfg.locked) $("dlSettings").style.display = "none";
+    send({ type: "config", cfg });
+  };
+
+  function bindConfig(id, key, parse) {
+    const el = $(id);
+    if (!el) return;
+    el.oninput = () => {
+      cfg[key] = parse ? parse(el.value) : el.value;
+      saveCfg();
+      applyCfg();
+      send({ type: "config", cfg });
+    };
+  }
+  bindConfig("dlSize", "size", Number);
+  bindConfig("dlFont", "font");
+  bindConfig("dlColor", "color");
+  bindConfig("dlStroke", "stroke");
+  bindConfig("dlStrokeWidth", "strokeWidth", Number);
+
+  // 右下角把手：拖动调整窗口大小（popup 允许 resizeTo，被浏览器拒绝时静默降级）
+  (() => {
+    const handle = $("dlResize");
+    let drag = null;
+    handle.addEventListener("pointerdown", (e) => {
+      drag = { x: e.clientX, y: e.clientY, w: window.outerWidth, h: window.outerHeight };
+      handle.setPointerCapture(e.pointerId);
+      e.preventDefault();
+    });
+    handle.addEventListener("pointermove", (e) => {
+      if (!drag) return;
+      try {
+        window.resizeTo(
+          Math.max(420, drag.w + e.clientX - drag.x),
+          Math.max(120, drag.h + e.clientY - drag.y),
+        );
+      } catch { /* Safari 等浏览器不允许脚本改窗口尺寸 */ }
+    });
+    handle.addEventListener("pointerup", () => { drag = null; });
+  })();
+
+  window.addEventListener("beforeunload", () => send({ type: "bye" }));
+  // 打开瞬间主动打招呼，主窗口收到后立刻推一次当前状态（避免等到下一次进度广播）
+  send({ type: "hello" });
+  applyCfg();
+  render();
+})();

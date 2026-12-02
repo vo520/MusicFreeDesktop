@@ -1,0 +1,59 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>桌面歌词</title>
+<link rel="stylesheet" href="/api/static/lyriccss">
+</head>
+<body>
+<div class="dl-wrap" id="dlWrap">
+  <div class="dl-toolbar" id="dlToolbar">
+    <button class="dl-btn" id="dlPrev" title="上一首" aria-label="上一首">⏮</button>
+    <button class="dl-btn dl-play" id="dlPlay" title="播放/暂停" aria-label="播放/暂停">▶</button>
+    <button class="dl-btn" id="dlNext" title="下一首" aria-label="下一首">⏭</button>
+    <span class="dl-sep"></span>
+    <button class="dl-btn" id="dlSetting" title="歌词设置" aria-label="歌词设置">⚙</button>
+    <button class="dl-btn" id="dlLock" title="锁定歌词（隐藏控制条）" aria-label="锁定歌词">🔓</button>
+    <button class="dl-btn" id="dlClose" title="关闭桌面歌词" aria-label="关闭桌面歌词">✕</button>
+  </div>
+
+  <div class="dl-settings" id="dlSettings" style="display:none">
+    <label class="dl-field">
+      <span>字号 <b id="dlSizeVal">48</b>px</span>
+      <input type="range" id="dlSize" min="16" max="80" step="2" value="48">
+    </label>
+    <label class="dl-field">
+      <span>字体</span>
+      <select id="dlFont">
+        <option value="">系统默认</option>
+        <option value="PingFang SC, -apple-system, sans-serif">苹方</option>
+        <option value="Microsoft YaHei, sans-serif">微软雅黑</option>
+        <option value="Songti SC, serif">宋体</option>
+        <option value="KaiTi, serif">楷体</option>
+        <option value="Arial, sans-serif">Arial</option>
+      </select>
+    </label>
+    <label class="dl-field dl-inline">
+      <span>文字颜色</span><input type="color" id="dlColor" value="#ffffff">
+    </label>
+    <label class="dl-field dl-inline">
+      <span>描边颜色</span><input type="color" id="dlStroke" value="#000000">
+    </label>
+    <label class="dl-field dl-inline">
+      <span>描边宽度 <b id="dlStrokeVal">3</b>px</span>
+      <input type="range" id="dlStrokeWidth" min="0" max="8" step="1" value="3">
+    </label>
+    <div class="dl-hint">拖动窗口边缘可调整大小；锁定后控制条自动隐藏，移入鼠标 1 秒可唤回。</div>
+  </div>
+
+  <div class="dl-stage" id="dlStage">
+    <div class="dl-line dl-prev" id="dlPrevLine"></div>
+    <div class="dl-line dl-current" id="dlCurrent">♪</div>
+    <div class="dl-line dl-next" id="dlNextLine"></div>
+  </div>
+  <div class="dl-resize" id="dlResize" title="拖动调整宽度"></div>
+</div>
+<script src="/api/static/lyricjs"></script>
+</body>
+</html>

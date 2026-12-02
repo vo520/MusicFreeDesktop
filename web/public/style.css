@@ -1430,3 +1430,61 @@ body { background: linear-gradient(180deg, #fdfdfd 0%, #f7f7f9 100%); }
   :root:not([data-theme="light"])[data-accent="rose"] { --primary-soft: #432136; }
   :root:not([data-theme="light"])[data-accent="purple"] { --primary-soft: #2b2450; }
 }
+
+/* ── 表格视图（对齐桌面端 MusicList 的 6 列可排序表头）──────────── */
+/* 卡片模式下这些单元格不显示，只有 .table-mode 才展开成表格列。 */
+.cell-artist, .cell-album, .cell-platform { display: none; }
+
+.song-table-head {
+  display: grid; align-items: center; gap: 10px;
+  grid-template-columns: 30px 34px minmax(120px, 1.6fr) minmax(80px, 1fr) minmax(80px, 1fr) 62px 84px 30px 28px;
+  padding: 7px 12px; margin-bottom: 2px;
+  border-bottom: 1px solid var(--border);
+  color: var(--muted-strong); font-size: 11px; font-weight: 600;
+  position: sticky; top: 68px; z-index: 2; background: var(--bg);
+}
+.song-table-head .th {
+  border: none; background: transparent; color: inherit; font: inherit;
+  text-align: left; padding: 3px 2px; cursor: pointer; border-radius: 4px;
+  display: inline-flex; align-items: center; gap: 4px; min-height: 22px;
+}
+.song-table-head .th:hover { color: var(--primary); background: var(--hover); }
+.song-table-head .th:focus-visible { outline: 2px solid var(--primary); outline-offset: 1px; }
+.song-table-head .th i { font-style: normal; opacity: .45; font-size: 10px; }
+.song-table-head .th[data-state="asc"], .song-table-head .th[data-state="desc"] { color: var(--primary); }
+.song-table-head .th[data-state="asc"] i, .song-table-head .th[data-state="desc"] i { opacity: 1; }
+.song-table-head .th-actions { text-align: center; }
+
+.song-list.table-mode { gap: 0; }
+.song-list.table-mode .song-row {
+  display: grid; align-items: center; gap: 10px;
+  grid-template-columns: 30px 34px minmax(120px, 1.6fr) minmax(80px, 1fr) minmax(80px, 1fr) 62px 84px 30px 28px;
+  padding: 7px 12px; border-radius: 6px;
+}
+.song-list.table-mode .song-row:hover { transform: none; border-radius: 6px; }
+.song-list.table-mode .song-index { width: auto; }
+.song-list.table-mode .song-art { width: 30px; height: 30px; border-radius: 4px; }
+.song-list.table-mode .song-main { display: block; }
+/* 表格里标题/歌手/专辑各占一列，歌名下方那行合并信息要藏掉，否则表头对不上 */
+.song-list.table-mode .song-meta { display: none; }
+.song-list.table-mode .cell-artist,
+.song-list.table-mode .cell-album,
+.song-list.table-mode .cell-platform {
+  display: block; min-width: 0; font-size: 12px; color: var(--muted-strong);
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.song-list.table-mode .song-duration { text-align: right; }
+.song-list.table-mode .row-fav { opacity: .65; }
+.song-list.table-mode .play-hint { text-align: center; }
+
+@media (max-width: 720px) {
+  /* 窄屏表格放不下 6 列，隐藏专辑与音源列（排序按钮仍在设置里可达） */
+  .song-table-head, .song-list.table-mode .song-row {
+    grid-template-columns: 26px minmax(90px, 1.4fr) minmax(60px, 1fr) 52px 30px 24px;
+  }
+  .song-table-head .th[data-sort="album"], .song-table-head .th[data-sort="platform"],
+  .song-list.table-mode .cell-album, .song-list.table-mode .cell-platform,
+  .song-list.table-mode .song-art { display: none; }
+}
+/* 类选择器的 display:grid 会盖掉 [hidden] 的 UA 样式，必须显式声明 */
+.song-table-head[hidden] { display: none; }

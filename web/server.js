@@ -573,7 +573,11 @@ function clearApiCaches() {
  * 所以版本自检脚本用 /api/ver 这种无扩展名路径，保证即便页面本身是旧版本，
  * 注入的自检脚本也一定是最新的，能可靠发现问题并触发刷新。
  */
-const NEVER_CACHED_FILES = { ver: "ver.js", app: "app.js", style: "style.css", hls: "hls.min.js" };
+const NEVER_CACHED_FILES = {
+  ver: "ver.js", app: "app.js", style: "style.css", hls: "hls.min.js",
+  // 桌面歌词独立窗口的 JS/CSS 同样走无缓存通道，改了样式用户立刻能看到
+  lyricjs: "desktop-lyric.js", lyriccss: "desktop-lyric.css",
+};
 app.get("/api/static/:file", (req, res) => {
   // 只接受不带扩展名的 key：带扩展名的路径会命中 Cloudflare 的缓存规则，
   // 那样就失去「永不缓存」的意义了。
@@ -589,6 +593,24 @@ app.get("/api/static/:file", (req, res) => {
     res.setHeader("Pragma", "no-cache");
     res.setHeader("Expires", "0");
     res.type(file.endsWith(".css") ? "css" : "js").send(buf);
+  } catch {
+    res.status(404).send("not found");
+  }
+});
+
+/**
+ * 桌面歌词窗口入口（/api/* 永不缓存）。
+ * 独立 HTML 走 /api/ 路径，避免 Cloudflare 把歌词窗口页面钉成旧版；
+ * 它引用的 JS/CSS 也一律走 /api/static/* 无缓存通道。
+ */
+app.get("/api/lyric-window", (req, res) => {
+  try {
+    let html = fs.readFileSync(path.join(PUBLIC_DIR, "desktop-lyric.html"), "utf8");
+    html = html.replace(/(["'])desktop-lyric\.js\1/g, (m, q) => `${q}/api/static/lyricjs${q}`);
+    html = html.replace(/(["'])desktop-lyric\.css\1/g, (m, q) => `${q}/api/static/lyriccss${q}`);
+    res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate");
+    res.setHeader("CDN-Cache-Control", "no-store");
+    res.type("html").send(html);
   } catch {
     res.status(404).send("not found");
   }

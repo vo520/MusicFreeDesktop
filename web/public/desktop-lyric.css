@@ -1,0 +1,95 @@
+/* 桌面歌词窗口：透明背景，只有文字浮在桌面上。
+   浏览器不能做 Electron 那种无边框置顶窗口，但 popup + 透明 body
+   配合「锁定」与 hover 唤回控制条，已能覆盖桌面歌词的核心体验。 */
+html, body {
+  margin: 0; padding: 0; width: 100%; height: 100%;
+  background: transparent; overflow: hidden;
+  font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", sans-serif;
+  color: #fff;
+}
+* { box-sizing: border-box; }
+
+.dl-wrap {
+  position: relative; width: 100%; height: 100%;
+  display: flex; flex-direction: column; align-items: stretch;
+  user-select: none;
+}
+
+/* 控制条：默认透明且不吃鼠标，hover 窗口才浮出。
+   锁定态延迟 1 秒唤回，与桌面端 LyricWindowPage 的 mouseOverTimer 行为一致。 */
+.dl-toolbar {
+  display: flex; align-items: center; justify-content: center; gap: 6px;
+  padding: 7px 10px 3px;
+  opacity: 0; pointer-events: none;
+  transition: opacity .18s ease;
+}
+.dl-wrap:hover .dl-toolbar { opacity: 1; pointer-events: auto; }
+.dl-wrap.locked .dl-toolbar { opacity: 0; pointer-events: none; transition: opacity .18s ease 0s; }
+.dl-wrap.locked:hover .dl-toolbar { opacity: 1; pointer-events: auto; transition: opacity .18s ease 1s; }
+.dl-btn {
+  width: 28px; height: 26px; border: none; border-radius: 7px;
+  background: rgba(0,0,0,.42); color: #fff; font-size: 13px; cursor: pointer;
+  display: inline-flex; align-items: center; justify-content: center;
+  backdrop-filter: blur(4px);
+}
+.dl-btn:hover { background: rgba(0,0,0,.68); }
+.dl-btn:focus-visible { outline: 2px solid #7c9cff; outline-offset: 2px; }
+.dl-play { font-size: 12px; }
+.dl-sep { width: 1px; height: 16px; background: rgba(255,255,255,.25); margin: 0 3px; }
+
+/* 设置面板悬浮在控制条下方，不挤压歌词舞台 */
+.dl-settings {
+  position: absolute; top: 34px; left: 50%; transform: translateX(-50%);
+  z-index: 5; width: 268px; padding: 12px 14px;
+  background: rgba(24,24,30,.94); border: 1px solid rgba(255,255,255,.14);
+  border-radius: 12px; box-shadow: 0 10px 32px rgba(0,0,0,.4);
+  display: flex; flex-direction: column; gap: 9px; color: #eee; font-size: 12px;
+}
+.dl-field { display: flex; flex-direction: column; gap: 5px; }
+.dl-field span { color: #bbb; }
+.dl-field b { color: #fff; font-weight: 600; }
+.dl-field input[type="range"] { width: 100%; accent-color: #7c9cff; }
+.dl-field select, .dl-field input[type="color"] {
+  width: 100%; height: 26px; border: 1px solid rgba(255,255,255,.18);
+  border-radius: 6px; background: #2a2a34; color: #eee; padding: 2px 6px;
+}
+.dl-field.dl-inline { flex-direction: row; align-items: center; justify-content: space-between; }
+.dl-field.dl-inline input[type="color"] { width: 54px; padding: 1px 2px; cursor: pointer; }
+.dl-hint { color: #888; font-size: 11px; line-height: 1.5; }
+
+/* 歌词舞台：当前行大字，上下行小字预览，整体垂直居中。 */
+.dl-stage {
+  flex: 1; min-height: 0; display: flex; flex-direction: column;
+  align-items: center; justify-content: center; gap: 6px;
+  padding: 4px 14px 14px; overflow: hidden;
+}
+.dl-line {
+  max-width: 100%; text-align: center;
+  color: var(--dl-color, #fff);
+  -webkit-text-stroke: var(--dl-sw, 3px) var(--dl-stroke, #000);
+  paint-order: stroke fill;
+  text-shadow: 0 2px 6px rgba(0,0,0,.55);
+  line-height: 1.35;
+  overflow-wrap: anywhere; word-break: break-word;
+}
+.dl-current {
+  font-size: var(--dl-size, 48px);
+  font-family: var(--dl-font, inherit);
+  font-weight: 700;
+  transition: opacity .2s ease;
+}
+.dl-prev, .dl-next {
+  font-size: calc(var(--dl-size, 48px) * .42);
+  opacity: .5; font-weight: 500;
+  max-height: 1.5em; overflow: hidden;
+}
+.dl-line:empty { display: none; }
+
+/* 右下角把手：拖动改变窗口宽度（window.resizeTo） */
+.dl-resize {
+  position: absolute; right: 0; bottom: 0; width: 18px; height: 18px;
+  cursor: nwse-resize; opacity: 0; transition: opacity .15s;
+  background: linear-gradient(135deg, transparent 50%, rgba(255,255,255,.5) 50%, rgba(255,255,255,.5) 60%, transparent 60%);
+}
+.dl-wrap:hover .dl-resize { opacity: 1; }
+.dl-wrap.locked .dl-resize { opacity: 0; pointer-events: none; }
