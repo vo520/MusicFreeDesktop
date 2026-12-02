@@ -155,6 +155,7 @@ function loadPlugin(code, filePath) {
 // 实测失效的插件黑名单：搜索被上游拒绝、或能搜到但 100% 播不出来。
 // 保留插件文件不动，只是不加载 —— 想恢复直接从这里删掉即可。
 // 禁用它们是为了避免搜索结果里出现"有歌但点开就失败"的假源。
+// 公开源标准：无需登录 Cookie，搜索有结果且能取到可播放的完整版。
 const DISABLED_PLUGINS = new Set([
   "bilibili",      // 搜索接口 HTTP 400（B 站 wbi 签名失效），有 Z·哔哩哔哩 替代
   "Z·酷狗",        // 能搜到但取链 100% 失败
@@ -164,6 +165,17 @@ const DISABLED_PLUGINS = new Set([
   "Audiomack",     // 请求超时
   "歌曲宝",        // 需要授权
   "Navidrome",     // 需用户自建服务，空响应
+  // 2026-12-02 全源实测：以下 9 个插件在 4~5 组匹配关键词下均 0 结果 / 需登录 / 上游 403+503，
+  // 属于"公开源"里的假源 —— 留着只会让搜索分组空转、点开榜单没有内容。
+  "快手",          // DJ/热门/网红/音乐/社会摇 全部 0 结果
+  "网易云电台",    // 故事/情感/夜听/电台/睡前 全部 0 结果
+  "书音FM",        // 有声书/小说/三体/斗罗/有声 全部 0 结果
+  "歌词网",        // 只有 search+getLyric，搜索 0 结果，无播放能力
+  "歌词千寻",      // 同上
+  "WebDAV",        // 需用户自建 WebDAV 服务，未配置时永远 0 结果
+  "udio",          // 搜索有结果但自带直链 403 Forbidden，getMediaSource 返回字符串不被识别
+  "Youtube",       // 搜索有结果但官方 player API 返回 LOGIN_REQUIRED，匿名拿不到流
+  "suno",          // 无 search，榜单上游 studio-api.suno.ai 返回 503，榜单详情恒空
 ]);
 let plugins = [];
 function loadAllPlugins() {
@@ -1374,6 +1386,10 @@ const DEFAULT_PROXY_HOSTS = [
   "5sing.com", "htqyy.com", "gequbao.com", "shuyinfm.com", "lrcgc.com", "followlyrics.com",
   "kugou.com", "music.126.net", "suol.cc",
   "youtube.com", "ytimg.com", "googlevideo.com", "audiomack.com", "suno.ai", "udio.com",
+  // 开放音源：Audius 流媒体 302 → creatornode.audius.co → validator.*.r2.cloudflarestorage.com
+  // （Cloudflare R2 对象存储，只放行这一个精确子域，不放行整个 cloudflare 域）
+  // Internet Archive 音频在 *.archive.org
+  "audius.co", "archive.org", "r2.cloudflarestorage.com",
   // 封面图床：猫耳FM(static.maoercdn.com) / udio(imagedelivery.net)
   // 实测这两个域名的封面走代理会被 403 拦掉，界面全是灰色占位图。
   "maoercdn.com", "imagedelivery.net",
@@ -1388,6 +1404,9 @@ function isAllowedProxyHost(hostname) {
   for (const domain of allowed) {
     if (h === domain || h.endsWith("." + domain)) return true;
   }
+  // Audius 的音频最终落在 Cloudflare R2：只放行 validator.<bucket>.r2.cloudflarestorage.com，
+  // 不放行整个 r2.cloudflarestorage.com（那等于开放所有 R2 bucket）。
+  if (/^validator\.[a-z0-9-]+\.r2\.cloudflarestorage\.com$/.test(h)) return true;
   return false;
 }
 // 阻止私有/环回地址（即使白名单也不能访问内网）
