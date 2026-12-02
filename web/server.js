@@ -158,7 +158,8 @@ function loadPlugin(code, filePath) {
 const DISABLED_PLUGINS = new Set([
   "bilibili",      // 搜索接口 HTTP 400（B 站 wbi 签名失效），有 Z·哔哩哔哩 替代
   "Z·酷狗",        // 能搜到但取链 100% 失败
-  "Z·QQ音乐",      // 同上
+  // Z·QQ音乐 已复活：搜索/歌单/榜单可用，匿名取链需登录票据（vkey 返回 104003），
+  // 播放失败时由前端现有的自动换源链路接管（实测可切到 Z·网易云的完整版）。
   "音悦台",        // 网络连接失败
   "Audiomack",     // 请求超时
   "歌曲宝",        // 需要授权
