@@ -10,6 +10,9 @@
   "use strict";
   const CHANNEL = "musicfree-desktop-lyric";
   const CFG_KEY = "mf_dl_config";
+  // 主窗口实例 ID：BroadcastChannel 会把所有本站标签页的消息广播过来，
+  // 只认打开自己的那个主窗口，避免两个标签页同时播歌时歌词来回跳。
+  const FROM = new URLSearchParams(location.search).get("from") || "";
   const $ = (id) => document.getElementById(id);
   const channel = "BroadcastChannel" in window ? new BroadcastChannel(CHANNEL) : null;
 
@@ -53,7 +56,7 @@
   function saveCfg() {
     try { localStorage.setItem(CFG_KEY, JSON.stringify(cfg)); } catch { /* 隐私模式忽略 */ }
   }
-  function send(msg) { if (channel) channel.postMessage(msg); }
+  function send(msg) { if (channel) channel.postMessage({ ...msg, from: FROM }); }
 
   function applyCfg() {
     const root = document.documentElement;
@@ -93,6 +96,7 @@
     channel.onmessage = (e) => {
       const msg = e.data;
       if (!msg || typeof msg !== "object") return;
+      if (msg.from !== FROM) return; // 忽略其他标签页主窗口推来的状态
       if (msg.type === "state") {
         state = {
           title: msg.title || "", artist: msg.artist || "",

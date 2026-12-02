@@ -6,12 +6,15 @@
 (function () {
   "use strict";
   const CHANNEL = "musicfree-mini";
+  // 打开本窗口的主窗口实例 ID。BroadcastChannel 会把所有本站标签页的消息都广播过来，
+  // 只认自己所属主窗口的 state，避免两个标签页同时播歌时显示来回跳。
+  const FROM = new URLSearchParams(location.search).get("from") || "";
   const $ = (id) => document.getElementById(id);
   const channel = "BroadcastChannel" in window ? new BroadcastChannel(CHANNEL) : null;
   let state = { title: "", artist: "", artwork: "", line: "", playing: false, progress: 0 };
   let lastArt = "";
 
-  function send(msg) { if (channel) channel.postMessage(msg); }
+  function send(msg) { if (channel) channel.postMessage({ ...msg, from: FROM }); }
   function proxy(url) {
     if (!url) return "";
     if (/^(data:|blob:|\/api\/)/i.test(url)) return url;
@@ -35,6 +38,7 @@
     channel.onmessage = (e) => {
       const msg = e.data;
       if (!msg || typeof msg !== "object") return;
+      if (msg.from !== FROM) return; // 忽略其他标签页主窗口推来的状态
       if (msg.type === "state") {
         state = {
           title: msg.title || "", artist: msg.artist || "", artwork: msg.artwork || "",

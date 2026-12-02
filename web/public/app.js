@@ -39,6 +39,9 @@ let dlWindow = null;
 let dlTimer = 0;
 // 迷你播放器：与桌面歌词不同的独立通道，避免两个窗口互相收到对方的消息
 const MINI_CHANNEL_NAME = "musicfree-mini";
+// BroadcastChannel 是同源广播，多个本站标签页共享同一频道。用实例 ID 给消息打归属，
+// 迷你窗口只认打开它的那个主窗口的状态，避免两个标签页同时播歌时显示来回跳。
+const MINI_TAB_ID = Math.random().toString(36).slice(2) + Date.now().toString(36); // 本标签页实例 ID，桌面歌词与迷你窗口两个频道共用
 let miniChannel = typeof BroadcastChannel !== "undefined" ? new BroadcastChannel(MINI_CHANNEL_NAME) : null;
 let miniWindow = null;
 let miniTimer = 0;
@@ -3981,6 +3984,12 @@ $("detailDownload").onclick = () => { if (detailSong) { const s = detailSong; cl
 // 桌面端把映射写进 IndexedDB 的 musicStore；web 没有曲库表，存 localStorage。
 const LINK_LYRIC_KEY = "mf_linked_lyrics";
 let linkedLyrics = loadJSON(LINK_LYRIC_KEY, {});
+// 坏数据自愈：loadJSON 对 "null" / 数组会原样返回，后续 linkedLyrics[key] = ... 会直接抛 TypeError。
+// 缓存层同样要求「读时校验形状，坏数据能自愈」，这里照同一原则处理。
+if (!linkedLyrics || typeof linkedLyrics !== "object" || Array.isArray(linkedLyrics)) {
+  linkedLyrics = {};
+  try { localStorage.removeItem(LINK_LYRIC_KEY); } catch { /* 隐私模式忽略 */ }
+}
 function linkedLyricOf(song) {
   if (!song) return null;
   const v = linkedLyrics[favKey(song)];
@@ -4005,12 +4014,17 @@ function unlinkLyric(song) {
   if (!song) return false;
   const key = favKey(song);
   if (!(key in linkedLyrics)) return false;
+  const old = linkedLyrics[key];
   delete linkedLyrics[key];
-  if (!saveJSON(LINK_LYRIC_KEY, linkedLyrics)) return false;
+  if (!saveJSON(LINK_LYRIC_KEY, linkedLyrics)) {
+    linkedLyrics[key] = old; // 写失败回滚，别让内存与存储不一致（与 setLinkedLyric 对称）
+    return false;
+  }
   if (currentSong && sameSong(currentSong, song)) loadLyric(song, playToken);
   return true;
 }
 let lyricLinkSong = null;
+let lyricSearchSeq = 0; // 关联来源搜索的竞态序号：旧的慢搜索回来时不能覆盖新的结果
 function openLyricLink(song) {
   if (!song) return;
   if (song._local) return toast("本地音乐不支持关联歌词", "error");
@@ -4027,10 +4041,12 @@ function closeLyricLink() { $("lyricLinkBackdrop").style.display = "none"; lyric
 async function searchLyricSource() {
   const kw = $("lyricLinkInput").value.trim();
   if (!kw) return toast("请输入歌名或歌手");
+  const seq = ++lyricSearchSeq;
   const box = $("lyricLinkList");
   box.innerHTML = `<div class="loading">搜索中...</div>`;
   try {
     const r = await api(`/api/search?keyword=${encodeURIComponent(kw)}&type=music&page=1`);
+    if (seq !== lyricSearchSeq) return; // 已有更新的搜索，丢弃这次旧结果（含 _items）
     const groups = r.data || [];
     const items = groups.flatMap((g) => (g.data || []).map((s) => ({ ...s, platform: g.platform || s.platform })));
     if (!items.length) { box.innerHTML = `<div class="loading">没有找到相关歌曲</div>`; return; }
@@ -4038,7 +4054,11 @@ async function searchLyricSource() {
       `<button class="picker-item" data-i="${i}"><span>${esc(s.title || "未命名")}</span><span class="p-count">${esc(s.artist || "未知歌手")} · ${esc(s.platform || "")}</span></button>`
     ).join("");
     box._items = items.slice(0, 20);
-  } catch (e) { box.innerHTML = ""; toast("搜索失败：" + e.message, "error"); }
+  } catch (e) {
+    if (seq !== lyricSearchSeq) return;
+    box.innerHTML = "";
+    toast("搜索失败：" + e.message, "error");
+  }
 }
 $("detailLinkLyric").onclick = () => { const s = detailSong; closeSongDetail(); openLyricLink(s); };
 $("lyricLinkClose").onclick = closeLyricLink;
@@ -4358,7 +4378,7 @@ $("quality").onchange = () => {
 // 主窗口负责广播歌曲/歌词/高亮/播放态；歌词窗口只回传控制命令，避免双向状态互相覆盖。
 function desktopLyricState() {
   return {
-    type: "state",
+    type: "state", from: MINI_TAB_ID,
     title: currentSong ? currentSong.title : "",
     artist: currentSong ? currentSong.artist : "",
     lines: lrcLines.map((l) => ({ time: l.time, content: l.content })),
@@ -4380,13 +4400,13 @@ function broadcastDesktopLyric(force) {
 function openDesktopLyric() {
   if (dlWindow && !dlWindow.closed) { dlWindow.focus(); broadcastDesktopLyric(true); return; }
   const features = "width=760,height=130,menubar=no,toolbar=no,location=no,status=no,scrollbars=no,resizable=yes";
-  dlWindow = window.open("/api/lyric-window", "musicfree_desktop_lyric", features);
+  dlWindow = window.open("/api/lyric-window?from=" + encodeURIComponent(MINI_TAB_ID), "musicfree_desktop_lyric", features);
   if (!dlWindow) return toast("浏览器拦截了弹窗，请允许本站弹出窗口后重试", "error");
   broadcastDesktopLyric(true);
   toast("桌面歌词已打开，可拖到屏幕角落；鼠标移入可唤出控制条");
 }
 function closeDesktopLyric() {
-  if (dlChannel) { try { dlChannel.postMessage({ type: "bye" }); } catch {} }
+  if (dlChannel) { try { dlChannel.postMessage({ type: "bye", from: MINI_TAB_ID }); } catch {} }
   if (dlWindow && !dlWindow.closed) { try { dlWindow.close(); } catch {} }
   dlWindow = null;
 }
@@ -4394,8 +4414,10 @@ if (dlChannel) {
   dlChannel.onmessage = (e) => {
     const msg = e.data;
     if (!msg || typeof msg !== "object") return;
+    if (msg.from !== MINI_TAB_ID) return; // 忽略其他标签页的消息（同源频道会广播）
     if (msg.type === "hello") broadcastDesktopLyric(true);
     else if (msg.type === "command") {
+      if (!dlWindow || dlWindow.closed) return;
       if (msg.action === "prev") manualPrev();
       else if (msg.action === "next") manualNext();
       else if (msg.action === "toggle") $("playBtn").click();
@@ -4415,7 +4437,7 @@ function miniState() {
   const pct = audio && Number.isFinite(audio.duration) && audio.duration > 0
     ? (audio.currentTime / audio.duration) * 100 : 0;
   return {
-    type: "state",
+    type: "state", from: MINI_TAB_ID,
     title: currentSong ? currentSong.title : "",
     artist: currentSong ? currentSong.artist : "",
     artwork: currentSong ? currentSong.artwork : "",
@@ -4433,13 +4455,13 @@ function broadcastMini(force) {
 function openMiniWindow() {
   if (miniWindow && !miniWindow.closed) { miniWindow.focus(); broadcastMini(true); return; }
   const features = "width=300,height=104,menubar=no,toolbar=no,location=no,status=no,scrollbars=no,resizable=yes";
-  miniWindow = window.open("/api/mini-window", "musicfree_mini_player", features);
+  miniWindow = window.open("/api/mini-window?from=" + encodeURIComponent(MINI_TAB_ID), "musicfree_mini_player", features);
   if (!miniWindow) return toast("浏览器拦截了弹窗，请允许本站弹出窗口后重试", "error");
   broadcastMini(true);
   toast("迷你播放器已打开；鼠标移入显示控制，双击封面返回主窗口");
 }
 function closeMiniWindow() {
-  if (miniChannel) { try { miniChannel.postMessage({ type: "bye" }); } catch {} }
+  if (miniChannel) { try { miniChannel.postMessage({ type: "bye", from: MINI_TAB_ID }); } catch {} }
   if (miniWindow && !miniWindow.closed) { try { miniWindow.close(); } catch {} }
   miniWindow = null;
 }
@@ -4447,8 +4469,12 @@ if (miniChannel) {
   miniChannel.onmessage = (e) => {
     const msg = e.data;
     if (!msg || typeof msg !== "object") return;
+    // 只处理属于本标签页的消息（同源其他标签页共享频道，消息会广播过来）
+    if (msg.from !== MINI_TAB_ID) return;
     if (msg.type === "hello") broadcastMini(true);
     else if (msg.type === "command") {
+      // 双重保险：即便 from 匹配，也确认还持有窗口引用，避免关窗后残留消息触发控制
+      if (!miniWindow || miniWindow.closed) return;
       if (msg.action === "prev") manualPrev();
       else if (msg.action === "next") manualNext();
       else if (msg.action === "toggle") $("playBtn").click();
@@ -4474,19 +4500,20 @@ async function loadLyric(song, token) {
       body: JSON.stringify({ platform: source.platform, song: source }),
     });
     if (token !== undefined && token !== playToken) return; // 快切歌时丢弃旧歌词
+    let usedLinked = !!(linked && r.lyric); // 只有来源歌真的取到词才算用了关联歌词
     if (!r.lyric && linked) {
       r = await api("/api/lyric", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ platform: song.platform, song }),
       });
+      usedLinked = false; // 回退到主歌自己的词了，不能仍标成「歌词来自关联歌」
       if (token !== undefined && token !== playToken) return;
     }
     parseLyric(r.lyric || "");
     // 标注歌词来源，避免用户以为这是主歌自己的歌词
     const note = $("lyricSourceNote");
     if (note) {
-      const usedLinked = !!(linked && r.lyric);
       note.textContent = usedLinked ? `歌词来自：${linked.title || "关联歌曲"}` : "";
       note.style.display = usedLinked ? "block" : "none";
     }
