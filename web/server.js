@@ -399,8 +399,52 @@ const LIST_TTL = {
   "/api/toplist": 30 * 60 * 1000,
   "/api/all-toplists": 30 * 60 * 1000,
   "/api/sheet": 30 * 60 * 1000,
+  "/api/album": 30 * 60 * 1000,
+  "/api/artist": 30 * 60 * 1000,
   "/api/latest": 15 * 60 * 1000,
 };
+/**
+ * 搜索/详情结果的按类型归一化。
+ * 后端过去不管 type 是什么都按歌曲字段映射，专辑/歌手/歌单的封面和名称全丢，
+ * 前端自然做不出桌面端那样的四类搜索结果。
+ */
+function normalizeSearchItem(item, platform, type = "music") {
+  const art = item.artwork || item.picUrl || item.coverImgUrl || item.cover || "";
+  if (type === "album") {
+    return keepPluginFields(item, {
+      id: item.id, platform,
+      title: item.title || item.name || "未知专辑",
+      artist: item.artist || "未知歌手",
+      artwork: art,
+    });
+  }
+  if (type === "artist") {
+    return keepPluginFields(item, {
+      id: item.id, platform,
+      name: item.name || item.title || "未知歌手",
+      title: item.name || item.title || "未知歌手",
+      artwork: art,
+    });
+  }
+  if (type === "sheet") {
+    return keepPluginFields(item, {
+      id: item.id, platform,
+      title: item.title || item.name || "未知歌单",
+      artist: item.artist || "",
+      artwork: art,
+      description: item.description || item.desc || "",
+    });
+  }
+  return keepPluginFields(item, {
+    id: item.id, platform,
+    title: item.title || item.name || "未知",
+    artist: item.artist || "未知歌手",
+    album: item.album || "",
+    artwork: art,
+    duration: toSeconds(item.duration),
+    _songId: item._songId,
+  });
+}
 function cachedList(ttl) {
   return (req, res, next) => {
     const q = { ...req.query };
@@ -617,16 +661,7 @@ app.get("/api/search", cachedList(LIST_TTL["/api/search"]), async (req, res) => 
         return {
           platform: p.name,
           isEnd: r?.isEnd ?? true,
-          data: data.map((item) => keepPluginFields(item, {
-            id: item.id,
-            platform: p.name,
-            title: item.title || item.name || "未知",
-            artist: item.artist || "未知歌手",
-            album: item.album || "",
-            artwork: item.artwork || item.picUrl || "",
-            duration: toSeconds(item.duration),
-            _songId: item._songId,
-          })),
+          data: data.map((item) => normalizeSearchItem(item, p.name, type)),
         };
       } catch (e) {
         // 分组级错误要人话化：这是用户最常看到的错误位置（搜索结果里每个失效音源都显示它）。
@@ -1329,6 +1364,55 @@ app.get("/api/sheet", cachedList(LIST_TTL["/api/sheet"]), async (req, res) => {
     });
   } catch (e) {
     sendError(res, e, "加载歌单歌曲失败，请稍后再试");
+  }
+});
+
+/**
+ * 专辑 / 歌手详情：对齐桌面端 getAlbumInfo / getArtistWorks。
+ * 对象本体从 query 的 JSON 参数还原（插件私有字段必须带上，否则拿不到数据），
+ * 同时保留 id/platform 兜底，避免用户直接粘一个只有 id 的链接就 404。
+ */
+function mediaItemFromQuery(query, key) {
+  const raw = safeParseJsonParam(query[key]);
+  const platform = raw?.platform || query.platform;
+  return raw ? { ...raw, platform } : { id: query.id, platform };
+}
+app.get("/api/album", cachedList(LIST_TTL["/api/album"]), async (req, res) => {
+  const { platform, id, page = "1" } = req.query;
+  const item = mediaItemFromQuery(req.query, "album");
+  const ownerPlatform = item.platform || platform;
+  const plugin = plugins.find((p) => p.name === ownerPlatform);
+  if (!plugin || typeof plugin.instance.getAlbumInfo !== "function") {
+    return res.json({ data: [], album: null, error: "该音源不支持专辑详情" });
+  }
+  try {
+    const r = await withTimeout(plugin.instance.getAlbumInfo(item, normalizePage(page)));
+    const rawAlbum = r?.albumItem || {};
+    res.json({
+      data: safeItems(extractSongs(r)).map((x) => normalizeSearchItem(x, ownerPlatform, "music")),
+      album: Object.keys(rawAlbum).length ? normalizeSearchItem(rawAlbum, ownerPlatform, "album") : null,
+      isEnd: r?.isEnd ?? true,
+    });
+  } catch (e) {
+    sendError(res, e, "加载专辑失败，请稍后再试");
+  }
+});
+app.get("/api/artist", cachedList(LIST_TTL["/api/artist"]), async (req, res) => {
+  const { platform, id, page = "1", type = "music" } = req.query;
+  const item = mediaItemFromQuery(req.query, "artist");
+  const ownerPlatform = item.platform || platform;
+  const plugin = plugins.find((p) => p.name === ownerPlatform);
+  if (!plugin || typeof plugin.instance.getArtistWorks !== "function") {
+    return res.json({ data: [], error: "该音源不支持歌手详情" });
+  }
+  try {
+    const r = await withTimeout(plugin.instance.getArtistWorks(item, normalizePage(page), type));
+    res.json({
+      data: safeItems(r?.data).map((x) => normalizeSearchItem(x, ownerPlatform, type)),
+      isEnd: r?.isEnd ?? true,
+    });
+  } catch (e) {
+    sendError(res, e, "加载歌手作品失败，请稍后再试");
   }
 });
 

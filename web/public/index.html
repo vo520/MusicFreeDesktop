@@ -25,13 +25,26 @@
       <button class="nav-item active" data-view="search"><span>🔍</span> 搜索</button>
       <button class="nav-item" data-view="favorites"><span>💛</span> 我的收藏</button>
       <button class="nav-item" data-view="recent"><span>🕘</span> 最近播放</button>
+      <button class="nav-item" data-view="download"><span>⬇️</span> 下载管理</button>
+      <button class="nav-item" data-view="local"><span>📁</span> 本地音乐</button>
       <button class="nav-item" data-view="recommend"><span>✨</span> 推荐歌单</button>
       <button class="nav-item" data-view="latest"><span>🆕</span> 最新歌曲</button>
       <button class="nav-item" data-view="toplists"><span>📊</span> 排行榜</button>
       <button class="nav-item" data-view="plugins"><span>🧩</span> 音源管理</button>
+      <button class="nav-item" data-view="theme"><span>🎨</span> 主题外观</button>
       <button class="nav-item" data-view="settings"><span>⚙️</span> 设置</button>
       <button class="nav-item" data-view="shortcuts"><span>⌨️</span> 快捷键</button>
     </nav>
+    <!-- 歌单树：对齐桌面端 SideBar 的 MySheets / StarredSheets -->
+    <div class="sheet-tree" id="sheetTree">
+      <div class="tree-head">
+        <span>我的歌单</span>
+        <button class="mini-btn" id="sheetCreateBtn" title="新建歌单" aria-label="新建歌单">＋</button>
+      </div>
+      <div id="sheetList" class="tree-list"></div>
+      <div class="tree-head"><span>收藏歌单</span></div>
+      <div id="starredList" class="tree-list"></div>
+    </div>
     <div class="sidebar-section">
       <div class="section-title">
         <span>音源</span>
@@ -59,6 +72,14 @@
       <select id="toplistSource" class="toplist-source" style="display:none"></select>
       <select id="recommendSource" class="toplist-source" style="display:none"></select>
     </header>
+
+    <!-- 搜索分类：对齐桌面端 SearchResult 的 歌曲/专辑/歌手/歌单 四类 -->
+    <div class="search-tabs" id="searchTabs" style="display:none" role="tablist" aria-label="搜索结果分类">
+      <button class="search-tab active" data-type="music" role="tab" aria-selected="true">歌曲</button>
+      <button class="search-tab" data-type="album" role="tab" aria-selected="false">专辑</button>
+      <button class="search-tab" data-type="artist" role="tab" aria-selected="false">歌手</button>
+      <button class="search-tab" data-type="sheet" role="tab" aria-selected="false">歌单</button>
+    </div>
 
     <!-- 搜索/加载结果由 JS 整块替换，读屏用户需要一句明确播报才知道发生了什么 -->
     <div id="contentStatus" class="sr-only" role="status" aria-live="polite"></div>
@@ -101,6 +122,16 @@
         <option value="high">高音质</option>
         <option value="super">无损</option>
       </select>
+      <div class="speed-wrap">
+        <button id="speedBtn" class="icon-text-btn" title="播放速度" aria-label="播放速度">1.00x</button>
+        <div class="speed-bubble" id="speedBubble" style="display:none">
+          <input id="speedRange" type="range" min="0.25" max="2" step="0.05" value="1" aria-label="播放速度">
+          <span id="speedValue">1.00x</span>
+          <button id="speedReset" class="mini-btn" title="恢复常速">重置</button>
+        </div>
+      </div>
+      <button id="repeatBtn" class="icon-text-btn" title="列表循环" aria-label="播放模式"><span id="repeatIcon">🔁</span></button>
+      <button id="queueBtn" class="icon-text-btn" title="播放队列" aria-label="播放队列"><span class="btn-full">队列</span><span class="btn-mini">☰</span> <span id="queueCount">0</span></button>
       <button id="lyricBtn" class="text-btn" title="歌词">
         <span class="btn-icon" aria-hidden="true">词</span><span class="btn-label">歌词</span>
       </button>
@@ -111,6 +142,19 @@
     </div>
   </div>
 </div>
+
+<!-- 播放队列面板：与桌面端 Panel/PlayList 对齐（当前高亮、双击播放、单曲移除、清空） -->
+<div class="queue-scrim" id="queueScrim"></div>
+<aside class="queue-panel" id="queuePanel" aria-label="播放队列">
+  <div class="queue-header">
+    <span class="queue-title">播放队列 · <span id="queueTotal">0</span> 首</span>
+    <div class="queue-tools">
+      <button id="queueClear" class="mini-btn" title="清空播放队列">清空</button>
+      <button id="queueClose" class="mini-btn" title="关闭队列" aria-label="关闭队列">✕</button>
+    </div>
+  </div>
+  <div class="queue-list" id="queueList"><div class="empty">队列是空的</div></div>
+</aside>
 
 <div class="lyric-scrim" id="lyricScrim"></div>
 <div class="lyric-panel" id="lyricPanel">
@@ -150,6 +194,41 @@
     <div class="modal-title" id="modalTitle">提示</div>
     <div class="modal-msg" id="modalMsg"></div>
     <div class="modal-actions" id="modalActions"></div>
+  </div>
+</div>
+
+<!-- 歌曲右键菜单：对齐桌面端 showMusicContextMenu -->
+<div class="ctx-menu" id="ctxMenu" role="menu" aria-label="歌曲操作" style="display:none"></div>
+
+<!-- 歌曲详情：对齐桌面端 MusicDetail 的元信息展示 -->
+<div class="detail-backdrop" id="detailBackdrop" style="display:none">
+  <div class="detail-card" role="dialog" aria-modal="true" aria-labelledby="detailTitle">
+    <button class="detail-close" id="detailClose" title="关闭" aria-label="关闭详情">✕</button>
+    <img class="detail-art" id="detailArt" alt="">
+    <div class="detail-title" id="detailTitle"></div>
+    <div class="detail-sub" id="detailSub"></div>
+    <div class="detail-meta" id="detailMeta"></div>
+    <div class="detail-actions">
+      <button class="text-btn" id="detailPlay">▶ 播放</button>
+      <button class="text-btn" id="detailLyric">词 歌词</button>
+      <button class="text-btn" id="detailFav">♡ 收藏</button>
+      <button class="text-btn" id="detailNext">＋ 下一首播放</button>
+      <button class="text-btn" id="detailDownload">⬇ 下载</button>
+    </div>
+  </div>
+</div>
+
+<!-- 添加到歌单：桌面端 AddMusicToSheet 的 Web 对应实现 -->
+<div class="picker-backdrop" id="sheetPicker" style="display:none">
+  <div class="picker-card" role="dialog" aria-modal="true" aria-labelledby="pickerTitle">
+    <button class="detail-close" id="pickerClose" title="关闭" aria-label="关闭">✕</button>
+    <div class="picker-title" id="pickerTitle">添加到歌单</div>
+    <div class="picker-sub" id="pickerSub"></div>
+    <div class="picker-list" id="pickerList"></div>
+    <div class="picker-new">
+      <input id="pickerNewName" placeholder="新建歌单名称（最多 30 字）" maxlength="30" aria-label="新建歌单名称">
+      <button class="text-btn" id="pickerCreate">新建并添加</button>
+    </div>
   </div>
 </div>
 
