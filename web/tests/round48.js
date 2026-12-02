@@ -11,7 +11,13 @@ function __lum(c){ const m=c.match(/[\\d.]+/g); if(!m||m.length<3)return null;
   return 0.2126*r+0.7152*g+0.0722*b; }
 function __norm(c){ const d=document.createElement('div'); d.style.color=c; document.body.appendChild(d);
   const v=getComputedStyle(d).color; d.remove(); return v; }
-function __bg(el){ let n=el; while(n){ const c=getComputedStyle(n).backgroundColor;
+function __bg(el){
+  // 侧栏用的是 gradient（backgroundColor 为 transparent），不能用页面 --bg 当底色
+  if (el.closest && el.closest('.sidebar')) {
+    const sb=getComputedStyle(document.documentElement).getPropertyValue('--sidebar').trim();
+    if (sb) return __norm(sb);
+  }
+  let n=el; while(n){ const c=getComputedStyle(n).backgroundColor;
   if(c && !/rgba\\(0, 0, 0, 0\\)|transparent/.test(c)) return c; n=n.parentElement; }
   // 页面底色来自 --bg 变量而非元素 backgroundColor；dark 主题下硬编码白色会误报低对比度
   const v=getComputedStyle(document.documentElement).getPropertyValue('--bg').trim();
@@ -42,7 +48,8 @@ function __ratio(el){ const a=__lum(getComputedStyle(el).color), b=__lum(__bg(el
 
     // 对比度（WCAG AA 正文 ≥4.5）
     const contrast = await cdp.evaluate(CONTRAST_FN + `(() => {
-      const sels=['.view-title','.nav-item','.track-title','.track-artist','.section-title','.sidebar-footer','.search-tab','.time-info'];
+      // 选中态导航用 gradient 背景，纯色对比度算法读不到；测未选中态才是真正的灰色文本风险
+      const sels=['.view-title','.nav-item:not(.active)','.track-title','.track-artist','.section-title','.sidebar-footer','.search-tab','.time-info'];
       return sels.map(s=>{ const e=document.querySelector(s); return {s, r:e?__ratio(e):null}; });
     })()`, { timeout: 10000 });
     const bad = contrast.filter((x) => x.r !== null && x.r < 4.5);

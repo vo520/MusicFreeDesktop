@@ -34,6 +34,10 @@ async function press(cdp, name, opts = {}) {
     await cdp.evaluate(`(() => {
       localStorage.setItem('mf_nav_state', JSON.stringify({view:'search'}));
       localStorage.setItem('mf_theme', JSON.stringify('light'));
+      // 显式固定历史数据：否则依赖前面脚本是否搜过关键词，结果随运行顺序漂移
+      localStorage.setItem('mf_history', JSON.stringify(['晴天','稻香']));
+      // 本轮按「点击整行=替换队列」写断言；追加模式是另一个设置项，不能混进来
+      localStorage.setItem('mf_click_mode', JSON.stringify('replace'));
     })()`);
     await cdp.navigate(URL); await cdp.waitReady(500);
     await waitFor(cdp, `document.querySelectorAll('#sourceList .source-item').length > 0`, 12000);
@@ -82,6 +86,8 @@ async function press(cdp, name, opts = {}) {
       setTimeout(()=>{ i.focus(); i.dispatchEvent(new FocusEvent('focus',{bubbles:true})); }, 60); })()`);
     await sleep(300);
     const histN = await cdp.evaluate(`document.querySelectorAll('#searchHistory .history-item').length`);
+    // onblur 的延时关闭在 150ms 后触发；等它过去再按键，避免测试抢在焦点稳定前发事件
+    await sleep(180);
     if (histN > 0) {
       await press(cdp, 'down');
       await sleep(150);

@@ -43,6 +43,8 @@
      前者在白底上只有 3.42:1，读歌单时明显发飘，后者 5.6:1 达 WCAG AA。 */
   --muted: #8a8a94;
   --muted-strong: #6b6b76;
+  /* 侧栏恒为暗色，浅色主题下不能直接借用白底用的 --muted-strong（3.15:1 不达 AA） */
+  --sidebar-muted: #b8b8c2;
   /* --primary 是填充色（白底 3.1:1），用作文字会掉到 AA 以下；
      强调文字/选中态改用 --primary-ink（白底 5.2:1）。 */
   --primary-ink: #c2410c;
@@ -80,7 +82,7 @@ body {
 .nav-item:hover { background: #2b2b33; color: #fff; }
 .nav-item.active { background: var(--primary); color: #1a1a1f; font-weight: 600; }
 .sidebar-section { flex: 1; }
-.section-title { font-size: 11px; color: var(--muted-strong); text-transform: uppercase; letter-spacing: 1px; padding: 0 8px 10px; }
+.section-title { font-size: 11px; color: var(--sidebar-muted); text-transform: uppercase; letter-spacing: 1px; padding: 0 8px 10px; }
 .source-list { display: flex; flex-direction: column; gap: 2px; }
 .source-item {
   display: flex; align-items: center; gap: 8px; padding: 7px 10px; border-radius: 7px;
@@ -112,7 +114,7 @@ body {
 }
 .mini-btn:hover { background: #3d3d47; color: #fff; border-color: #565663; }
 .mini-btn:active { transform: scale(.96); }
-.sidebar-footer { font-size: 11px; color: var(--muted-strong); padding: 16px 8px 0; border-top: 1px solid #2e2e36; margin-top: 16px; }
+.sidebar-footer { font-size: 11px; color: var(--sidebar-muted); padding: 16px 8px 0; border-top: 1px solid #2e2e36; margin-top: 16px; }
 .loading { color: var(--muted); padding: 14px; text-align: center; font-size: 13px; }
 
 /* 主区域 */
@@ -179,6 +181,12 @@ body {
 .load-more-btn { background: var(--panel); color: var(--primary); border: 1px solid var(--border); border-radius: 8px; padding: 9px 22px; cursor: pointer; font-size: 13px; }
 .load-more-btn:hover:not(:disabled) { background: var(--primary-soft); }
 .load-more-btn:disabled { opacity: .6; cursor: default; }
+/* 底部加载状态：对齐桌面端 BottomLoadingState 的三种形态 */
+.bottom-loading-state { display: flex; align-items: center; justify-content: center; gap: 8px; color: var(--muted-strong); font-size: 12px; min-height: 22px; }
+.bottom-loading-state.reached-end { color: var(--muted); }
+.bottom-loading-state.error { color: var(--primary-ink); }
+.bottom-spinner { width: 12px; height: 12px; border: 2px solid var(--border); border-top-color: var(--primary); border-radius: 50%; animation: mf-spin .7s linear infinite; }
+@keyframes mf-spin { to { transform: rotate(360deg); } }
 .menu-btn { display: none; background: transparent; border: none; font-size: 20px; cursor: pointer; color: var(--text); }
 
 /* 搜索框与历史 */
@@ -212,10 +220,13 @@ body {
   -webkit-appearance: none; appearance: none; display: none;
 }
 
-/* 歌曲行收藏 */
-.row-fav { border: none; background: transparent; color: var(--muted); font-size: 17px; cursor: pointer; opacity: 0; transition: opacity .12s; padding: 0 4px; }
+/* 歌曲行操作区：对齐桌面端 MusicList 首列的 like/download 常驻图标 */
+.song-ops { display: flex; align-items: center; justify-content: flex-end; gap: 3px; flex: 0 0 auto; min-width: 0; }
+.row-fav { border: none; background: transparent; color: var(--muted); font-size: 17px; cursor: pointer; opacity: .75; transition: opacity .12s; padding: 0 4px; }
 .song-row:hover .row-fav, .row-fav.faved { opacity: 1; }
 .row-fav.faved, .fav-btn.faved { color: var(--primary); }
+.row-fav:focus-visible { outline: 2px solid var(--primary); outline-offset: 1px; border-radius: 4px; }
+.row-downloaded { color: var(--primary-ink); font-size: 13px; line-height: 1; opacity: .85; padding: 0 2px; cursor: default; }
 .song-art-ph { display: flex; align-items: center; justify-content: center; color: #bbb; font-size: 18px; }
 .song-art.art-failed, .sheet-cover.art-failed, .track-art.art-error { opacity: .25; }
 /* 封面彻底加载失败时由 JS 换成同尺寸占位块，别留一个半透明碎图图标 */
@@ -277,6 +288,10 @@ body {
 }
 .song-row:hover { background: var(--hover); }
 .song-row.playing { background: var(--primary-soft); }
+/* 多选态：对齐桌面端 tr[data-active] 的选中条，左侧强调条让卡片/表格两种视图都能一眼识别 */
+.song-row.selected { background: var(--primary-soft); box-shadow: inset 3px 0 0 var(--primary); }
+.song-row.selected:hover { background: var(--primary-soft); }
+.song-row.selected .song-index { color: var(--primary-ink); font-weight: 700; }
 .song-index { width: 24px; color: var(--muted-strong); font-size: 12px; text-align: center; flex-shrink: 0; }
 .song-art { width: 42px; height: 42px; border-radius: 6px; object-fit: cover; background: #e8e8ec; flex-shrink: 0; }
 .song-main { flex: 1; min-width: 0; }
@@ -1250,10 +1265,18 @@ body { background: linear-gradient(180deg, #fdfdfd 0%, #f7f7f9 100%); }
 .queue-list { flex: 1; overflow-y: auto; padding: 8px 8px 16px; }
 .queue-row {
   display: flex; align-items: center; gap: 10px; padding: 9px 10px; border-radius: 8px;
-  cursor: pointer; transition: background .12s; min-width: 0;
+  cursor: grab; transition: background .12s; min-width: 0; position: relative;
 }
 .queue-row:hover { background: var(--primary-soft); }
 .queue-row.playing { background: var(--primary-soft); }
+.queue-row.dragging { opacity: .45; cursor: grabbing; }
+/* 插入指示线：对齐桌面端 DragReceiver 的 2px 主色线 */
+.queue-row.drop-before::before, .queue-row.drop-after::after {
+  content: ""; position: absolute; left: 8px; right: 8px; height: 2px;
+  background: var(--primary); border-radius: 2px; pointer-events: none;
+}
+.queue-row.drop-before::before { top: -1px; }
+.queue-row.drop-after::after { bottom: -1px; }
 .queue-row .q-index { width: 20px; flex: 0 0 auto; text-align: center; font-size: 12px; color: var(--muted-strong); font-variant-numeric: tabular-nums; }
 .queue-row.playing .q-index { color: var(--primary); font-weight: 700; }
 .queue-row .q-main { flex: 1; min-width: 0; }
@@ -1485,7 +1508,9 @@ body { background: linear-gradient(180deg, #fdfdfd 0%, #f7f7f9 100%); }
 }
 .song-table-head .th:hover { color: var(--primary); background: var(--hover); }
 .song-table-head .th:focus-visible { outline: 2px solid var(--primary); outline-offset: 1px; }
-.song-table-head .th i { font-style: normal; opacity: .45; font-size: 10px; }
+/* 未排序时箭头默认隐藏，hover/focus 才浮现；已排序由下面的 data-state 规则常亮 */
+.song-table-head .th i { font-style: normal; opacity: 0; font-size: 10px; transition: opacity .12s; }
+.song-table-head .th:hover i, .song-table-head .th:focus-visible i { opacity: .6; }
 .song-table-head .th[data-state="asc"], .song-table-head .th[data-state="desc"] { color: var(--primary); }
 .song-table-head .th[data-state="asc"] i, .song-table-head .th[data-state="desc"] i { opacity: 1; }
 .song-table-head .th-actions { text-align: center; }
@@ -1509,7 +1534,7 @@ body { background: linear-gradient(180deg, #fdfdfd 0%, #f7f7f9 100%); }
   overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
 }
 .song-list.table-mode .song-duration { text-align: right; }
-.song-list.table-mode .row-fav { opacity: .65; }
+.song-list.table-mode .row-fav { opacity: .85; }
 .song-list.table-mode .play-hint { text-align: center; }
 
 @media (max-width: 720px) {

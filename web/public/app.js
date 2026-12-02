@@ -16,8 +16,23 @@ const PLAY_ERROR_MODES = ["auto", "pause", "skip"];
 let playErrorMode = PLAY_ERROR_MODES.includes(loadJSON("mf_play_error", "auto")) ? loadJSON("mf_play_error", "auto") : "auto";
 // 自动加载更多：对齐桌面端 normal.autoLoadMore，滚到搜索结果底部自动翻下一页
 let autoLoadMore = loadJSON("mf_auto_load_more", false) === true;
+// 搜索大小写敏感：对齐桌面端 playMusic.caseSensitiveInSearch。
+let caseSensitiveSearch = loadJSON("mf_case_sensitive", false) === true;
+// 音质档位与缺失策略：对齐桌面端 defaultQuality / whenQualityMissing。
+const QUALITY_ORDER = ["low", "standard", "high", "super"];
+const QUALITY_FALLBACK_MODES = ["lower", "higher", "skip"];
+const savedQualityMissing = loadJSON("mf_quality_missing", "lower");
+let qualityMissingMode = QUALITY_FALLBACK_MODES.includes(savedQualityMissing) ? savedQualityMissing : "lower";
+// 点击歌曲列表的行为：对齐桌面端 playMusic.clickMusicList。
+// normal = 追加到当前队列并播放；replace = 用整个列表替换队列（Web 原有默认）。
+const CLICK_MODES = ["normal", "replace"];
+const savedClickMode = loadJSON("mf_click_mode", "replace");
+let clickMusicList = CLICK_MODES.includes(savedClickMode) ? savedClickMode : "replace";
 let playlist = [];
 let currentIndex = -1;
+// DOM 行索引与队列索引在「追加到队列」模式下会分叉：
+// 当前歌在 playlist 末尾，但用户点击的是列表第 i 行，高亮/滚动必须跟 DOM 行。
+let currentRowIndex = -1;
 // ── 播放模式 / 倍速 / 队列：对齐桌面端 track-player 的 RepeatMode ──
 // 桌面端三态：queue-repeat（列表循环）/ loop（单曲循环）/ shuffle（随机）。
 // 持久化，刷新后保持；随机模式维护历史栈，让「上一首」仍能回到刚听过的那首。
@@ -133,6 +148,17 @@ function sameSong(a, b) {
 // 播放器缺这一块时用户只能靠记忆回忆"上次那首叫什么"，换设备更是完全找不回。
 const RECENT_MAX = 100;   // 上限 100 条：够回溯，又不至于把 localStorage 撑爆
 let recentPlays = loadArrJSON("mf_recent_plays");
+// 已下载标记：桌面端 MusicDownloaded 常驻在歌曲行操作区。
+// 缓存成 Set 避免每渲染一行都遍历下载记录；写入下载记录时统一失效。
+let downloadedKeys = null;
+function downloadedKeysSet() {
+  if (!downloadedKeys) {
+    downloadedKeys = new Set(loadArrJSON("mf_downloads")
+      .filter((d) => d && d.status === "done" && d.key).map((d) => d.key));
+  }
+  return downloadedKeys;
+}
+function invalidateDownloadedKeys() { downloadedKeys = null; }
 
 /** 统一切换当前歌曲列表：playlist 必须与界面展示的 __songs 同步，否则"下一首"会播放上一个视图的歌 */
 function setCurrentList(songs) {
@@ -150,6 +176,7 @@ function setCurrentList(songs) {
   } else {
     currentIndex = -1;
   }
+  currentRowIndex = currentIndex;
 }
 // ── 播放模式 / 倍速 ───────────────────────────────────
 function syncRepeatBtn() {
@@ -181,9 +208,78 @@ function setPlaybackRate(rate) {
 }
 
 // ── 播放队列面板（对齐桌面端 Panel/PlayList）─────────────────
+let queueDragFrom = -1;
+let queueDropIndex = -1;
+/** 拖拽重排：维持与桌面端 DragReceiver._onDrop 相同的插入语义 */
+function reorderQueue(from, to) {
+  const n = playlist.length;
+  if (from < 0 || from >= n || to < 0 || to > n || from === to) return false;
+  const insert = to > from ? to - 1 : to;
+  if (insert === from) return false;
+  const playingIndex = currentIndex;
+  const moved = playlist.splice(from, 1)[0];
+  // 正在播的歌没有重新解析，只是它在数组里的位置变了 —— 索引必须跟着走，
+  // 否则「下一首」会从错误的位置开始，甚至重播/跳过当前歌。
+  if (playingIndex === from) currentIndex = insert;
+  else if (from < playingIndex && insert >= playingIndex) currentIndex--;
+  else if (from > playingIndex && insert <= playingIndex) currentIndex++;
+  playlist.splice(insert, 0, moved);
+  window.__songs = playlist;
+  renderQueue();
+  return true;
+}
+function clearQueueDropHint() {
+  document.querySelectorAll("#queueList .drop-before, #queueList .drop-after")
+    .forEach((el) => el.classList.remove("drop-before", "drop-after"));
+}
+function bindQueueDrag() {
+  const list = $("queueList");
+  if (!list || list._dragBound) return;
+  list._dragBound = true;
+  list.addEventListener("dragstart", (e) => {
+    const row = e.target.closest && e.target.closest(".queue-row");
+    if (!row) return;
+    queueDragFrom = Number(row.dataset.i);
+    queueDropIndex = queueDragFrom;
+    if (e.dataTransfer) {
+      e.dataTransfer.effectAllowed = "move";
+      try { e.dataTransfer.setData("text/plain", String(queueDragFrom)); } catch {}
+    }
+    requestAnimationFrame(() => row.classList.add("dragging"));
+  });
+  list.addEventListener("dragover", (e) => {
+    if (queueDragFrom < 0) return;
+    e.preventDefault();
+    const row = e.target.closest && e.target.closest(".queue-row");
+    clearQueueDropHint();
+    if (!row) { queueDropIndex = playlist.length; return; }
+    const i = Number(row.dataset.i);
+    const rect = row.getBoundingClientRect();
+    const after = e.clientY > rect.top + rect.height / 2;
+    queueDropIndex = after ? i + 1 : i;
+    row.classList.add(after ? "drop-after" : "drop-before");
+  });
+  list.addEventListener("drop", (e) => {
+    if (queueDragFrom < 0) return;
+    e.preventDefault();
+    const from = queueDragFrom;
+    const to = queueDropIndex;
+    queueDragFrom = -1;
+    queueDropIndex = -1;
+    clearQueueDropHint();
+    if (reorderQueue(from, to)) toast("播放顺序已更新");
+  });
+  list.addEventListener("dragend", () => {
+    queueDragFrom = -1;
+    queueDropIndex = -1;
+    clearQueueDropHint();
+    document.querySelectorAll("#queueList .dragging").forEach((el) => el.classList.remove("dragging"));
+  });
+}
 function renderQueue() {
   const list = $("queueList");
   if (!list) return;
+  bindQueueDrag();
   $("queueCount").textContent = String(playlist.length);
   $("queueTotal").textContent = String(playlist.length);
   if (!playlist.length) {
@@ -191,7 +287,7 @@ function renderQueue() {
     return;
   }
   list.innerHTML = playlist.map((s, i) => `
-    <div class="queue-row${i === currentIndex ? " playing" : ""}" data-i="${i}" tabindex="0" role="button" aria-label="播放：${esc(s.title || "未命名")}">
+    <div class="queue-row${i === currentIndex ? " playing" : ""}" data-i="${i}" draggable="true" tabindex="0" role="button" aria-label="拖动排序；播放：${esc(s.title || "未命名")}">
       <span class="q-index">${i === currentIndex ? "♪" : i + 1}</span>
       <div class="q-main">
         <div class="q-title">${esc(s.title || "未命名")}</div>
@@ -213,13 +309,14 @@ function toggleQueuePanel(force) {
 }
 function closeQueue() { toggleQueuePanel(false); }
 /** 加入队列：供右键菜单「下一首播放」等入口复用，不打断当前播放 */
-function addToQueue(songs) {
+function addToQueue(songs, quiet = false) {
   const items = (Array.isArray(songs) ? songs : [songs]).filter((s) => s && typeof s === "object");
   if (!items.length) return;
   playlist.push(...items);
   window.__songs = playlist;
   renderQueue();
-  toast(`已加入播放队列 ${items.length} 首`);
+  // 列表点击「追加到队列」会紧接着播放这首，此时再弹一条「已加入队列」是噪音。
+  if (!quiet) toast(`已加入播放队列 ${items.length} 首`);
 }
 function removeFromQueue(index) {
   if (index < 0 || index >= playlist.length) return;
@@ -1092,6 +1189,39 @@ async function api(url, options, opts = {}) {
 }
 
 /**
+ * 获取播放地址，并在「该音质不存在」时按桌面端 whenQualityMissing 策略回退。
+ * 只有 404（资源不存在）才回退：502/504 是临时故障，换音质重试只会放大上游压力。
+ */
+async function resolveMediaUrl(song, opts = {}) {
+  const selected = $("quality").value;
+  const base = QUALITY_ORDER.includes(selected) ? selected : "standard";
+  let candidates;
+  if (qualityMissingMode === "skip") candidates = [base];
+  else if (qualityMissingMode === "higher") candidates = QUALITY_ORDER.slice(QUALITY_ORDER.indexOf(base));
+  else candidates = QUALITY_ORDER.slice(0, QUALITY_ORDER.indexOf(base) + 1).reverse();
+  let lastErr = null;
+  for (const q of candidates) {
+    try {
+      const r = await api("/api/url", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ platform: song.platform, song, quality: q }),
+      }, opts);
+      if (!r.error && r.url) {
+        if (q !== base) toast(`当前音质不可用，已回退到「${QUALITY_LABELS[q]?.full || q}」`);
+        return r;
+      }
+      lastErr = new Error(r.error || "未找到音源");
+      lastErr.status = 404;
+    } catch (e) {
+      if (e && e.status === 404) { lastErr = e; continue; }
+      throw e;
+    }
+  }
+  throw lastErr || new Error("未找到音源");
+}
+
+/**
  * 自动音源选择：根据实测状态（sourceStatus）动态挑选稳定源，替代写死的 4 个默认源。
  *  - 推荐种子中未失效的优先保留
  *  - 其他实测有结果（ok）的源依次补充，最多 AUTO_SOURCE_LIMIT 个
@@ -1678,8 +1808,32 @@ function bindMediaCards() {
   });
 }
 
+/** 搜索结果底部状态：对齐桌面端 BottomLoadingState 的 加载更多/加载中/已到底 三态 */
+function bottomLoadingState(st, hasMore, count, unit = "首") {
+  if (st.error) return `<div class="load-more-wrap"><div class="bottom-loading-state error">
+    加载失败：${esc(st.error)} <button class="retry-btn" onclick="loadMoreSearch()">重试</button>
+  </div></div>`;
+  if (st.loading) return `<div class="load-more-wrap"><div class="bottom-loading-state">
+    <span class="bottom-spinner" aria-hidden="true"></span>正在加载第 ${st.page + 1} 页...
+  </div></div>`;
+  if (hasMore) return `<div class="load-more-wrap"><button class="load-more-btn" onclick="loadMoreSearch()">加载更多 · 第 ${st.page + 1} 页</button></div>`;
+  return `<div class="load-more-wrap"><div class="bottom-loading-state reached-end">已到底 · 共 ${count} ${unit}</div></div>`;
+}
 function renderSearchResult(st) {
-  const { kw, groups } = st;
+  const { kw } = st;
+  // 大小写敏感只在展示层过滤：上游插件大多自己做模糊搜索，
+  // 我们不能把「区分大小写」塞进 /api/search 的 URL 里指望它们都懂。
+  // 保留 st.groups 原样，加载更多仍能拿到完整分页数据。
+  const groups = caseSensitiveSearch
+    ? st.groups.map((g) => {
+      if (g.error) return g;
+      const data = (g.data || []).filter((item) => {
+        const fields = [item.title, item.name, item.artist, item.album, item.description];
+        return fields.some((v) => String(v ?? "").includes(kw));
+      });
+      return { ...g, data };
+    })
+    : st.groups;
   // 专辑/歌手/歌单：桌面端 SearchResult 的卡片视图，不是歌曲列表
   if (st.type && st.type !== "music") {
     const label = { album: "专辑", artist: "歌手", sheet: "歌单" }[st.type] || "结果";
@@ -1711,7 +1865,7 @@ function renderSearchResult(st) {
     }
     const hasMore = groups.some((g) => g.isEnd === false);
     $("content").innerHTML = `<div class="info-bar">搜索「<b>${esc(kw)}</b>」· ${window.__mediaItems.length} 个${label}结果</div>${cards}` +
-      (hasMore ? `<div class="load-more-wrap"><button class="load-more-btn" onclick="loadMoreSearch()">加载更多 · 第 ${st.page + 1} 页</button></div>` : "");
+      bottomLoadingState(st, hasMore, window.__mediaItems.length, "个结果");
     bindMediaCards();
     setCurrentList([]); // 非歌曲结果不该让「下一首」播放上一次的列表
     return;
@@ -1739,7 +1893,7 @@ function renderSearchResult(st) {
         <div class="song-list" id="${gid}"${isCollapsed ? " hidden" : ""}>${g.data.map((s) => songRow(s, idx++)).join("")}</div>
       </div>`;
     }).join("") +
-    (hasMore ? `<div class="load-more-wrap"><button class="load-more-btn" onclick="loadMoreSearch()">加载更多 · 第 ${st.page + 1} 页</button></div>` : "");
+    bottomLoadingState(st, hasMore, groups.reduce((n, g) => n + (g.data || []).length, 0));
   setCurrentList(groups.flatMap((g) => g.data || []));
   bindSongRows();
   bindGroupToggles();
@@ -1750,13 +1904,13 @@ async function loadMoreSearch() {
   const st = searchMoreState;
   if (!st || st.loading) return;
   st.loading = true;
+  st.error = null;
+  renderSearchResult(st); // 底部立刻切成「加载中」，别让按钮看起来还能再点一次
   // 捕获发起时的搜索序号：翻页请求飞行中用户可能搜了新词（doSearch 递增 searchSeq
   // 并换掉 searchMoreState）。若不校验，旧翻页回来后会用旧 st 重绘 content，
   // 把用户刚看到的新搜索结果整个覆盖回旧词——界面凭空倒退。
   const seq = searchSeq;
   const next = st.page + 1;
-  const btn = document.querySelector(".load-more-btn");
-  if (btn) { btn.disabled = true; btn.textContent = "加载中..."; }
   try {
     const r = await api(`/api/search?keyword=${encodeURIComponent(st.kw)}&page=${next}&platform=${st.sources}&type=${st.type || "music"}`, undefined, { fresh: true });
     // 新搜索已发起 或 状态对象已被换掉（视图切换等）：丢弃这次过期结果，
@@ -1771,12 +1925,15 @@ async function loadMoreSearch() {
       if (g.isEnd !== undefined) old.isEnd = g.isEnd;
     });
     st.page = next;
+    st.loading = false;
     renderSearchResult(st);
     toast(`已加载第 ${next} 页`);
   } catch (e) {
     if (seq !== searchSeq || searchMoreState !== st) return; // 过期请求的失败也不该弹给用户
+    st.loading = false;
+    st.error = e.message || "加载失败";
+    renderSearchResult(st); // 底部保留「加载失败 + 重试」，不能只靠一闪而过的 toast
     toast("加载更多失败：" + e.message, "error");
-    if (btn) { btn.disabled = false; btn.textContent = `加载更多 · 第 ${next} 页`; }
   } finally {
     st.loading = false; // 旧对象即使过期也要解锁，避免它永远停在 loading 态（虽然已被丢弃）
   }
@@ -1869,17 +2026,69 @@ function songRow(s, i, opt = {}) {
     <span class="cell-album">${esc(s.album || "")}</span>
     <div class="song-duration">${s.duration ? fmtTime(s.duration) : ""}</div>
     <span class="cell-platform">${esc(s.platform || "")}</span>
-    <button class="row-fav ${fav ? "faved" : ""}" data-fav="${i}" title="收藏" aria-label="${fav ? "取消收藏" : "收藏"}：${esc(s.title)}" aria-pressed="${fav}">${fav ? "♥" : "♡"}</button>
+    <div class="song-ops">
+      ${downloadedKeysSet().has(favKey(s)) ? `<span class="row-downloaded" title="已下载到本地" aria-label="已下载到本地">↓</span>` : ""}
+      <button class="row-fav ${fav ? "faved" : ""}" data-fav="${i}" title="收藏" aria-label="${fav ? "取消收藏" : "收藏"}：${esc(s.title)}" aria-pressed="${fav}">${fav ? "♥" : "♡"}</button>
+    </div>
     <div class="play-hint">▶</div>
   </div>`;
 }
 
+// ── 列表多选（对齐桌面端 MusicList 的 Ctrl+A / Shift / Ctrl）──────
+// 桌面端用 activeItems:Set<rowIndex> 管理选中态。Web 没有虚拟列表，
+// 但同一份数据可能被渲染成卡片/表格两种 DOM，所以选中态只存索引，
+// 每次通过 applyRowSelection 同步到当前 DOM，避免 DOM 节点换掉后状态丢失。
+let selectedRows = new Set();
+let lastSelectedRow = -1;
+function clearRowSelection() { selectedRows = new Set(); lastSelectedRow = -1; }
+function applyRowSelection() {
+  document.querySelectorAll("#content .song-row:not(.download-row)").forEach((row) => {
+    const on = selectedRows.has(Number(row.dataset.i));
+    row.classList.toggle("selected", on);
+    row.setAttribute("aria-selected", String(on));
+  });
+}
+function updateRowSelection(i, evt) {
+  const songs = window.__songs || [];
+  if (i < 0 || i >= songs.length) return;
+  if (evt.shiftKey) {
+    // 桌面端以 lastActiveIndex 为锚点做区间选择；没有锚点时退化为当前行。
+    const start = lastSelectedRow >= 0 ? lastSelectedRow : i;
+    selectedRows = new Set();
+    for (let k = Math.min(start, i); k <= Math.max(start, i); k++) selectedRows.add(k);
+  } else if (evt.ctrlKey || evt.metaKey) {
+    // macOS 上 Command 与 Windows 的 Ctrl 等价，别让 Mac 用户没法多选。
+    if (selectedRows.has(i)) selectedRows.delete(i);
+    else selectedRows.add(i);
+    lastSelectedRow = i;
+  } else {
+    selectedRows = new Set([i]);
+    lastSelectedRow = i;
+  }
+  applyRowSelection();
+}
+function selectedSongs() {
+  const songs = window.__songs || [];
+  return [...selectedRows].filter((i) => i >= 0 && i < songs.length).sort((a, b) => a - b).map((i) => songs[i]);
+}
+
 // ── 歌曲右键菜单（对齐桌面端 showMusicContextMenu）───────────
 let ctxSong = null;
+let ctxSongs = [];
 let ctxExtra = [];
+function placeContextMenu(menu, x, y) {
+  menu.style.display = "flex";
+  // 贴边时向内收，避免菜单超出视口被裁切
+  const rect = menu.getBoundingClientRect();
+  menu.style.left = Math.max(8, Math.min(x, window.innerWidth - rect.width - 8)) + "px";
+  menu.style.top = Math.max(8, Math.min(y, window.innerHeight - rect.height - 8)) + "px";
+  const first = menu.querySelector(".ctx-item");
+  if (first) first.focus();
+}
 function showContextMenu(x, y, song, extra = []) {
   if (!song) return;
   ctxSong = song;
+  ctxSongs = [];
   ctxExtra = extra;
   const menu = $("ctxMenu");
   const fav = favorites.some((f) => favKey(f) === favKey(song));
@@ -1897,18 +2106,44 @@ function showContextMenu(x, y, song, extra = []) {
     <button class="ctx-item" role="menuitem" data-action="copy"><span class="ctx-icon">⧉</span>复制歌曲信息</button>
     ${song._local ? "" : `<button class="ctx-item" role="menuitem" data-action="download"><span class="ctx-icon">⬇</span>下载到本地</button>`}
     ${extra.map((it) => `<button class="ctx-item" role="menuitem" data-action="${esc(it.action)}"><span class="ctx-icon">${esc(it.icon || "•")}</span>${esc(it.label)}</button>`).join("")}`;
-  menu.style.display = "flex";
-  // 贴边时向内收，避免菜单超出视口被裁切
-  const rect = menu.getBoundingClientRect();
-  menu.style.left = Math.max(8, Math.min(x, window.innerWidth - rect.width - 8)) + "px";
-  menu.style.top = Math.max(8, Math.min(y, window.innerHeight - rect.height - 8)) + "px";
-  const first = menu.querySelector(".ctx-item");
-  if (first) first.focus();
+  placeContextMenu(menu, x, y);
+}
+/** 批量右键：菜单项与桌面端 showMusicContextMenu(array) 保持一致 */
+function showBatchContextMenu(x, y, songs) {
+  const items = songs.filter((s) => s && s.title);
+  if (!items.length) return;
+  ctxSong = items[0];
+  ctxSongs = items;
+  ctxExtra = [];
+  const menu = $("ctxMenu");
+  menu.innerHTML = `
+    <div class="ctx-head">
+      <div class="ctx-title">已选中 ${items.length} 首歌曲</div>
+      <div class="ctx-sub">批量操作 · Ctrl/⌘ 点选，Shift 连选</div>
+    </div>
+    <button class="ctx-item" role="menuitem" data-action="batch:next"><span class="ctx-icon">⏭</span>下一首播放</button>
+    <button class="ctx-item" role="menuitem" data-action="batch:sheet"><span class="ctx-icon">＋</span>添加到歌单</button>
+    <button class="ctx-item" role="menuitem" data-action="batch:download"><span class="ctx-icon">⬇</span>下载到本地</button>
+    <div class="ctx-divider"></div>
+    <button class="ctx-item" role="menuitem" data-action="batch:clear"><span class="ctx-icon">✕</span>取消选择</button>`;
+  placeContextMenu(menu, x, y);
+}
+/** 侧栏树等非歌曲对象的右键菜单：只显示传入的操作，不混入播放/收藏项 */
+function showSimpleContextMenu(x, y, title, items) {
+  if (!items.length) return;
+  ctxSong = { title: String(title || "") };
+  ctxSongs = [];
+  ctxExtra = items;
+  const menu = $("ctxMenu");
+  menu.innerHTML = `<div class="ctx-head"><div class="ctx-title">${esc(title || "")}</div></div>` +
+    items.map((it) => `<button class="ctx-item" role="menuitem" data-action="${esc(it.action)}"><span class="ctx-icon">${esc(it.icon || "•")}</span>${esc(it.label)}</button>`).join("");
+  placeContextMenu(menu, x, y);
 }
 function hideContextMenu() {
   const menu = $("ctxMenu");
   if (menu) menu.style.display = "none";
   ctxSong = null;
+  ctxSongs = [];
   ctxExtra = [];
 }
 // ── 歌单体系（对齐桌面端 MusicSheet / MySheets / StarredSheets）──
@@ -1979,17 +2214,54 @@ function unstarSheet(platform, id) {
   renderSheetTree();
   toast("已取消收藏");
 }
+/** 侧栏树右键：桌面端 MySheets / StarredSheets 都有 onContextMenu */
+function bindTreeContextMenu(box, resolve) {
+  if (!box || box._ctxBound) return;
+  box._ctxBound = true;
+  box.addEventListener("contextmenu", (e) => {
+    const item = e.target.closest && e.target.closest(".tree-item");
+    if (!item) return;
+    e.preventDefault();
+    resolve(item, e.clientX, e.clientY);
+  });
+  // 键盘用户用 Menu / Shift+F10 打开同一菜单
+  box.addEventListener("keydown", (e) => {
+    if (e.key !== "ContextMenu" && !(e.shiftKey && e.key === "F10")) return;
+    const item = e.target.closest && e.target.closest(".tree-item");
+    if (!item) return;
+    e.preventDefault();
+    const rect = item.getBoundingClientRect();
+    resolve(item, rect.left + 24, rect.top + 20);
+  });
+}
 function renderSheetTree() {
   const box = $("sheetList");
   if (!box) return;
   box.innerHTML = localSheets.length
     ? localSheets.map((s) => `<div class="tree-item${currentView === "sheet" && navSheetId === s.id ? " active" : ""}" data-sheet="${esc(s.id)}" tabindex="0" role="button" title="${esc(s.title)}"><span class="tree-icon">${s.id === "__favorites__" ? "♥" : "♪"}</span><span class="tree-name">${esc(s.title)}</span><span class="tree-count">${s.songs.length}</span></div>`).join("")
     : `<div class="tree-empty">还没有本地歌单</div>`;
+  bindTreeContextMenu(box, (item, x, y) => {
+    const id = item.dataset.sheet;
+    const sheet = findSheet(id);
+    if (!sheet || id === "__favorites__") return; // 桌面端默认收藏歌单不提供重命名/删除
+    showSimpleContextMenu(x, y, sheet.title, [
+      { action: "custom:renameSheet", icon: "✎", label: "重命名歌单", onClick: () => renameSheetById(id) },
+      { action: "custom:deleteSheet", icon: "🗑", label: "删除歌单", onClick: () => deleteSheetById(id) },
+    ]);
+  });
   const starBox = $("starredList");
   if (starBox) {
     starBox.innerHTML = starredSheets.length
       ? starredSheets.map((s) => `<div class="tree-item${currentView === "starredSheet" && navSheetId === `${s.platform}::${s.id}` ? " active" : ""}" data-star="${esc(`${s.platform}::${s.id}`)}" tabindex="0" role="button" title="${esc(s.title)}"><span class="tree-icon">✦</span><span class="tree-name">${esc(s.title)}</span></div>`).join("")
       : `<div class="tree-empty">还没有收藏的歌单</div>`;
+    bindTreeContextMenu(starBox, (item, x, y) => {
+      const key = item.dataset.star;
+      const sheet = starredSheets.find((s) => `${s.platform}::${s.id}` === key);
+      if (!sheet) return;
+      showSimpleContextMenu(x, y, sheet.title, [
+        { action: "custom:unstarSheet", icon: "✕", label: "取消收藏歌单", onClick: () => unstarSheetByKey(key) },
+      ]);
+    });
   }
 }
 let navSheetId = null; // 当前打开的歌单 id（本地歌单或 platform::id）
@@ -2003,6 +2275,48 @@ function syncTreeNav(view) {
   document.querySelectorAll(".nav-item").forEach((b) => b.classList.toggle("active", b.dataset.view === view));
   // 刷新恢复期间不写历史，否则每刷新一次就多一条记录
   if (!navRestoring && location.hash.slice(1) !== view) history.pushState(null, "", "#" + view);
+}
+
+/** 重命名本地歌单：详情页按钮与侧栏右键菜单共用同一份逻辑 */
+function renameSheetById(id) {
+  const sheet = findSheet(id);
+  if (!sheet) return;
+  showModal({ title: "重命名歌单", message: "给歌单起个新名字", priority: true,
+    hint: `当前名称：${sheet.title}`,
+    buttons: [{ label: "取消" }, { label: "保存", primary: true, onClick: () => {} }] });
+  // showModal 的按钮不支持输入，用内联输入框替换说明区
+  const msg = $("modalMsg");
+  msg.innerHTML = `<input id="sheetRenameInput" maxlength="30" value="${esc(sheet.title)}" style="width:100%;padding:8px 10px;border:1px solid var(--border);border-radius:6px;background:var(--panel);color:var(--text)">`;
+  const ok = $("modalActions").querySelector(".primary");
+  ok.onclick = () => {
+    const v = $("sheetRenameInput").value.trim();
+    if (!v) return toast("名称不能为空", "error");
+    sheet.title = v.slice(0, 30);
+    persistSheets(); renderSheetTree(); hideModal();
+    // 只有当前正打开这张歌单时才重绘详情页；从侧栏右键改名不该跳走用户当前页面。
+    if (currentView === "sheet" && navSheetId === id) renderSheetView(id);
+    toast("已重命名");
+  };
+}
+function deleteSheetById(id) {
+  const sheet = findSheet(id);
+  if (!sheet) return;
+  showModal({ title: "删除歌单", message: `确定删除「${sheet.title}」？歌曲本身不会从其他歌单移除。`, priority: true,
+    buttons: [{ label: "取消" }, { label: "删除", primary: true, onClick: () => {
+      localSheets = localSheets.filter((s) => s.id !== id);
+      persistSheets();
+      if (navSheetId === id) navSheetId = null;
+      renderSheetTree();
+      if (currentView === "sheet") switchView("favorites");
+      toast("歌单已删除");
+    } }] });
+}
+function unstarSheetByKey(key) {
+  const [platform, ...rest] = key.split("::");
+  const id = rest.join("::");
+  if (!platform || !id) return;
+  unstarSheet(platform, id);
+  if (navSheetId === key) { navSheetId = null; switchView("favorites"); }
 }
 
 // 歌单详情（本地）
@@ -2026,34 +2340,8 @@ function renderSheetView(id) {
   bindSongRows();
   renderSheetTree();
   $("sheetPlayAll").onclick = () => { if (sheet.songs.length) playIndex(0); else toast("歌单是空的"); };
-  $("sheetRename").onclick = () => {
-    showModal({ title: "重命名歌单", message: "给歌单起个新名字", priority: true,
-      hint: `当前名称：${sheet.title}`,
-      buttons: [
-        { label: "取消" },
-        { label: "保存", primary: true, onClick: () => {} },
-      ] });
-    // showModal 的按钮不支持输入，用内联输入框替换说明区
-    const msg = $("modalMsg");
-    msg.innerHTML = `<input id="sheetRenameInput" maxlength="30" value="${esc(sheet.title)}" style="width:100%;padding:8px 10px;border:1px solid var(--border);border-radius:6px;background:var(--panel);color:var(--text)">`;
-    const ok = $("modalActions").querySelector(".primary");
-    ok.onclick = () => {
-      const v = $("sheetRenameInput").value.trim();
-      if (!v) return toast("名称不能为空", "error");
-      sheet.title = v.slice(0, 30);
-      persistSheets(); renderSheetTree();
-      hideModal(); renderSheetView(id);
-      toast("已重命名");
-    };
-  };
-  $("sheetDelete").onclick = () => {
-    showModal({ title: "删除歌单", message: `确定删除「${sheet.title}」？歌曲本身不会从其他歌单移除。`, priority: true,
-      buttons: [{ label: "取消" }, { label: "删除", primary: true, onClick: () => {
-        localSheets = localSheets.filter((s) => s.id !== id);
-        persistSheets(); navSheetId = null; renderSheetTree(); switchView("favorites");
-        toast("歌单已删除");
-      } }] });
-  };
+  $("sheetRename").onclick = () => renameSheetById(id);
+  $("sheetDelete").onclick = () => deleteSheetById(id);
 }
 
 // 收藏歌单详情：用保存的 sheet 对象重新走在线加载
@@ -2283,6 +2571,9 @@ function bindSongRows() {
   // 每次渲染后都要重挂表头与歌曲引用：innerHTML 换掉的节点是全新的，
   // 旧表头/旧 _song 引用会随节点一起消失。这段必须在守卫之前。
   applyListView();
+  // 内容被整体替换，旧索引指向的是另一批歌曲，必须清空选中态，
+  // 否则切到搜索结果后右键会把上一页的歌当成本页批量操作对象。
+  clearRowSelection();
   // 防重复绑定：innerHTML 换掉了子节点，但容器上的监听器还在，
   // 每次搜索都绑一次会让同一个点击被处理 N 次。
   if (root._songRowsBound) return;
@@ -2303,8 +2594,25 @@ function bindSongRows() {
     const row = e.target.closest && e.target.closest(".song-row");
     // 下载记录行复用 .song-row 的视觉，但不是可播放歌曲，必须排除
     if (!row || row.classList.contains("download-row")) return;
-    playlist = window.__songs || [];
-    playIndex(+row.dataset.i);
+    const i = Number(row.dataset.i);
+    // 修饰键点击只改变选中态，不播放 —— 与桌面端 MusicList 的 Ctrl/Shift 语义一致。
+    // 普通点击保持 Web 原有的单击播放习惯（触屏没有双击概念）。
+    if (e.ctrlKey || e.metaKey || e.shiftKey) {
+      e.preventDefault();
+      updateRowSelection(i, e);
+      return;
+    }
+    clearRowSelection();
+    applyRowSelection();
+    if (clickMusicList === "normal") {
+      // 桌面端 normal：把这一首追加到当前队列并播放它，不清空用户已排好的后面几首。
+      addToQueue((window.__songs || [])[i], true);
+      // rowIndex 是 DOM 行位置，i 是队列末尾位置；两者必须分开传给 playIndex
+      playIndex(playlist.length - 1, { song: (window.__songs || [])[i], rowIndex: i });
+    } else {
+      playlist = window.__songs || [];
+      playIndex(i);
+    }
   });
 
   // Enter/空格激活。必须 stopPropagation：否则全局快捷键的空格会同时
@@ -2318,7 +2626,10 @@ function bindSongRows() {
       e.preventDefault();
       e.stopPropagation();
       const rect = row.getBoundingClientRect();
-      showContextMenu(rect.left + 40, rect.top + 24, (window.__songs || [])[+row.dataset.i]);
+      const i = Number(row.dataset.i);
+      const picked = selectedSongs();
+      if (picked.length > 1) showBatchContextMenu(rect.left + 40, rect.top + 24, picked);
+      else showContextMenu(rect.left + 40, rect.top + 24, (window.__songs || [])[i]);
       return;
     }
     if (e.key !== "Enter" && e.code !== "Space") return;
@@ -2333,7 +2644,11 @@ function bindSongRows() {
     // 下载记录行复用 .song-row 的视觉，但不是可播放歌曲，必须排除
     if (!row || row.classList.contains("download-row")) return;
     e.preventDefault();
-    const song = (window.__songs || [])[+row.dataset.i];
+    const i = Number(row.dataset.i);
+    const song = (window.__songs || [])[i];
+    const picked = selectedSongs();
+    // 多选状态下右键菜单作用于整批；桌面端在 activeItems.size > 1 时也是这个语义。
+    if (picked.length > 1) { showBatchContextMenu(e.clientX, e.clientY, picked); return; }
     const extra = [];
     if (currentView === "sheet" && navSheetId) extra.push({
       action: "custom:removeFromSheet", icon: "✕", label: "从此歌单移除",
@@ -2351,6 +2666,26 @@ function bindSongRows() {
     showContextMenu(e.clientX, e.clientY, song, extra);
   });
 }
+
+/**
+ * Ctrl/⌘+A 全选当前列表（对齐桌面端 hotkeys("Ctrl+A", "music-list")）。
+ * 输入框里的 Ctrl+A 必须保留为「选中文本」，不能抢走；焦点在列表或内容区才生效。
+ */
+document.addEventListener("keydown", (e) => {
+  if (!(e.ctrlKey || e.metaKey) || (e.key || "").toLowerCase() !== "a") return;
+  const active = document.activeElement;
+  if (active && (active.matches && (active.matches("input, textarea, select") || active.isContentEditable))) return;
+  const inList = active && active.closest && active.closest("#content .song-row");
+  const hasVisibleRows = document.querySelector("#content .song-row:not(.download-row)");
+  if (!inList && !hasVisibleRows) return;
+  e.preventDefault();
+  const n = (window.__songs || []).length;
+  if (!n) return;
+  selectedRows = new Set(Array.from({ length: n }, (_, i) => i));
+  lastSelectedRow = n - 1;
+  applyRowSelection();
+  announce(`已选中 ${n} 首歌曲`);
+});
 
 /**
  * 搜索结果分组折叠。
@@ -2573,7 +2908,8 @@ const BACKUP_KEYS = ["mf_favorites", "mf_history", "mf_recent_plays", "mf_sheets
   "mf_volume", "mf_remember_volume", "mf_nav_state", "mf_collapsed_groups",
   // 桌面歌词样式、列表视图、歌词关联、本地音乐视图都是用户调过/建过的数据，换设备/重装后要跟着备份走
   "mf_dl_config", "mf_list_view", "mf_linked_lyrics", "mf_local_view",
-  "mf_play_error", "mf_auto_load_more", "mf_history_max", "mf_hidden_cols"];
+  "mf_play_error", "mf_auto_load_more", "mf_history_max", "mf_hidden_cols", "mf_click_mode", "mf_case_sensitive",
+  "mf_quality_missing"];
 function exportBackup() {
   const data = {};
   BACKUP_KEYS.forEach((k) => { const v = localStorage.getItem(k); if (v !== null) data[k] = v; });
@@ -2653,6 +2989,17 @@ function renderSettings() {
         </div>
         <div class="settings-row">
           <div class="settings-info">
+            <div class="settings-label">音质缺失时</div>
+            <div class="settings-desc">当前音质没有音源时，回退到更低/更高音质，或直接跳过</div>
+          </div>
+          <select id="setQualityMissing" aria-label="音质缺失时">
+            <option value="lower"${qualityMissingMode === "lower" ? " selected" : ""}>回退更低音质</option>
+            <option value="higher"${qualityMissingMode === "higher" ? " selected" : ""}>尝试更高音质</option>
+            <option value="skip"${qualityMissingMode === "skip" ? " selected" : ""}>不回退</option>
+          </select>
+        </div>
+        <div class="settings-row">
+          <div class="settings-info">
             <div class="settings-label">记住音量</div>
             <div class="settings-desc">下次打开时恢复上次的音量</div>
           </div>
@@ -2669,6 +3016,24 @@ function renderSettings() {
             <option value="pause"${playErrorMode === "pause" ? " selected" : ""}>暂停</option>
             <option value="skip"${playErrorMode === "skip" ? " selected" : ""}>跳下一首</option>
           </select>
+        </div>
+        <div class="settings-row">
+          <div class="settings-info">
+            <div class="settings-label">点击歌曲列表时</div>
+            <div class="settings-desc">追加到当前队列 / 用整个列表替换队列，对齐桌面端的「双击歌单列表」</div>
+          </div>
+          <select id="setClickMode" aria-label="点击歌曲列表时">
+            <option value="normal"${clickMusicList === "normal" ? " selected" : ""}>追加到队列</option>
+            <option value="replace"${clickMusicList === "replace" ? " selected" : ""}>替换整个队列</option>
+          </select>
+        </div>
+        <div class="settings-row">
+          <div class="settings-info">
+            <div class="settings-label">搜索区分大小写</div>
+            <div class="settings-desc">开启后只显示歌名/歌手/专辑与关键词大小写完全一致的结果</div>
+          </div>
+          <button class="switch" id="setCaseSensitive" role="switch" aria-checked="${caseSensitiveSearch}"
+            aria-label="搜索区分大小写"></button>
         </div>
         <div class="settings-row">
           <div class="settings-info">
@@ -2793,6 +3158,14 @@ function renderSettings() {
     applyQualityLabels(narrowQuality.matches);
     toast("默认音质已设为「" + (QUALITY_LABELS[q.value]?.full || q.value) + "」");
   };
+  // 音质缺失策略
+  const qm = $("setQualityMissing");
+  if (qm) qm.onchange = () => {
+    if (!QUALITY_FALLBACK_MODES.includes(qm.value)) return;
+    qualityMissingMode = qm.value;
+    if (!saveJSON("mf_quality_missing", qualityMissingMode)) toast("保存失败", "error");
+    else toast("音质缺失时：" + ({ lower: "回退更低音质", higher: "尝试更高音质", skip: "不回退" }[qm.value]));
+  };
   // 记住音量开关
   const sw = $("setRememberVolume");
   if (sw) sw.onclick = () => {
@@ -2809,6 +3182,24 @@ function renderSettings() {
     playErrorMode = pe.value;
     if (!saveJSON("mf_play_error", playErrorMode)) toast("保存失败", "error");
     else toast("播放失败策略已设为「" + ({ auto: "自动换源", pause: "暂停", skip: "跳下一首" }[pe.value]) + "」");
+  };
+  // 点击歌曲列表的行为（对齐桌面端 clickMusicList）
+  const cm = $("setClickMode");
+  if (cm) cm.onchange = () => {
+    if (!CLICK_MODES.includes(cm.value)) return;
+    clickMusicList = cm.value;
+    if (!saveJSON("mf_click_mode", clickMusicList)) toast("保存失败", "error");
+    else toast(clickMusicList === "normal" ? "点击歌曲将追加到队列" : "点击歌曲将替换整个队列");
+  };
+  // 搜索大小写敏感（对齐桌面端 caseSensitiveInSearch）
+  const cs = $("setCaseSensitive");
+  if (cs) cs.onclick = () => {
+    caseSensitiveSearch = !caseSensitiveSearch;
+    cs.setAttribute("aria-checked", String(caseSensitiveSearch));
+    if (!saveJSON("mf_case_sensitive", caseSensitiveSearch)) toast("保存失败", "error");
+    else toast(caseSensitiveSearch ? "搜索已区分大小写" : "搜索已忽略大小写");
+    // 当前结果立刻按新规则重绘，不用等用户重新搜一次
+    if (searchMoreState && searchMoreState.type === "music") renderSearchResult(searchMoreState);
   };
   // 自动加载更多开关
   const alm = $("setAutoLoadMore");
@@ -2885,11 +3276,14 @@ function renderSettings() {
         { label: "确认恢复", primary: true, onClick: () => {
           audio.volume = 0.8; saveJSON("mf_volume", 0.8); $("volume").value = 0.8; syncVolumeIcon();
           $("quality").value = "standard"; saveJSON("mf_quality", "standard"); applyQualityLabels(narrowQuality.matches);
+          qualityMissingMode = "lower"; saveJSON("mf_quality_missing", "lower");
           enabledSources = new Set(PREFERRED_SOURCES);
           saveJSON("mf_source_choice", [...enabledSources]);
           renderSources();
           applyTheme("auto");
           playErrorMode = "auto"; saveJSON("mf_play_error", "auto");
+          clickMusicList = "replace"; saveJSON("mf_click_mode", "replace");
+          caseSensitiveSearch = false; saveJSON("mf_case_sensitive", false);
           autoLoadMore = false; saveJSON("mf_auto_load_more", false);
           saveJSON("mf_history_max", 30); saveJSON("mf_hidden_cols", []);
           hiddenCols = []; applyHiddenCols(); renderSearchHistory();
@@ -3161,7 +3555,7 @@ function refreshCurrentRow() {
   if (currentIndex < 0) return;
   const song = playlist[currentIndex];
   if (!song) return;
-  const row = document.querySelector(`.song-row[data-i="${currentIndex}"]`);
+  const row = document.querySelector(`.song-row[data-i="${currentRowIndex}"]`);
   if (!row) return;
   const titleEl = row.querySelector(".song-title");
   const metaEl = row.querySelector(".song-meta");
@@ -3344,17 +3738,17 @@ async function loadArtistDetail(item) {
 
 // ── 下载管理（对齐桌面端 download-view）───────────────────
 let downloads = loadArrJSON("mf_downloads");
-function persistDownloads() { if (!saveJSON("mf_downloads", downloads)) toast("下载记录保存失败", "error"); }
+function persistDownloads() {
+  invalidateDownloadedKeys();
+  if (!saveJSON("mf_downloads", downloads)) toast("下载记录保存失败", "error");
+}
 function safeFileName(s) { return String(s || "未命名").replace(/[\\/:*?"<>|]/g, "_").slice(0, 80); }
 async function downloadSong(song) {
   if (!song || !song.title) return;
   const rec = { key: favKey(song), title: song.title, artist: song.artist || "",
     platform: song.platform || "", at: Date.now(), status: "done", error: "" };
   try {
-    const r = await api("/api/url", {
-      method: "POST", headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ platform: song.platform, song, quality: $("quality").value }),
-    });
+    const r = await resolveMediaUrl(song);
     if (!r.url) throw new Error(r.error || "没有可用的音频地址");
     // HLS 是分片播放列表，不是音频文件：直接下载再起名 .m4a 会得到打不开的假文件。
     // 浏览器端没有转封装能力，明确告知用户，比给一个损坏文件负责得多。
@@ -3696,6 +4090,8 @@ async function playIndex(i, opt = {}) {
   if (i < 0 || i >= playlist.length) return;
   const token = ++playToken;
   currentIndex = i;
+  // 追加模式下队列索引是末尾，但 DOM 行仍是用户点的那一行，必须分开记。
+  currentRowIndex = Number.isInteger(opt.rowIndex) ? opt.rowIndex : i;
   // 队列面板打开时同步高亮当前首（面板可能只开着不常驻渲染）
   if ($("queuePanel") && $("queuePanel").classList.contains("open")) renderQueue();
   const song = opt.song || playlist[i];
@@ -3767,7 +4163,7 @@ async function playIndex(i, opt = {}) {
       prevPlaying.classList.remove("playing");
       prevPlaying.removeAttribute("aria-current");
     }
-    const nowRow = document.querySelector(`.song-row[data-i="${i}"]`);
+    const nowRow = document.querySelector(`.song-row[data-i="${currentRowIndex}"]`);
     if (nowRow) {
       nowRow.classList.add("playing");
       nowRow.setAttribute("aria-current", "true");
@@ -3776,7 +4172,7 @@ async function playIndex(i, opt = {}) {
   // 自动续播 / 键盘切歌时播放行可能已滚出视野；仅在完全不可见时最小幅度滚回，
   // 避免用户主动点歌（行本就在视野内）时列表无故跳动。data-i 与 playlist 索引一致。
   {
-    const row = document.querySelector(`.song-row[data-i="${i}"]`);
+    const row = document.querySelector(`.song-row[data-i="${currentRowIndex}"]`);
     if (row) {
       const r = row.getBoundingClientRect();
       // 播放器固定高 76px 遮挡视口底部；可视区实为 [0, innerHeight - 76]
@@ -3814,11 +4210,7 @@ async function playIndex(i, opt = {}) {
   try {
     // 读本地缓存（5 分钟）：同一首歌在 TTL 内切走再切回不会重复请求音源。
     // 只有音频实际加载失败时，audio.onerror 才带 fresh:true 强制重新解析。
-    const r = await api("/api/url", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ platform: song.platform, song, quality: $("quality").value }),
-    });
+    const r = await resolveMediaUrl(song);
     if (token !== playToken) return; // 已切歌，丢弃过期结果
     setPlayLoading(false);
     if (r.error || !r.url) {
@@ -4139,7 +4531,16 @@ $("ctxMenu").addEventListener("click", (e) => {
   const song = ctxSong;
   const extra = ctxExtra;
   const action = item.dataset.action;
+  const batch = ctxSongs.slice();
   hideContextMenu();
+  if (action.startsWith("batch:")) {
+    if (action === "batch:clear") { clearRowSelection(); applyRowSelection(); return; }
+    if (!batch.length) return;
+    if (action === "batch:next") addToQueue(batch);
+    else if (action === "batch:sheet") openAddToSheet(batch);
+    else if (action === "batch:download") batch.forEach((s) => { if (!s._local) downloadSong(s); });
+    return;
+  }
   if (!song) return;
   if (action.startsWith("custom:")) {
     const hit = extra.find((x) => x.action === action);
@@ -4439,11 +4840,7 @@ audio.onerror = () => {
   const retryToken = playToken; // 捕获令牌：期间切歌/换源后丢弃过期结果
   const song = playlist[i];
   if (!song) return;
-  api("/api/url", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ platform: song.platform, song, quality: $("quality").value }),
-  }, { fresh: true }).then((r) => {
+  resolveMediaUrl(song, { fresh: true }).then((r) => {
     if (currentIndex !== i || retryToken !== playToken || r.error || !r.url) return;
     const deferred = setAudioSource(r.url, (r.headers && r.headers.Referer) || "https://music.163.com/");
     if (!deferred) safePlay();
@@ -4569,6 +4966,7 @@ $("lyricPanel").style.setProperty("--lyric-font", lyricFontSize + "px");
  * 只改 option 的显示文本，不改 value —— 所有逻辑读的都是 value。
  */
 const QUALITY_LABELS = {
+  low: { full: "低音质", short: "低" },
   standard: { full: "标准", short: "标" },
   high: { full: "高音质", short: "高" },
   super: { full: "无损", short: "无" },

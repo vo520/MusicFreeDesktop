@@ -8,6 +8,9 @@ const URL = process.env.MF_URL || 'http://127.0.0.1:8080/';
   const { cdp, target } = await openPage(URL);
   const errs = collectErrors(cdp);
   try {
+    // 归零「记住音量」：否则上一轮关掉后本轮滑块不会写 mf_volume
+    await cdp.evaluate(`localStorage.setItem('mf_remember_volume','true')`);
+    await cdp.navigate(URL); await cdp.waitReady(500);
     await waitFor(cdp, `document.querySelectorAll('#sourceList .source-item').length > 0`, 12000);
     await cdp.evaluate(`(() => { const i=document.querySelector('#searchInput'); i.value='晴天'; document.querySelector('#searchBtn').click(); })()`);
     await waitFor(cdp, `document.querySelectorAll('#content .song-row').length > 0`, 20000);
