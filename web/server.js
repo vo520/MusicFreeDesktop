@@ -845,6 +845,11 @@ app.post("/api/url", async (req, res) => {
     const trial = judgeTrial(result.url, size, toSeconds(song?.duration));
     res.json({ ...result, isTrial: trial, fileSize: size || undefined });
   } catch (e) {
+    // QQ 音乐匿名请求拿不到 vkey（上游 104003），真源需要登录票据。
+    // 明确告诉用户正在自动换源，避免泛泛的「稍后重试」让人以为复活失败。
+    if (platform === "Z·QQ音乐") {
+      return res.status(502).json({ error: "QQ音乐播放需要登录态，正在自动换源到可用音源" });
+    }
     sendError(res, e, "获取播放链接失败，请稍后再试");
   }
 });
