@@ -1,6 +1,6 @@
 /* 第63轮：迷你窗口交互深度对齐——伪协议/渲染边界/命令生命周期 */
 'use strict';
-const { attach, newTarget, closeTarget, waitFor, sleep, Checks, collectErrors } = require('./cdp-lib');
+const { attach, newTarget, closeTarget, waitFor, sleep, Checks, collectErrors, resetState} = require('./cdp-lib');
 const BASE = process.env.MF_URL || 'http://127.0.0.1:8080/';
 const PATCH = `
 window.__opened = [];
@@ -21,6 +21,8 @@ const sendMini = (state) => `(() => {
   const errs = collectErrors(cdp);
   let miniTarget = null, mini = null;
   try {
+    // 归零跨轮次残留的用户偏好（详见 cdp-lib.resetState）
+    await resetState(cdp);
     await cdp.send('Page.addScriptToEvaluateOnNewDocument', { source: PATCH });
     await cdp.navigate(BASE); await cdp.waitReady(500);
     await waitFor(cdp, `document.querySelectorAll('#sourceList .source-item').length > 0`, 12000);

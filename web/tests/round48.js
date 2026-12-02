@@ -2,7 +2,7 @@
 'use strict';
 const fs = require('fs');
 const CSS = fs.readFileSync(__dirname + '/../public/style.css', 'utf8');
-const { openPage, closeTarget, waitFor, sleep, Checks, collectErrors } = require('./cdp-lib');
+const { openPage, closeTarget, waitFor, sleep, Checks, collectErrors, resetState} = require('./cdp-lib');
 const BASE = process.env.MF_URL || 'http://127.0.0.1:8080/';
 
 const CONTRAST_FN = `
@@ -31,6 +31,8 @@ function __ratio(el){ const a=__lum(getComputedStyle(el).color), b=__lum(__bg(el
   const { cdp, target } = await openPage(BASE);
   const errs = collectErrors(cdp);
   try {
+    // 归零跨轮次残留的用户偏好（详见 cdp-lib.resetState）
+    await resetState(cdp);
     await waitFor(cdp, `document.querySelectorAll('#sourceList .source-item').length > 0`, 12000);
     // 折叠组状态会影响歌曲行的可见性（[hidden] → rect 全 0），先归零再测
     await cdp.evaluate(`localStorage.removeItem('mf_collapsed_groups')`);

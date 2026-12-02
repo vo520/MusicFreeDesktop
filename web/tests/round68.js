@@ -1,6 +1,6 @@
 /* 第68轮：下载管理与本地音乐边界——HLS 下载 / 记录 / 本地三视图 */
 'use strict';
-const { openPage, closeTarget, waitFor, collectErrors, Checks, sleep } = require('./cdp-lib');
+const { openPage, closeTarget, waitFor, collectErrors, Checks, sleep, resetState} = require('./cdp-lib');
 const URL = process.env.MF_URL || 'http://127.0.0.1:8080/';
 const PATCH = `
 window.__downloads = [];
@@ -25,6 +25,8 @@ window.fetch = function(input, init) {
   const { cdp, target } = await openPage(URL);
   const errs = collectErrors(cdp);
   try {
+    // 归零跨轮次残留的用户偏好（详见 cdp-lib.resetState）
+    await resetState(cdp);
     await cdp.send('Page.addScriptToEvaluateOnNewDocument', { source: PATCH });
     await cdp.navigate(URL); await cdp.waitReady(500);
     await waitFor(cdp, `document.querySelectorAll('#sourceList .source-item').length > 0`, 12000);

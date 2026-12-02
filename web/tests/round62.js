@@ -1,6 +1,6 @@
 /* 第62轮：桌面歌词窗口深度对齐——配置项逐项实测 + 渲染键边界 */
 'use strict';
-const { attach, newTarget, closeTarget, waitFor, sleep, Checks, collectErrors } = require('./cdp-lib');
+const { attach, newTarget, closeTarget, waitFor, sleep, Checks, collectErrors, resetState} = require('./cdp-lib');
 const BASE = process.env.MF_URL || 'http://127.0.0.1:8080/';
 const PATCH = `
 window.__opened = [];
@@ -22,6 +22,8 @@ const sendState = (title, lines, active) => `(() => {
   const errs = collectErrors(cdp);
   let lyricTarget = null, dl = null;
   try {
+    // 归零跨轮次残留的用户偏好（详见 cdp-lib.resetState）
+    await resetState(cdp);
     await cdp.send('Page.addScriptToEvaluateOnNewDocument', { source: PATCH });
     await cdp.navigate(BASE); await cdp.waitReady(500);
     await waitFor(cdp, `document.querySelectorAll('#sourceList .source-item').length > 0`, 12000);

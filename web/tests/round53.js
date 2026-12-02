@@ -1,6 +1,6 @@
 /* 第53轮：播放条交互对齐 */
 'use strict';
-const { openPage, closeTarget, waitFor, collectErrors, Checks, sleep } = require('./cdp-lib');
+const { openPage, closeTarget, waitFor, collectErrors, Checks, sleep, resetState} = require('./cdp-lib');
 const URL = process.env.MF_URL || 'http://127.0.0.1:8080/';
 
 (async () => {
@@ -8,6 +8,8 @@ const URL = process.env.MF_URL || 'http://127.0.0.1:8080/';
   const { cdp, target } = await openPage(URL);
   const errs = collectErrors(cdp);
   try {
+    // 归零跨轮次残留的用户偏好（详见 cdp-lib.resetState）
+    await resetState(cdp);
     // 归零「记住音量」：否则上一轮关掉后本轮滑块不会写 mf_volume
     await cdp.evaluate(`localStorage.setItem('mf_remember_volume','true')`);
     await cdp.navigate(URL); await cdp.waitReady(500);

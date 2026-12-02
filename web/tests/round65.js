@@ -1,6 +1,6 @@
 /* 第65轮：备份恢复完整往返——导出→清空→导入→刷新 */
 'use strict';
-const { openPage, closeTarget, waitFor, collectErrors, Checks, sleep } = require('./cdp-lib');
+const { openPage, closeTarget, waitFor, collectErrors, Checks, sleep, resetState} = require('./cdp-lib');
 const URL = process.env.MF_URL || 'http://127.0.0.1:8080/';
 const PATCH = `
 window.__exported = null;
@@ -17,6 +17,8 @@ window.__origSetItem = Storage.prototype.setItem;
   const { cdp, target } = await openPage(URL);
   const errs = collectErrors(cdp);
   try {
+    // 归零跨轮次残留的用户偏好（详见 cdp-lib.resetState）
+    await resetState(cdp);
     await cdp.send('Page.addScriptToEvaluateOnNewDocument', { source: PATCH });
     await cdp.navigate(URL); await cdp.waitReady(600);
     await waitFor(cdp, `document.querySelectorAll('#sourceList .source-item').length > 0`, 12000);

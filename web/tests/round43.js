@@ -1,7 +1,7 @@
 /* 第43轮：HTML 入口 CDN 缓存与静态资源版本自检验证 */
 'use strict';
 const crypto = require('crypto');
-const { openPage, closeTarget, waitFor, sleep, Checks, collectErrors } = require('./cdp-lib');
+const { openPage, closeTarget, waitFor, sleep, Checks, collectErrors, resetState} = require('./cdp-lib');
 const LOCAL = 'http://127.0.0.1:8080';
 const PUB = 'https://music.ytn520.top';
 const hash = (s) => crypto.createHash('sha256').update(s).digest('hex').slice(0, 12);

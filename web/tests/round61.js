@@ -1,6 +1,6 @@
 /* 第61轮：右键菜单完整对齐（对照桌面端 showMusicContextMenu） */
 'use strict';
-const { openPage, closeTarget, waitFor, collectErrors, Checks, sleep } = require('./cdp-lib');
+const { openPage, closeTarget, waitFor, collectErrors, Checks, sleep, resetState} = require('./cdp-lib');
 const URL = process.env.MF_URL || 'http://127.0.0.1:8080/';
 
 (async () => {
@@ -8,6 +8,8 @@ const URL = process.env.MF_URL || 'http://127.0.0.1:8080/';
   const { cdp, target } = await openPage(URL);
   const errs = collectErrors(cdp);
   try {
+    // 归零跨轮次残留的用户偏好（详见 cdp-lib.resetState）
+    await resetState(cdp);
     await waitFor(cdp, `document.querySelectorAll('#sourceList .source-item').length > 0`, 12000);
     // 归零持久化状态，避免受前几轮污染
     await cdp.evaluate(`(() => {

@@ -1,7 +1,7 @@
 /* 第47轮：备份恢复与持久化边界审计 */
 'use strict';
 const fs = require('fs');
-const { attach, newTarget, closeTarget, waitFor, sleep, Checks, collectErrors } = require('./cdp-lib');
+const { attach, newTarget, closeTarget, waitFor, sleep, Checks, collectErrors, resetState} = require('./cdp-lib');
 const SRC = fs.readFileSync(__dirname + '/../public/app.js', 'utf8');
 const BASE = process.env.MF_URL || 'http://127.0.0.1:8080/';
 const PATCH = `
@@ -23,6 +23,8 @@ HTMLAnchorElement.prototype.click = function(){ if(this.download) window.__downl
   const errs = collectErrors(cdp);
   let t2 = null;
   try {
+    // 归零跨轮次残留的用户偏好（详见 cdp-lib.resetState）
+    await resetState(cdp);
     await cdp.send('Page.addScriptToEvaluateOnNewDocument', { source: PATCH });
     await cdp.navigate(BASE); await cdp.waitReady(500);
     await waitFor(cdp, `document.querySelectorAll('#sourceList .source-item').length > 0`, 12000);

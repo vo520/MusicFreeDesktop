@@ -1,6 +1,6 @@
 /* 第42轮：新增功能跨窗口浏览器实测（关联歌词 / 迷你窗口 / 本地视图 / 分页） */
 'use strict';
-const { attach, newTarget, closeTarget, waitFor, sleep, Checks, collectErrors } = require('./cdp-lib');
+const { attach, newTarget, closeTarget, waitFor, sleep, Checks, collectErrors, resetState} = require('./cdp-lib');
 const BASE_URL = process.env.MF_URL || 'http://127.0.0.1:8080/';
 const OPEN_PATCH = `
 window.__opened = [];
@@ -17,9 +17,12 @@ window.open = function(u, ...a) {
   const errs = collectErrors(cdp);
   let miniTarget = null;
   try {
+    // 归零必须先导航到目标 origin：newTarget 开的是 about:blank，
+    // 在它上面清 localStorage 清的是 about:blank 的存储，8080 的残留根本碰不到。
     await cdp.send('Page.addScriptToEvaluateOnNewDocument', { source: OPEN_PATCH });
     await cdp.navigate(BASE_URL);
     await cdp.waitReady(600);
+    await resetState(cdp);
     await waitFor(cdp, `document.querySelectorAll('#sourceList .source-item').length > 0`, 12000);
 
     // ---- 关联歌词：右键 → 详情 → 关联歌词 → 搜索 → 选中 → 解除 ----

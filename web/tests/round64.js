@@ -1,6 +1,6 @@
 /* 第64轮：音源管理与失败策略——异常输入 / 持久化边界 */
 'use strict';
-const { openPage, closeTarget, waitFor, collectErrors, Checks, sleep } = require('./cdp-lib');
+const { openPage, closeTarget, waitFor, collectErrors, Checks, sleep, resetState} = require('./cdp-lib');
 const URL = process.env.MF_URL || 'http://127.0.0.1:8080/';
 const fs = require('fs');
 const path = require('path');
@@ -11,6 +11,8 @@ const APP = fs.readFileSync(path.join(__dirname, '..', 'public', 'app.js'), 'utf
   const { cdp, target } = await openPage(URL);
   const errs = collectErrors(cdp);
   try {
+    // 归零跨轮次残留的用户偏好（详见 cdp-lib.resetState）
+    await resetState(cdp);
     await waitFor(cdp, `document.querySelectorAll('#sourceList .source-item').length > 0`, 12000);
 
     // 1. mf_quality 坏值：刷新后应回退到 standard，不能变成空串

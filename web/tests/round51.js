@@ -1,6 +1,6 @@
 /* 第51轮：设置页与桌面端对齐审查 */
 'use strict';
-const { openPage, closeTarget, waitFor, collectErrors, Checks, sleep } = require('./cdp-lib');
+const { openPage, closeTarget, waitFor, collectErrors, Checks, sleep, resetState} = require('./cdp-lib');
 const fs = require('fs');
 const path = require('path');
 
@@ -12,6 +12,8 @@ const APP = fs.readFileSync(path.join(__dirname, '../public/app.js'), 'utf8');
   const { cdp, target } = await openPage(URL);
   const errs = collectErrors(cdp);
   try {
+    // 归零跨轮次残留的用户偏好（详见 cdp-lib.resetState）
+    await resetState(cdp);
     await waitFor(cdp, `document.querySelectorAll('#sourceList .source-item').length > 0`, 12000);
     // 归零持久化：前几轮会留下隐藏列/折叠组/主题状态，否则开关点击方向依赖运行顺序
     await cdp.evaluate(`(() => {

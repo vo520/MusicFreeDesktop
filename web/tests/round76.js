@@ -2,7 +2,7 @@
 'use strict';
 const fs = require('fs');
 const path = require('path');
-const { openPage, closeTarget, waitFor, collectErrors, Checks } = require('./cdp-lib');
+const { openPage, closeTarget, waitFor, collectErrors, Checks, resetState} = require('./cdp-lib');
 const URL = process.env.MF_URL || 'http://127.0.0.1:8080/';
 const APP = fs.readFileSync(path.join(__dirname, '..', 'public', 'app.js'), 'utf8');
 const HTML = fs.readFileSync(path.join(__dirname, '..', 'public', 'index.html'), 'utf8');
@@ -18,6 +18,8 @@ const HTML = fs.readFileSync(path.join(__dirname, '..', 'public', 'index.html'),
   const { cdp, target } = await openPage(URL);
   const errs = collectErrors(cdp);
   try {
+    // 归零跨轮次残留的用户偏好（详见 cdp-lib.resetState）
+    await resetState(cdp);
     await waitFor(cdp, `document.querySelectorAll('#sourceList .source-item').length > 0`, 12000);
     // 用可控的假 api 替换网络调用：记录尝试过的音质序列
     await cdp.evaluate(`(() => {

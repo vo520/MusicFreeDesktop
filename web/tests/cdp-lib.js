@@ -182,4 +182,40 @@ class Checks {
   }
 }
 
-module.exports = { CDP, BASE, sleep, listTargets, newTarget, closeTarget, attach, openPage, waitFor, collectErrors, Checks };
+/**
+ * 跨轮次持久化污染是全量回归假失败的头号原因：
+ * 上一轮测试把某个用户偏好改成非默认值（如「放歌方式=双击」、
+ * 「列表点击行为=追加到队列」），下一轮没归零就继承了那个状态，
+ * 于是「单击点击歌曲应播放」这类断言必然失败。
+ *
+ * 这里统一归零「用户偏好类」键（行为/外观/排序），数据类键
+ * （收藏/历史/歌单/下载）不动 —— 那些由各测试自己准备。
+ */
+const PREFERENCE_KEYS = [
+  'mf_nav_state', 'mf_theme', 'mf_accent', 'mf_quality', 'mf_quality_missing',
+  'mf_volume', 'mf_remember_volume', 'mf_playback_rate', 'mf_repeat_mode',
+  'mf_play_error', 'mf_auto_load_more', 'mf_auto_sources', 'mf_source_choice',
+  'mf_source_status', 'mf_source_fails', 'mf_history_max', 'mf_hidden_cols',
+  'mf_click_mode', 'mf_case_sensitive', 'mf_play_trigger', 'mf_plugin_view',
+  'mf_plugin_order', 'mf_local_view', 'mf_list_view', 'mf_collapsed_groups',
+  'mf_dl_config', 'mf_lyric_font',
+  // 用户数据键：跨轮不归零会污染断言（如关联歌词残留上一轮的 key，
+  // 换源降级就地替换歌对象后 unlink 删的是新 key，旧 key 永远残留）
+  'mf_linked_lyrics', 'mf_favorites', 'mf_history', 'mf_recent_plays',
+  'mf_sheets', 'mf_downloads', 'mf_starred_sheets', 'mf_ver_checked',
+];
+async function resetState(cdp) {
+  await cdp.evaluate(`(() => {
+    const keys = ${JSON.stringify(PREFERENCE_KEYS)};
+    keys.forEach((k) => { try { localStorage.removeItem(k); } catch (e) {} });
+    try { localStorage.removeItem('mf_api_cache'); } catch (e) {}
+  })()`);
+  // 光删 localStorage 不够：页面内存里的偏好变量（playTriggerMode / clickMusicList 等）
+  // 是在脚本加载时读进去的，不重载就还是旧值 —— 归零了却仍按旧行为跑。
+  // 这里重载页面，让所有内存状态从（已归零的）存储重新初始化。
+  await cdp.evaluate(`location.reload()`).catch(() => {});
+  await sleep(400);
+  await cdp.waitReady(400).catch(() => {});
+}
+
+module.exports = { CDP, BASE, sleep, listTargets, newTarget, closeTarget, attach, openPage, waitFor, collectErrors, Checks, resetState };

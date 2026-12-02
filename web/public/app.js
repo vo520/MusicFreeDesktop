@@ -28,6 +28,11 @@ let qualityMissingMode = QUALITY_FALLBACK_MODES.includes(savedQualityMissing) ? 
 const CLICK_MODES = ["normal", "replace"];
 const savedClickMode = loadJSON("mf_click_mode", "replace");
 let clickMusicList = CLICK_MODES.includes(savedClickMode) ? savedClickMode : "replace";
+// 触发放歌的鼠标动作：对齐桌面端「单击只选中、双击才播放」。
+// Web 默认保留单击播放（触屏没有双击），但桌面端用户可以在设置里切到双击。
+const PLAY_TRIGGER_MODES = ["single", "double"];
+const savedPlayTrigger = loadJSON("mf_play_trigger", "single");
+let playTriggerMode = PLAY_TRIGGER_MODES.includes(savedPlayTrigger) ? savedPlayTrigger : "single";
 let playlist = [];
 let currentIndex = -1;
 // DOM 行索引与队列索引在「追加到队列」模式下会分叉：
@@ -981,14 +986,41 @@ function announce(text) {
   el.textContent = text;
 }
 
+/**
+ * 统一加载态：对齐桌面端 Loading 组件（三条柱动画 + 最小高度 300px + 文案后跟省略号）。
+ * 之前每个页面各写一份 loading-state/loading/spinner，样式不统一，
+ * 有的整页跳成空白、有的没有最小高度，切页时高度忽高忽低。
+ */
+function loadingHtml(text) {
+  return `<div class="loading-state" role="status" aria-live="polite">
+    <div class="spinner-container" aria-hidden="true"><div></div><div></div><div></div></div>
+    <span class="loading-text">${esc(text)}</span>
+  </div>`;
+}
 function loading(text) {
   announce("加载中：" + text);
-  $("content").innerHTML = `<div class="loading-state"><div class="spinner"></div><div>${esc(text)}</div></div>`;
+  $("content").innerHTML = loadingHtml(text);
 }
 
+/**
+ * 统一空态组件：对齐桌面端 Empty 组件（居中 + 最小高度）。
+ * 之前各页各写一套（empty-state / tree-empty / 裸 div），样式不统一、
+ * 高度忽高忽低，看起来像没做完。统一走 empty()，列表内的小空态用 emptyInline()。
+ */
 function empty(icon, title, hint) {
   announce(title + (hint ? "，" + hint : ""));
-  $("content").innerHTML = `<div class="empty-state"><div class="empty-icon">${icon}</div><div>${esc(title)}</div><div class="empty-hint">${esc(hint || "")}</div></div>`;
+  $("content").innerHTML = emptyHtml(icon, title, hint);
+}
+function emptyHtml(icon, title, hint) {
+  return `<div class="empty-state" role="status">
+    <div class="empty-icon" aria-hidden="true">${icon}</div>
+    <div class="empty-title">${esc(title)}</div>
+    ${hint ? `<div class="empty-hint">${esc(hint)}</div>` : ""}
+  </div>`;
+}
+/** 列表内部的小空态（不是整页），保持紧凑 */
+function emptyInline(text) {
+  return `<div class="empty-inline">${esc(text)}</div>`;
 }
 
 /**
@@ -1319,9 +1351,35 @@ async function init() {
     const msg = offline
       ? "当前处于离线状态，MusicFree 需要连接网络才能获取音源列表。"
       : "音源列表加载失败：" + (e && e.message ? e.message : "未知错误");
-    $("content").innerHTML = `<div class="empty-state"><div class="empty-icon">${offline ? "📡" : "⚠️"}</div><div>${esc(offline ? "网络连接已断开" : "音源加载失败")}</div><div class="empty-hint">${esc(msg)}<br>请检查网络后刷新页面重试</div></div>`;
+    $("content").innerHTML = emptyHtml(offline ? "📡" : "⚠️", offline ? "网络连接已断开" : "音源加载失败", `${msg} · 请检查网络后刷新页面重试`);
     toast(offline ? "当前离线，无法加载音源" : "插件加载失败", "error");
   }
+}
+
+/**
+ * 音源顺序：对齐桌面端 private.pluginMeta 的 order 字段。
+ * 用户拖拽调整的顺序要持久化，侧栏音源列表与音源管理页都按这个顺序显示。
+ */
+function pluginOrder() {
+  const v = loadJSON("mf_plugin_order", []);
+  if (!Array.isArray(v)) return [];
+  return v.filter((x) => typeof x === "string");
+}
+/** 按用户顺序排序；未在顺序表里的音源排在后面，保持原有相对次序 */
+function sortPluginsByOrder(list) {
+  const order = pluginOrder();
+  const idx = new Map(order.map((name, i) => [name, i]));
+  return [...list].sort((a, b) => {
+    const ia = idx.has(a.name) ? idx.get(a.name) : Infinity;
+    const ib = idx.has(b.name) ? idx.get(b.name) : Infinity;
+    if (ia === ib) return 0;
+    return ia - ib;
+  });
+}
+/** 把当前列表顺序写回持久化（只记用户拖过的音源） */
+function persistPluginOrder(list) {
+  const names = list.map((p) => (typeof p === "string" ? p : p.name)).filter((n) => typeof n === "string");
+  if (!saveJSON("mf_plugin_order", names)) toast("音源顺序保存失败", "error");
 }
 
 function renderSources() {
@@ -1331,9 +1389,11 @@ function renderSources() {
   const focusedSource = document.activeElement && document.activeElement.classList &&
     document.activeElement.classList.contains("source-item")
     ? document.activeElement.dataset.name : null;
-  const searchable = plugins.filter((p) => p.methods.includes("search"));
-  // 推荐源排前面
-  searchable.sort((a, b) => (PREFERRED_SOURCES.includes(b.name) ? 1 : 0) - (PREFERRED_SOURCES.includes(a.name) ? 1 : 0));
+  const searchable = sortPluginsByOrder(plugins.filter((p) => p.methods.includes("search")));
+  // 推荐源排前面（用户没手动排过序时才生效）
+  if (!pluginOrder().length) {
+    searchable.sort((a, b) => (PREFERRED_SOURCES.includes(b.name) ? 1 : 0) - (PREFERRED_SOURCES.includes(a.name) ? 1 : 0));
+  }
   // 自动模式：开关状态 + 顶部说明
   const autoBtn = $("autoSourcesBtn");
   if (autoBtn) {
@@ -1355,7 +1415,7 @@ function renderSources() {
       const dotClass = st === "ok" ? " dot-ok" : st === "fail" ? " dot-fail" : st === "empty" ? " dot-empty" : "";
       const enabled = enabledSources.has(p.name);
       // 音源项是开关：role=checkbox + aria-checked 让键盘/读屏用户知道当前开没开。
-      return `<div class="source-item ${enabled ? "" : "off"}" data-name="${esc(p.name)}" title="${esc(p.name)}${preferred ? " · 推荐（实测稳定）" : canPlay ? " · 支持播放" : " · 仅搜索/歌词，无播放源"}${stLabel}" tabindex="0" role="checkbox" aria-checked="${enabled}" aria-label="${esc(p.name)}，${enabled ? "已启用" : "已关闭"}">
+      return `<div class="source-item ${enabled ? "" : "off"}" data-name="${esc(p.name)}" draggable="true" title="${esc(p.name)}${preferred ? " · 推荐（实测稳定）" : canPlay ? " · 支持播放" : " · 仅搜索/歌词，无播放源"}${stLabel}" tabindex="0" role="checkbox" aria-checked="${enabled}" aria-label="${esc(p.name)}，${enabled ? "已启用" : "已关闭"}">
       <span class="source-dot${dotClass}"></span><span class="source-name">${esc(p.name)}</span>
       ${preferred ? '<span class="source-star" title="实测稳定">★</span>' : ""}
       ${st === "fail" ? '<span class="source-noplay" title="实测失效">⚠</span>' : canPlay ? "" : '<span class="source-noplay" title="无播放能力">♪̸</span>'}
@@ -1389,6 +1449,79 @@ function renderSources() {
     const again = [...box.querySelectorAll(".source-item")].find((el) => el.dataset.name === focusedSource);
     if (again) again.focus();
   }
+  bindSourceDrag();
+}
+
+/**
+ * 侧栏音源拖拽排序：对齐桌面端 plugin-table 的拖拽重排 + order 持久化。
+ * 只在用户主动拖动时改顺序；没拖过就不写持久化，避免覆盖「推荐源优先」的默认序。
+ */
+let sourceDragFrom = -1;
+let sourceDropIndex = -1;
+function bindSourceDrag() {
+  const box = $("sourceList");
+  if (!box || box._dragBound) return;
+  box._dragBound = true;
+  const items = () => [...box.querySelectorAll(".source-item")];
+  box.addEventListener("dragstart", (e) => {
+    const el = e.target.closest && e.target.closest(".source-item");
+    if (!el) return;
+    sourceDragFrom = items().indexOf(el);
+    sourceDropIndex = sourceDragFrom;
+    if (e.dataTransfer) {
+      e.dataTransfer.effectAllowed = "move";
+      try { e.dataTransfer.setData("text/plain", String(sourceDragFrom)); } catch {}
+    }
+    requestAnimationFrame(() => el.classList.add("dragging"));
+  });
+  box.addEventListener("dragover", (e) => {
+    if (sourceDragFrom < 0) return;
+    e.preventDefault();
+    const list = items();
+    clearSourceDropHint(list);
+    const el = e.target.closest && e.target.closest(".source-item");
+    if (!el) { sourceDropIndex = list.length; return; }
+    const i = list.indexOf(el);
+    const rect = el.getBoundingClientRect();
+    const after = e.clientY > rect.top + rect.height / 2;
+    // 拖到下半区 = 插到该元素之后 = 目标是下一个元素的下标
+    sourceDropIndex = after ? Math.min(i + 1, list.length - 1) : i;
+    el.classList.add(after ? "drop-after" : "drop-before");
+  });
+  box.addEventListener("drop", (e) => {
+    if (sourceDragFrom < 0) return;
+    e.preventDefault();
+    const from = sourceDragFrom;
+    const to = sourceDropIndex;
+    sourceDragFrom = -1;
+    sourceDropIndex = -1;
+    clearSourceDropHint(items());
+    const list = items();
+    if (from < 0 || from >= list.length) return;
+    // 插入点语义对齐桌面端 DragReceiver._onDrop：
+    // to 是「目标下标」，被拖动元素插到原第 to 个元素之前。
+    // 之前写成 list[insert]（insert = to>from?to-1:to），移除元素后索引左移，
+    // 结果「拖到第 2 个之后」实际又插回原位 —— 顺序永远不变。
+    const moved = list[from];
+    if (to === from) return;
+    const ref = list[to];
+    list[from].remove();
+    if (ref) box.insertBefore(moved, ref);
+    else box.appendChild(moved);
+    const ordered = items().map((el) => el.dataset.name);
+    persistPluginOrder(ordered);
+    renderSources();
+    toast("音源顺序已保存");
+  });
+  box.addEventListener("dragend", () => {
+    sourceDragFrom = -1;
+    sourceDropIndex = -1;
+    clearSourceDropHint(items());
+    items().forEach((el) => el.classList.remove("dragging"));
+  });
+}
+function clearSourceDropHint(list) {
+  list.forEach((el) => el.classList.remove("drop-before", "drop-after"));
 }
 $("autoSourcesBtn").onclick = () => {
   autoSourceMode = !autoSourceMode;
@@ -1434,44 +1567,94 @@ $("toggleAllSources").onclick = () => {
  * 现在改成真正可管理的：每个音源一张卡，直接显示/切换启用状态、播放能力、
  * 实测结果，并把全部能力方法摊开（原来只显示前 3 个 + "..."，用户不知道省略了什么）。
  */
+// 音源管理的视图：卡片 / 表格。对齐桌面端 plugin-manager-view 的表格视图。
+let pluginViewMode = ["card", "table"].includes(loadJSON("mf_plugin_view", "card")) ? loadJSON("mf_plugin_view", "card") : "card";
 function renderPluginList() {
   const fails = loadFailsJSON();
+  const orderedPlugins = sortPluginsByOrder(plugins);
   const searchable = plugins.filter((p) => p.methods.includes("search"));
   const enabledCount = searchable.filter((p) => enabledSources.has(p.name)).length;
-  const cards = plugins.map((p) => {
-    const canSearch = p.methods.includes("search");
-    const canPlay = p.methods.includes("getMediaSource");
-    const enabled = enabledSources.has(p.name);
+  // 状态标签：实测优先于「是否支持播放」
+  const statusOf = (p) => {
     const st = sourceStatus[p.name];
-    const preferred = PREFERRED_SOURCES.includes(p.name);
+    const label = st === "ok" ? "实测有结果" : st === "fail" ? "实测失效" : st === "empty" ? "上次无结果" : "未探测";
+    const cls = st === "ok" ? "st-ok" : st === "fail" ? "st-fail" : st === "empty" ? "st-empty" : "st-unknown";
+    return { label, cls };
+  };
+  const badgeOf = (p) => {
+    const s = statusOf(p);
     const failCount = fails[p.name] || 0;
-    // 状态标签：实测优先于「是否支持播放」
-    const stLabel = st === "ok" ? "实测有结果" : st === "fail" ? "实测失效" : st === "empty" ? "上次无结果" : "未探测";
-    const stCls = st === "ok" ? "st-ok" : st === "fail" ? "st-fail" : st === "empty" ? "st-empty" : "st-unknown";
-    // 只有支持搜索的音源才能被启用；不支持的音源不该给一个点不动的开关
-    const canToggle = canSearch;
-    return `<div class="plugin-card${enabled ? "" : " off"}" data-name="${esc(p.name)}">
-      <div class="plugin-icon">${canPlay ? "🎵" : "🔍"}</div>
-      <div class="plugin-info">
-        <div class="plugin-name">${esc(p.name)}${preferred ? ' <span class="source-star" title="推荐音源（实测稳定）">★</span>' : ""}</div>
-        <div class="plugin-meta">v${esc(p.version || "-")} · ${p.methods.length} 个能力 · ${canPlay ? "支持播放" : "仅搜索/歌词"}</div>
-        <div class="plugin-badges">
-          <span class="plugin-badge ${stCls}">${stLabel}</span>
-          ${failCount ? `<span class="plugin-badge st-fail">连续失败 ${failCount}/${FAIL_THRESHOLD} 次，已判定失效</span>` : ""}
-          ${canSearch ? "" : '<span class="plugin-badge st-unknown">不支持搜索</span>'}
+    return `<span class="plugin-badge ${s.cls}">${s.label}</span>` +
+      (failCount ? `<span class="plugin-badge st-fail">连续失败 ${failCount}/${FAIL_THRESHOLD} 次</span>` : "") +
+      (p.methods.includes("search") ? "" : '<span class="plugin-badge st-unknown">不支持搜索</span>');
+  };
+  const toggleOf = (p) => {
+    const enabled = enabledSources.has(p.name);
+    if (!p.methods.includes("search")) {
+      return '<span class="plugin-locked" title="该音源不支持搜索，无法加入搜索范围">—</span>';
+    }
+    return `<button class="switch" role="switch" aria-checked="${enabled}" aria-label="${esc(p.name)}：${enabled ? "已启用" : "已关闭"}" data-toggle="${esc(p.name)}"></button>`;
+  };
+
+  let body;
+  if (pluginViewMode === "table") {
+    // 表格视图：对齐桌面端 plugin-table 的 # / 音源 / 版本 / 作者 / 能力 / 操作
+    body = `<div class="plugin-table-wrap">
+      <table class="plugin-table">
+        <thead><tr>
+          <th style="width:48px">#</th>
+          <th style="width:200px">音源</th>
+          <th style="width:90px">版本</th>
+          <th style="width:120px">作者</th>
+          <th style="width:120px">状态</th>
+          <th>能力</th>
+          <th style="width:90px">启用</th>
+        </tr></thead>
+        <tbody>${orderedPlugins.map((p, i) => {
+          const enabled = enabledSources.has(p.name);
+          const preferred = PREFERRED_SOURCES.includes(p.name);
+          return `<tr class="plugin-row${enabled ? "" : " off"}" data-name="${esc(p.name)}">
+            <td class="pt-idx">${i + 1}</td>
+            <td class="pt-name" title="${esc(p.name)}">${esc(p.name)}${preferred ? ' <span class="source-star" title="推荐音源（实测稳定）">★</span>' : ""}</td>
+            <td class="pt-ver">v${esc(p.version || "-")}</td>
+            <td class="pt-author" title="${esc(p.author || "")}">${esc(p.author || "未知作者")}</td>
+            <td class="pt-status">${badgeOf(p)}</td>
+            <td class="pt-methods" title="${esc(p.methods.join(", "))}">${esc(p.methods.slice(0, 4).join(", "))}${p.methods.length > 4 ? ` +${p.methods.length - 4}` : ""}</td>
+            <td class="pt-toggle">${toggleOf(p)}</td>
+          </tr>`;
+        }).join("")}</tbody>
+      </table></div>`;
+  } else {
+    body = orderedPlugins.map((p) => {
+      const canSearch = p.methods.includes("search");
+      const canPlay = p.methods.includes("getMediaSource");
+      const enabled = enabledSources.has(p.name);
+      const preferred = PREFERRED_SOURCES.includes(p.name);
+      return `<div class="plugin-card${enabled ? "" : " off"}" data-name="${esc(p.name)}">
+        <div class="plugin-icon">${canPlay ? "🎵" : "🔍"}</div>
+        <div class="plugin-info">
+          <div class="plugin-name">${esc(p.name)}${preferred ? ' <span class="source-star" title="推荐音源（实测稳定）">★</span>' : ""}</div>
+          <div class="plugin-meta">v${esc(p.version || "-")} · ${p.methods.length} 个能力 · ${canPlay ? "支持播放" : "仅搜索/歌词"}</div>
+          <div class="plugin-badges">${badgeOf(p)}</div>
         </div>
-      </div>
-      <div class="plugin-methods" title="${esc(p.methods.join(", "))}">${esc(p.methods.slice(0, 3).join(", "))}${p.methods.length > 3 ? ` +${p.methods.length - 3}` : ""}</div>
-      ${canToggle
-        ? `<button class="switch" role="switch" aria-checked="${enabled}" aria-label="${esc(p.name)}：${enabled ? "已启用" : "已关闭"}" data-toggle="${esc(p.name)}"></button>`
-        : '<span class="plugin-locked" title="该音源不支持搜索，无法加入搜索范围">—</span>'}
-    </div>`;
-  }).join("");
+        <div class="plugin-methods" title="${esc(p.methods.join(", "))}">${esc(p.methods.slice(0, 3).join(", "))}${p.methods.length > 3 ? ` +${p.methods.length - 3}` : ""}</div>
+        ${toggleOf(p)}
+      </div>`;
+    }).join("");
+  }
 
   $("content").innerHTML =
     `<div class="info-bar">共 <b>${plugins.length}</b> 个音源 · 已启用 <b>${enabledCount}</b>/${searchable.length} 个可搜索音源` +
-    `${autoSourceMode ? " · <span class=\"muted-note\">自动模式已开启，搜索时会自动剔除失效源</span>" : ""}</div>` +
-    cards;
+    `${autoSourceMode ? " · <span class=\"muted-note\">自动模式已开启，搜索时会自动剔除失效源</span>" : ""}` +
+    `<button class="text-btn" id="pluginViewBtn" style="margin-left:auto">${pluginViewMode === "table" ? "▤ 表格" : "▦ 卡片"}</button></div>` +
+    body;
+
+  const viewBtn = $("pluginViewBtn");
+  if (viewBtn) viewBtn.onclick = () => {
+    pluginViewMode = pluginViewMode === "table" ? "card" : "table";
+    if (!saveJSON("mf_plugin_view", pluginViewMode)) toast("保存失败", "error");
+    renderPluginList();
+  };
 
   // 开关交互：与侧栏音源项共用同一份 enabledSources，改动后两边立即同步。
   $("content").querySelectorAll("[data-toggle]").forEach((btn) => {
@@ -1984,7 +2167,7 @@ function renderSearchResult(st) {
     // 空结果要给明确出路，否则用户会以为搜索坏了。
     if (!window.__mediaItems.length) {
       const tip = st.type === "sheet" ? "当前音源不支持歌单搜索，推荐歌单页有更多发现" : "换个关键词，或到音源管理启用更多音源";
-      $("content").innerHTML = `<div class="empty-state"><div class="empty-icon">🔍</div><div>没有找到${label}结果</div><div class="empty-hint">${tip}</div>` +
+      $("content").innerHTML = emptyHtml("🔍", `没有找到${label}结果`, tip) +
         (st.type === "sheet" ? `<div class="settings-actions" style="justify-content:center;margin-top:14px"><button class="text-btn" onclick="switchView('recommend')">去推荐歌单 →</button></div>` : "") + `</div>`;
       setCurrentList([]);
       return;
@@ -2685,6 +2868,24 @@ if (listViewBtn) listViewBtn.onclick = toggleListView;
 updateListViewBtn();
 
 /**
+ * 按当前设置播放某一行：
+ *  - normal：追加到队列并播放它（不清空用户已排好的后面几首）
+ *  - replace：用整个列表替换队列再播放（桌面端 replace 语义）
+ */
+function playSongFromRow(i) {
+  const song = (window.__songs || [])[i];
+  if (!song) return;
+  if (clickMusicList === "normal") {
+    addToQueue(song, true);
+    // rowIndex 是 DOM 行位置，i 是队列末尾位置；两者必须分开传给 playIndex
+    playIndex(playlist.length - 1, { song, rowIndex: i });
+  } else {
+    playlist = window.__songs || [];
+    playIndex(i);
+  }
+}
+
+/**
  * 绑定歌曲行的事件。
  *
  * 用**事件委托**而不是逐行绑定：搜索结果可达 120 行，
@@ -2730,15 +2931,28 @@ function bindSongRows() {
     }
     clearRowSelection();
     applyRowSelection();
-    if (clickMusicList === "normal") {
-      // 桌面端 normal：把这一首追加到当前队列并播放它，不清空用户已排好的后面几首。
-      addToQueue((window.__songs || [])[i], true);
-      // rowIndex 是 DOM 行位置，i 是队列末尾位置；两者必须分开传给 playIndex
-      playIndex(playlist.length - 1, { song: (window.__songs || [])[i], rowIndex: i });
-    } else {
-      playlist = window.__songs || [];
-      playIndex(i);
+    if (playTriggerMode === "double") {
+      // 双击模式：单击只选中，双击才播放（对齐桌面端）
+      row.classList.add("selected");
+      return;
     }
+    playSongFromRow(i);
+  });
+
+  // 双击播放：对齐桌面端 MusicList 的 onDoubleClick
+  root.addEventListener("dblclick", (e) => {
+    // 收藏键双击不触发播放（对齐桌面端 MusicFavorite 的 onDoubleClick stopPropagation）
+    if (e.target.closest && e.target.closest(".row-fav")) {
+      e.preventDefault();
+      e.stopPropagation();
+      return;
+    }
+    if (playTriggerMode !== "double") return;
+    const row = e.target.closest && e.target.closest(".song-row");
+    if (!row || row.classList.contains("download-row")) return;
+    e.preventDefault();
+    e.stopPropagation();
+    playSongFromRow(Number(row.dataset.i));
   });
 
   // Enter/空格激活。必须 stopPropagation：否则全局快捷键的空格会同时
@@ -3035,7 +3249,7 @@ const BACKUP_KEYS = ["mf_favorites", "mf_history", "mf_recent_plays", "mf_sheets
   // 桌面歌词样式、列表视图、歌词关联、本地音乐视图都是用户调过/建过的数据，换设备/重装后要跟着备份走
   "mf_dl_config", "mf_list_view", "mf_linked_lyrics", "mf_local_view",
   "mf_play_error", "mf_auto_load_more", "mf_history_max", "mf_hidden_cols", "mf_click_mode", "mf_case_sensitive",
-  "mf_quality_missing"];
+  "mf_quality_missing", "mf_plugin_view", "mf_play_trigger"];
 function exportBackup() {
   const data = {};
   BACKUP_KEYS.forEach((k) => { const v = localStorage.getItem(k); if (v !== null) data[k] = v; });
@@ -3160,6 +3374,16 @@ function renderSettings() {
           </div>
           <button class="switch" id="setCaseSensitive" role="switch" aria-checked="${caseSensitiveSearch}"
             aria-label="搜索区分大小写"></button>
+        </div>
+        <div class="settings-row">
+          <div class="settings-info">
+            <div class="settings-label">放歌方式</div>
+            <div class="settings-desc">单击直接播放 / 单击选中、双击播放，对齐桌面端的列表行为</div>
+          </div>
+          <select id="setPlayTrigger" aria-label="放歌方式">
+            <option value="single"${playTriggerMode === "single" ? " selected" : ""}>单击播放</option>
+            <option value="double"${playTriggerMode === "double" ? " selected" : ""}>双击播放</option>
+          </select>
         </div>
         <div class="settings-row">
           <div class="settings-info">
@@ -3327,6 +3551,14 @@ function renderSettings() {
     // 当前结果立刻按新规则重绘，不用等用户重新搜一次
     if (searchMoreState && searchMoreState.type === "music") renderSearchResult(searchMoreState);
   };
+  // 放歌方式（单击/双击）
+  const pt = $("setPlayTrigger");
+  if (pt) pt.onchange = () => {
+    if (!PLAY_TRIGGER_MODES.includes(pt.value)) return;
+    playTriggerMode = pt.value;
+    if (!saveJSON("mf_play_trigger", playTriggerMode)) toast("保存失败", "error");
+    else toast(playTriggerMode === "double" ? "已切换为双击播放" : "已切换为单击播放");
+  };
   // 自动加载更多开关
   const alm = $("setAutoLoadMore");
   if (alm) alm.onclick = () => {
@@ -3409,6 +3641,7 @@ function renderSettings() {
           applyTheme("auto");
           playErrorMode = "auto"; saveJSON("mf_play_error", "auto");
           clickMusicList = "replace"; saveJSON("mf_click_mode", "replace");
+          playTriggerMode = "single"; saveJSON("mf_play_trigger", "single");
           caseSensitiveSearch = false; saveJSON("mf_case_sensitive", false);
           autoLoadMore = false; saveJSON("mf_auto_load_more", false);
           saveJSON("mf_history_max", 30); saveJSON("mf_hidden_cols", []);
@@ -3481,10 +3714,30 @@ function renderFavorites() {
   }
   // 收藏页是可播放列表：点歌即播，"下一首"也会在收藏内顺序播放
   setCurrentList(songs);
+  // 页头对齐桌面端 MusicSheetlikeView：封面取第一首的封面 + 收藏数 + 清空入口
   $("content").innerHTML =
-    `<div class="info-bar">共 <b>${songs.length}</b> 首收藏 · 点击任意歌曲直接播放</div>` +
+    mediaHeaderHtml({
+      title: "我的收藏",
+      platform: "本地收藏",
+      artwork: songs[0]?.artwork,
+      count: songs.length, countLabel: "收藏",
+    }) +
+    `<div class="sheet-toolbar"><button class="text-btn" id="clearFavsBtn">🗑 清空收藏</button></div>` +
     `<div class="song-list">${songs.map((s, i) => songRow(s, i)).join("")}</div>`;
   bindSongRows();
+  bindMediaHeaderDesc();
+  const clearBtn = $("clearFavsBtn");
+  if (clearBtn) clearBtn.onclick = () => {
+    showModal({ priority: true, icon: "💛", title: "清空收藏",
+      message: `确定要删除全部 ${songs.length} 首收藏吗？此操作无法撤销。`,
+      buttons: [{ label: "取消" }, { label: "确认清空", primary: true, onClick: () => {
+        favorites = [];
+        if (!saveJSON("mf_favorites", [])) toast("保存失败", "error");
+        updateFavBtn();
+        renderFavorites();
+        toast("收藏已清空");
+      } }] });
+  };
   updateFavBtn();
   announce(`已收藏 ${songs.length} 首歌曲`);
 }
@@ -3541,9 +3794,27 @@ function renderRecent() {
     return `${dt.getMonth() + 1}月${dt.getDate()}日`;
   };
   $("content").innerHTML =
-    `<div class="info-bar">最近播放 <b>${songs.length}</b> 首 · 点击任意歌曲直接播放</div>` +
+    mediaHeaderHtml({
+      title: "最近播放",
+      platform: "本地记录",
+      artwork: songs[0]?.artwork,
+      count: songs.length, countLabel: "记录",
+    }) +
+    `<div class="sheet-toolbar"><button class="text-btn" id="clearRecentBtn2">🗑 清空记录</button></div>` +
     `<div class="song-list">${songs.map((s, i) => songRow(s, i, { time: ago(recentPlays[i].at) })).join("")}</div>`;
   bindSongRows();
+  bindMediaHeaderDesc();
+  const clearBtn = $("clearRecentBtn2");
+  if (clearBtn) clearBtn.onclick = () => {
+    showModal({ priority: true, icon: "🕘", title: "清空最近播放",
+      message: `确定要删除全部 ${songs.length} 条播放记录吗？此操作无法撤销。`,
+      buttons: [{ label: "取消" }, { label: "确认清空", primary: true, onClick: () => {
+        recentPlays = [];
+        if (!saveJSON("mf_recent_plays", [])) toast("保存失败", "error");
+        renderRecent();
+        toast("最近播放已清空");
+      } }] });
+  };
   announce(`最近播放 ${songs.length} 首歌曲`);
 }
 
@@ -3607,7 +3878,7 @@ function renderShortcuts() {
     })).filter((g) => g.items.length);
     const total = groups.reduce((n, g) => n + g.items.length, 0);
     if (!total) {
-      return `<div class="empty-state"><div class="empty-icon">⌨️</div><div>没有匹配的快捷键</div><div class="empty-hint">换个关键词试试</div></div>`;
+      return emptyHtml("⌨️", "没有匹配的快捷键", "换个关键词试试");
     }
     return groups.map((g) => `<div class="shortcut-group">
       <div class="shortcut-group-title">${esc(g.group)}<span class="shortcut-count">${g.items.length}</span></div>
@@ -3860,9 +4131,19 @@ async function loadSheetSongs(sheet) {
     const starKey = `${platform}::${sheet.id}`;
     const starCheck = () => starredSheets.some((s) => `${s.platform}::${s.id}` === starKey);
     $("content").innerHTML = `<div class="back-bar"><button class="text-btn" onclick="loadRecommendTags()">← 返回推荐</button><button class="text-btn" id="starSheetBtn">${starCheck() ? "★ 已收藏" : "☆ 收藏歌单"}</button></div>
-      <div class="source-group"><div class="source-group-header"><span>${esc(sheet.title)}</span><span class="source-badge">${songs.length} 首</span></div>
-      <div class="song-list">${songs.map((s, i) => songRow(s, i)).join("")}</div></div>`;
+      ${mediaHeaderHtml({
+        title: sheet.title || "歌单",
+        platform,
+        artwork: sheet.artwork || sheet.coverImgUrl,
+        description: sheet.description,
+        artist: sheet.artist,
+        playCount: sheet.playCount,
+        createAt: sheet.createAt,
+        count: songs.length, countLabel: "曲目",
+      })}
+      <div class="song-list">${songs.map((s, i) => songRow(s, i)).join("")}</div>`;
     bindSongRows();
+    bindMediaHeaderDesc();
     $("starSheetBtn").onclick = () => {
       if (starCheck()) unstarSheet(platform, sheet.id);
       else starOnlineSheet(sheet);
@@ -3887,6 +4168,53 @@ function backToSearch() {
   if (searchMoreState) renderSearchResult(searchMoreState);
   else switchView("search");
 }
+/**
+ * 媒体详情头部：对齐桌面端 MusicSheetlikeView 的 Header。
+ * 桌面端是「160px 封面 + 平台标签 + 标题 + 描述(可折叠) + 播放量/创建时间/歌手」，
+ * Web 之前只有一行分组标题，信息量差距很大。
+ */
+function mediaHeaderHtml(opts) {
+  const { title, subtitle, platform, artwork, coverImg, description, playCount, createAt, artist, count, countLabel } = opts;
+  const art = artwork || coverImg || "";
+  const info = [];
+  if (playCount) info.push(`<span>播放量 ${esc(String(playCount))}</span>`);
+  if (createAt) {
+    const ts = typeof createAt === "number" ? createAt : Number(createAt);
+    if (Number.isFinite(ts) && ts > 0) {
+      const d = new Date(ts < 1e11 ? ts * 1000 : ts);
+      if (!Number.isNaN(d.getTime())) {
+        info.push(`<span>创建于 ${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}</span>`);
+      }
+    }
+  }
+  if (artist) info.push(`<span>歌手 ${esc(String(artist))}</span>`);
+  if (count != null) info.push(`<span>${esc(countLabel || "曲目")} ${esc(String(count))}</span>`);
+  return `<div class="media-header">
+    <div class="media-header-art">
+      ${art ? `<img src="${escUrl(proxy(art))}" alt="${esc(title || "")}" loading="lazy" onerror="imageFallback(this,'media-header-art-img')">`
+        : `<div class="media-header-art media-header-art-ph">♪</div>`}
+    </div>
+    <div class="media-header-info">
+      <div class="media-header-title-row">
+        ${platform ? `<span class="media-header-tag">${esc(platform)}</span>` : ""}
+        <h2 class="media-header-title" title="${esc(title || "")}">${esc(title || "未命名")}</h2>
+      </div>
+      ${subtitle ? `<div class="media-header-sub">${esc(subtitle)}</div>` : ""}
+      ${description ? `<div class="media-header-desc" id="mediaHeaderDesc" title="${esc(description)}">${esc(description)}</div>` : ""}
+      ${info.length ? `<div class="media-header-stats">${info.join("")}</div>` : ""}
+    </div>
+  </div>`;
+}
+/** 描述过长时折叠/展开（对齐桌面端 data-fold 行为） */
+function bindMediaHeaderDesc() {
+  const desc = $("mediaHeaderDesc");
+  if (!desc) return;
+  desc.onclick = () => {
+    const folded = desc.dataset.fold !== "false";
+    desc.dataset.fold = folded ? "false" : "true";
+  };
+}
+
 async function loadAlbumDetail(item) {
   currentView = "album";
   const vt = viewToken();
@@ -3900,9 +4228,19 @@ async function loadAlbumDetail(item) {
     $("viewTitle").textContent = album.title || "专辑详情";
     setCurrentList(songs);
     $("content").innerHTML = `<div class="back-bar"><button class="text-btn" onclick="backToSearch()">← 返回搜索</button></div>
-      <div class="source-group"><div class="source-group-header"><span>${esc(album.title || "专辑")} · ${esc(album.artist || "未知歌手")}</span><span class="source-badge">${songs.length} 首</span></div>
-      <div class="song-list">${songs.map((s, i) => songRow(s, i)).join("")}</div></div>`;
+      ${mediaHeaderHtml({
+        title: album.title || "专辑",
+        platform: album.platform || item.platform,
+        artwork: album.artwork || item.artwork,
+        description: album.description || item.description,
+        artist: album.artist || item.artist,
+        playCount: album.playCount,
+        createAt: album.createAt,
+        count: songs.length, countLabel: "曲目",
+      })}
+      <div class="song-list">${songs.map((s, i) => songRow(s, i)).join("")}</div>`;
     bindSongRows();
+    bindMediaHeaderDesc();
   } catch (e) {
     if (isViewStale(vt)) return;
     if (e.status === 404) emptyResult("📀", "专辑已失效", "这张专辑的接口可能变了，换个音源试试");
@@ -3922,9 +4260,17 @@ async function loadArtistDetail(item) {
     $("viewTitle").textContent = name;
     setCurrentList(songs);
     $("content").innerHTML = `<div class="back-bar"><button class="text-btn" onclick="backToSearch()">← 返回搜索</button></div>
-      <div class="source-group"><div class="source-group-header"><span>${esc(name)}</span><span class="source-badge">${songs.length} 首作品</span></div>
-      <div class="song-list">${songs.map((s, i) => songRow(s, i)).join("")}</div></div>`;
+      ${mediaHeaderHtml({
+        title: name,
+        platform: item.platform,
+        artwork: item.artwork || item.avatar,
+        description: item.description,
+        artist: item.artist && item.artist !== name ? item.artist : "",
+        count: songs.length, countLabel: "作品",
+      })}
+      <div class="song-list">${songs.map((s, i) => songRow(s, i)).join("")}</div>`;
     bindSongRows();
+    bindMediaHeaderDesc();
   } catch (e) {
     if (isViewStale(vt)) return;
     toast("加载歌手作品失败：" + e.message, "error");
@@ -4017,9 +4363,9 @@ function renderDownloads() {
         </div>
         <span class="download-state ${stateClass(d)}">${stateText(d)}</span>
         <button class="q-remove" data-remove="${esc(d.key || "")}" title="删除记录" aria-label="删除记录">✕</button>
-      </div>`).join("") : `<div class="tree-empty">${downloadTab === "done"
+      </div>`).join("") : emptyInline(downloadTab === "done"
         ? "还没有已下载的记录 · 在歌曲右键菜单点「下载」"
-        : "没有进行中的下载任务"}</div>`}</div>`;
+        : "没有进行中的下载任务")}</div>`;
   bindSongRows();
   $("content").querySelectorAll(".download-tab").forEach((tab) => {
     tab.onclick = () => {
@@ -4160,27 +4506,56 @@ async function renderLocalMusic() {
     </div>
     <div class="info-bar">共 <b>${songs.length}</b> 首本地音乐</div>
     <div id="localList"></div>`;
+  // 分组视图：桌面端 local-music artist/album 是左右分栏
+  // （左侧分组列表 + 右侧该分组的歌曲），Web 之前用 <details> 折叠组，
+  // 分组一多就要滚很久才能找到歌。
+  let localGroupKey = null;
+  const keyOf = (s) => localViewMode === "artist" ? (s.artist || "未知歌手") : (s.album || "未知专辑");
   const renderGrouped = (list) => {
-    if (!list.length) return `<div class="tree-empty">没有匹配的本地音乐</div>`;
+    if (!list.length) return emptyInline("没有匹配的本地音乐");
     if (localViewMode === "list") return `<div class="song-list">${list.map((s) => songRow(s, songs.indexOf(s))).join("")}</div>`;
-    const keyOf = (s) => localViewMode === "artist" ? (s.artist || "未知歌手") : (s.album || "未知专辑");
     const groups = new Map();
     list.forEach((s) => {
       const k = keyOf(s);
       if (!groups.has(k)) groups.set(k, []);
       groups.get(k).push(s);
     });
-    return [...groups.entries()].map(([name, items]) => {
-      const label = localViewMode === "artist" ? "👤" : "💿";
-      return `<details class="local-group" open>
-        <summary class="local-group-title">${label} ${esc(name)} <span class="source-badge">${items.length} 首</span></summary>
+    // 分组名排序（桌面端用 localeCompare）
+    const keys = [...groups.keys()].sort((a, b) => String(a).localeCompare(String(b), "zh-Hans-CN"));
+    if (!keys.includes(localGroupKey)) localGroupKey = keys[0] || null;
+    const label = localViewMode === "artist" ? "👤" : "💿";
+    const items = localGroupKey ? (groups.get(localGroupKey) || []) : [];
+    return `<div class="local-split">
+      <div class="local-split-left" role="listbox" aria-label="${localViewMode === "artist" ? "歌手分组" : "专辑分组"}">
+        ${keys.map((k) => `<div class="local-group-item${k === localGroupKey ? " active" : ""}" role="option"
+          aria-selected="${k === localGroupKey}" tabindex="0" data-gkey="${esc(k)}">
+          <span class="local-group-name">${label} ${esc(k)}</span>
+          <span class="local-group-count">${groups.get(k).length}</span>
+        </div>`).join("")}
+      </div>
+      <div class="local-split-right">
+        <div class="local-group-head">${esc(localGroupKey || "")} · ${items.length} 首</div>
         <div class="song-list">${items.map((s) => songRow(s, songs.indexOf(s))).join("")}</div>
-      </details>`;
-    }).join("");
+      </div>
+    </div>`;
   };
   const draw = (list) => {
     $("localList").innerHTML = renderGrouped(list);
     bindSongRows();
+    // 分组项点击切换右侧列表（键盘也支持）
+    $("content").querySelectorAll(".local-group-item").forEach((item) => {
+      const pick = () => {
+        localGroupKey = item.dataset.gkey;
+        draw(list);
+      };
+      item.onclick = pick;
+      item.onkeydown = (e) => {
+        if (e.key !== "Enter" && e.code !== "Space") return;
+        e.preventDefault();
+        e.stopPropagation();
+        pick();
+      };
+    });
   };
   draw(songs);
   const input = $("localFileInput");
@@ -5479,7 +5854,7 @@ function showLyricEmpty(reason) {
 }
 
 async function loadLyric(song, token) {
-  $("lyricContent").innerHTML = `<div class="loading-state"><div class="spinner"></div><div>加载歌词...</div></div>`;
+  $("lyricContent").innerHTML = loadingHtml("加载歌词...");
   // 关联歌词：主歌没有自己的歌词时，用来源歌去取。先查关联，命中就用来源歌请求；
   // 若来源歌也取不到词，回退到主歌自己再试一次（关联不应让原本有词的歌变成无词）。
   const linked = linkedLyricOf(song);

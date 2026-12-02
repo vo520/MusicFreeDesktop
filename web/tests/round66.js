@@ -1,6 +1,6 @@
 /* 第66轮：快捷键逐条实测（不只是核对速查表） */
 'use strict';
-const { openPage, closeTarget, waitFor, collectErrors, Checks, sleep } = require('./cdp-lib');
+const { openPage, closeTarget, waitFor, collectErrors, Checks, sleep, resetState} = require('./cdp-lib');
 const URL = process.env.MF_URL || 'http://127.0.0.1:8080/';
 
 const KEYS = {
@@ -29,6 +29,8 @@ async function press(cdp, name, opts = {}) {
   const { cdp, target } = await openPage(URL);
   const errs = collectErrors(cdp);
   try {
+    // 归零跨轮次残留的用户偏好（详见 cdp-lib.resetState）
+    await resetState(cdp);
     await cdp.send('Emulation.setDeviceMetricsOverride', {width:1440,height:900,deviceScaleFactor:1,mobile:false});
     await waitFor(cdp, `document.querySelectorAll('#sourceList .source-item').length > 0`, 12000);
     await cdp.evaluate(`(() => {
@@ -81,14 +83,18 @@ async function press(cdp, name, opts = {}) {
     ck.ok(await cdp.evaluate(`document.activeElement?.id === 'searchInput' && document.querySelector('.nav-item[data-view="search"]').classList.contains('active')`), '/ 从任意视图聚焦搜索框');
 
     // 5. 搜索框 ↑↓ 在历史项间移动 + Enter 采用
-    // headless 下 focus() 不一定派发 focus 事件，显式派发一次（与 round54 同）
-    await cdp.evaluate(`(() => { const i=document.querySelector('#searchInput'); i.value=''; i.blur();
-      setTimeout(()=>{ i.focus(); i.dispatchEvent(new FocusEvent('focus',{bubbles:true})); }, 60); })()`);
-    await sleep(300);
+    // 注意：这里不能先 blur() —— blur 会把焦点丢给 body，
+    // 而 onblur 的延时关闭会在 150ms 后把历史面板收掉，
+    // 之后即使重新 focus，面板也可能已经被关掉，↓ 键就落不到列表上。
+    // 正确做法：直接聚焦并显式派发 focus 事件（headless 下 focus() 不一定派发）。
+    await cdp.evaluate(`(() => { const i=document.querySelector('#searchInput'); i.value='';
+      i.focus(); i.dispatchEvent(new FocusEvent('focus',{bubbles:true})); })()`);
+    // 等历史面板真正可见再按键：固定 sleep 会在 onblur 的 150ms 延时关闭与
+    // focus 重新打开之间抢跑，导致这轮偶发失败（面板还没 show 就按了 ↓）。
+    const histReady = await waitFor(cdp, `document.querySelector('#searchHistory').classList.contains('show')
+      && document.querySelectorAll('#searchHistory .history-item').length > 0`, 6000);
     const histN = await cdp.evaluate(`document.querySelectorAll('#searchHistory .history-item').length`);
-    // onblur 的延时关闭在 150ms 后触发；等它过去再按键，避免测试抢在焦点稳定前发事件
-    await sleep(180);
-    if (histN > 0) {
+    if (histReady && histN > 0) {
       await press(cdp, 'down');
       await sleep(150);
       ck.ok(await cdp.evaluate(`document.querySelectorAll('#searchHistory .history-item[aria-selected="true"]').length`) === 1, '搜索框 ↓ 选中历史项');
@@ -96,7 +102,7 @@ async function press(cdp, name, opts = {}) {
       await sleep(250);
       ck.ok(await cdp.evaluate(`document.querySelector('#searchInput').value.length > 0`), '搜索框 Enter 采用历史项');
     } else {
-      ck.ok(false, '搜索历史存在（前置条件）');
+      ck.ok(false, '搜索历史存在（前置条件）', `ready=${histReady} n=${histN}`);
     }
 
     // 6. Esc 关闭面板/弹窗（逐层）

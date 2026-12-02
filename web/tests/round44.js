@@ -1,7 +1,7 @@
 /* 第44轮：换源候选并发与索引一致性（静态守卫 + 浏览器真实点击 + 坏候选注入） */
 'use strict';
 const fs = require('fs');
-const { attach, newTarget, closeTarget, waitFor, sleep, Checks, collectErrors } = require('./cdp-lib');
+const { attach, newTarget, closeTarget, waitFor, sleep, Checks, collectErrors, resetState} = require('./cdp-lib');
 const SRC = fs.readFileSync(__dirname + '/../public/app.js', 'utf8');
 const URL = process.env.MF_URL || 'http://127.0.0.1:8080/';
 
@@ -22,6 +22,8 @@ const URL = process.env.MF_URL || 'http://127.0.0.1:8080/';
   const errs = collectErrors(cdp);
   let goodCount = 0, intercepted = 0;
   try {
+    // 归零跨轮次残留的用户偏好（详见 cdp-lib.resetState）
+    await resetState(cdp);
     // 换源候选有 10 分钟 localStorage 缓存；同时 patch fetch 在真实响应里插入坏候选，
     // 验证「一个坏候选连累整批」的修复在真实浏览器路径上生效。
     await cdp.send('Page.addScriptToEvaluateOnNewDocument', { source: `try {

@@ -1,6 +1,6 @@
 /* 第57轮：视觉样式与桌面端对齐 */
 'use strict';
-const { openPage, closeTarget, waitFor, collectErrors, Checks, sleep } = require('./cdp-lib');
+const { openPage, closeTarget, waitFor, collectErrors, Checks, sleep, resetState} = require('./cdp-lib');
 const URL = process.env.MF_URL || 'http://127.0.0.1:8080/';
 
 (async () => {
@@ -8,6 +8,8 @@ const URL = process.env.MF_URL || 'http://127.0.0.1:8080/';
   const { cdp, target } = await openPage(URL);
   const errs = collectErrors(cdp);
   try {
+    // 归零跨轮次残留的用户偏好（详见 cdp-lib.resetState）
+    await resetState(cdp);
     await waitFor(cdp, `document.querySelectorAll('#sourceList .source-item').length > 0`, 12000);
     // 前面的轮次会持久化主题/视图/隐藏列，先归零再测，否则每轮结果依赖运行顺序
     await cdp.evaluate(`(() => {

@@ -1,7 +1,7 @@
 /* 第50轮：性能与长列表内存泄漏审计 */
 'use strict';
 const fs = require('fs');
-const { openPage, closeTarget, waitFor, sleep, Checks, collectErrors } = require('./cdp-lib');
+const { openPage, closeTarget, waitFor, sleep, Checks, collectErrors, resetState} = require('./cdp-lib');
 const APP = fs.readFileSync(__dirname + '/../public/app.js', 'utf8');
 const BASE = process.env.MF_URL || 'http://127.0.0.1:8080/';
 
@@ -18,6 +18,8 @@ const BASE = process.env.MF_URL || 'http://127.0.0.1:8080/';
   const { cdp, target } = await openPage(BASE);
   const errs = collectErrors(cdp);
   try {
+    // 归零跨轮次残留的用户偏好（详见 cdp-lib.resetState）
+    await resetState(cdp);
     await cdp.send('Performance.enable');
     await waitFor(cdp, `document.querySelectorAll('#sourceList .source-item').length > 0`, 12000);
     const metrics = async () => Object.fromEntries((await cdp.send('Performance.getMetrics')).metrics.map((m) => [m.name, m.value]));
