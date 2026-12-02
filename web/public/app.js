@@ -2426,7 +2426,9 @@ function renderTheme() {
 const BACKUP_KEYS = ["mf_favorites", "mf_history", "mf_recent_plays", "mf_sheets", "mf_starred_sheets",
   "mf_downloads", "mf_source_choice", "mf_source_status", "mf_source_fails", "mf_auto_sources",
   "mf_repeat_mode", "mf_playback_rate", "mf_lyric_font", "mf_theme", "mf_accent", "mf_quality",
-  "mf_volume", "mf_remember_volume", "mf_nav_state", "mf_collapsed_groups"];
+  "mf_volume", "mf_remember_volume", "mf_nav_state", "mf_collapsed_groups",
+  // 桌面歌词样式与列表视图都是用户调过的偏好，换设备/重装后要跟着备份走
+  "mf_dl_config", "mf_list_view"];
 function exportBackup() {
   const data = {};
   BACKUP_KEYS.forEach((k) => { const v = localStorage.getItem(k); if (v !== null) data[k] = v; });

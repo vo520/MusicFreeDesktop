@@ -16,9 +16,35 @@
   const DEFAULT_CFG = {
     size: 48, font: "", color: "#ffffff", stroke: "#000000", strokeWidth: 3, locked: false,
   };
+  // 合法取值与 desktop-lyric.html 的输入控件严格对齐：range 的 min/max、select 的 option、
+  // color input 的 #rrggbb。备份恢复或手工编辑可能带来结构不对的配置，
+  // 直接 Object.assign 会让 size="huge" 变成 --dl-size:hugepx（CSS 无效且永不自愈）。
+  const FONT_CHOICES = ["", "PingFang SC, -apple-system, sans-serif", "Microsoft YaHei, sans-serif",
+    "Songti SC, serif", "KaiTi, serif", "Arial, sans-serif"];
+  const HEX_COLOR = /^#[0-9a-f]{6}$/i;
+  function sanitizeCfg(raw) {
+    const c = raw && typeof raw === "object" && !Array.isArray(raw) ? raw : {};
+    const num = (v, min, max, def) => {
+      // Number(null) === 0，不能让它冒充合法值 0（描边宽度 0 有自己的语义）
+      if (v === null || v === undefined || v === "") return def;
+      const n = Number(v);
+      return Number.isFinite(n) ? Math.min(max, Math.max(min, Math.round(n))) : def;
+    };
+    const color = (v, def) => (typeof v === "string" && HEX_COLOR.test(v) ? v : def);
+    return {
+      size: num(c.size, 16, 80, DEFAULT_CFG.size),
+      font: FONT_CHOICES.indexOf(c.font) >= 0 ? c.font : DEFAULT_CFG.font,
+      color: color(c.color, DEFAULT_CFG.color),
+      stroke: color(c.stroke, DEFAULT_CFG.stroke),
+      strokeWidth: num(c.strokeWidth, 0, 8, DEFAULT_CFG.strokeWidth),
+      locked: typeof c.locked === "boolean" ? c.locked : DEFAULT_CFG.locked,
+    };
+  }
   function loadCfg() {
-    try { return Object.assign({}, DEFAULT_CFG, JSON.parse(localStorage.getItem(CFG_KEY) || "{}")); }
-    catch { return Object.assign({}, DEFAULT_CFG); }
+    let raw;
+    try { raw = JSON.parse(localStorage.getItem(CFG_KEY) || "{}"); }
+    catch { raw = {}; }
+    return sanitizeCfg(raw);
   }
   let cfg = loadCfg();
   let state = { title: "", artist: "", lines: [], active: -1, playing: false };
