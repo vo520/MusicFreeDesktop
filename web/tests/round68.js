@@ -59,12 +59,20 @@ window.fetch = function(input, init) {
     ck.ok(recs.some((r) => r.title === '失败歌' && r.status === 'fail'), '失败下载记录状态正确', JSON.stringify(recs.slice(0,3)));
 
     // 4. 下载视图：记录展示与单项删除
+    // 下载页现在分「已下载 / 下载中」两个 Tab，默认只列已完成的记录
     await cdp.evaluate(`document.querySelector('.nav-item[data-view="download"]').click()`);
     await sleep(250);
-    ck.ok(await cdp.evaluate(`document.querySelectorAll('#content .download-row').length`) === 3, '下载视图列出全部记录');
+    const doneRows = await cdp.evaluate(`document.querySelectorAll('#content .download-row').length`);
+    ck.ok(doneRows === 1, '已下载 Tab 只列成功记录', String(doneRows));
+    const allRows = await cdp.evaluate(`(() => {
+      const t = document.querySelector('#content .download-tab[data-dtab="pending"]');
+      if (t) t.click();
+      return document.querySelectorAll('#content .download-row').length;
+    })()`);
+    ck.ok(allRows === 2, '下载中 Tab 列未完成记录', String(allRows));
     await cdp.evaluate(`document.querySelector('#content .download-row [data-remove]').click()`);
     await sleep(200);
-    ck.ok(await cdp.evaluate(`document.querySelectorAll('#content .download-row').length`) === 2, '单项删除记录生效');
+    ck.ok(await cdp.evaluate(`document.querySelectorAll('#content .download-row').length`) === 1, '单项删除记录生效');
 
     // 5. 本地音乐三视图与删除
     await cdp.evaluate(`document.querySelector('.nav-item[data-view="local"]').click()`);

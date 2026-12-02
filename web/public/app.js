@@ -205,6 +205,10 @@ function setPlaybackRate(rate) {
   if ($("speedBtn")) { $("speedBtn").textContent = text; $("speedBtn").classList.toggle("on", playbackRate !== 1); }
   if ($("speedValue")) $("speedValue").textContent = text;
   if ($("speedRange")) $("speedRange").value = String(playbackRate);
+  // 常用档按钮的选中态要跟着变，否则 1.25x 时没有按钮亮起
+  document.querySelectorAll("#speedPresets .speed-preset").forEach((b) => {
+    b.classList.toggle("active", Math.abs(playbackRate - Number(b.dataset.speed)) < 0.001);
+  });
 }
 
 // ── 播放队列面板（对齐桌面端 Panel/PlayList）─────────────────
@@ -1629,6 +1633,7 @@ function switchView(view, opt = {}) {
   $("searchTabs").style.display = view === "search" ? "flex" : "none";
   $("toplistSource").style.display = view === "toplists" ? "block" : "none";
   $("recommendSource").style.display = view === "recommend" ? "block" : "none";
+  syncNavNavigator();
   $("viewTitle").textContent = {
     search: "搜索音乐", favorites: "我的收藏", recent: "最近播放", recommend: "推荐歌单", latest: "最新歌曲",
     toplists: "排行榜", plugins: "音源管理", settings: "设置", shortcuts: "快捷键",
@@ -1672,7 +1677,53 @@ function switchView(view, opt = {}) {
   }
   else empty("🎵", "输入关键词开始搜索", "结果按音源分组，点击歌曲即可播放");
 }
-document.querySelectorAll(".nav-item").forEach((btn) => { btn.onclick = () => switchView(btn.dataset.view); });
+document.querySelectorAll(".nav-item").forEach((btn) => {
+  btn.onclick = () => { switchView(btn.dataset.view); pushNavHistory(btn.dataset.view); };
+});
+
+// ── 前进/后退（对齐桌面端 Header 的 Navigator）─────────────────
+// 桌面端用 history.state.idx / history.length 判断能否前进后退；
+// Web 的 hash 路由没有 idx，只能自己维护一份「本次会话内的视图历史栈」。
+const navHistoryStack = [];
+let navHistoryIndex = -1;
+let navHistoryRestoring = false;
+/** 记录一次视图跳转；同一视图重复点击不产生新记录 */
+function pushNavHistory(view) {
+  if (navHistoryRestoring) return;
+  if (navHistoryStack[navHistoryIndex] === view) return;
+  // 新跳转：截断「前进」方向的历史，否则会出现「后退又前进到未来视图」的怪事
+  navHistoryStack.length = navHistoryIndex + 1;
+  navHistoryStack.push(view);
+  navHistoryIndex = navHistoryStack.length - 1;
+  syncNavNavigator();
+}
+function syncNavNavigator() {
+  const back = $("navBackBtn");
+  const fwd = $("navForwardBtn");
+  if (!back || !fwd) return;
+  const canBack = navHistoryIndex > 0;
+  const canFwd = navHistoryIndex < navHistoryStack.length - 1;
+  back.disabled = !canBack;
+  fwd.disabled = !canFwd;
+  back.title = canBack ? "后退" : "已经是第一页";
+  fwd.title = canFwd ? "前进" : "已经是最后一页";
+  back.setAttribute("aria-disabled", String(!canBack));
+  fwd.setAttribute("aria-disabled", String(!canFwd));
+}
+function navGo(delta) {
+  const target = navHistoryIndex + delta;
+  if (target < 0 || target >= navHistoryStack.length) return;
+  const view = navHistoryStack[target];
+  if (!view || !document.querySelector(`.nav-item[data-view="${view}"]`)) return;
+  navHistoryIndex = target;
+  navHistoryRestoring = true;
+  // 用 replaceState：不把「后退」本身再记成一条新历史，否则再点前进会原地打转
+  switchView(view, { silent: true });
+  navHistoryRestoring = false;
+  syncNavNavigator();
+}
+$("navBackBtn").onclick = () => navGo(-1);
+$("navForwardBtn").onclick = () => navGo(1);
 
 // hash 路由监听：地址栏 hash 变了要跟着切视图。
 // 原先只在 init 时读一次 hash（深链首次打开有效），
@@ -1686,33 +1737,77 @@ window.addEventListener("hashchange", () => {
   // 未知 hash 不切视图（避免手输 #foo 把界面清空）
   if (!document.querySelector(`.nav-item[data-view="${v}"]`)) return;
   switchView(v, { silent: true });
+  pushNavHistory(v);
 });
 window.addEventListener("popstate", () => {
   const v = location.hash.replace("#", "");
   if (!v || v === currentView) return;
   if (!document.querySelector(`.nav-item[data-view="${v}"]`)) return;
   switchView(v, { silent: true });
+  pushNavHistory(v);
 });
 $("recommendSource").onchange = () => { if (currentView === "recommend") loadRecommendTags(); };
 $("toplistSource").onchange = () => { if (currentView === "toplists") loadToplists(); };
 $("menuBtn").onclick = () => toggleSidebar();
 // 搜索分类切换：切完立即用当前关键词重新搜，避免 tab 变了结果还是上一类
-$("searchTabs").addEventListener("click", (e) => {
-  const tab = e.target.closest(".search-tab");
-  if (!tab || tab.dataset.type === searchType) return;
-  searchType = tab.dataset.type;
+function selectSearchType(type, tab) {
+  if (!type || type === searchType) return;
+  searchType = type;
   document.querySelectorAll(".search-tab").forEach((b) => {
-    const on = b === tab;
+    const on = b.dataset.type === searchType;
     b.classList.toggle("active", on);
     b.setAttribute("aria-selected", String(on));
+    // roving tabindex：只有当前 tab 留在 Tab 序列里，方向键在 tablist 内移动
+    b.tabIndex = on ? 0 : -1;
   });
+  if (tab && tab.focus) tab.focus({ preventScroll: true });
   const kw = $("searchInput").value.trim();
   if (kw) doSearch();
   else {
     searchMoreState = null;
     empty("🔍", `切换到${{ album: "专辑", artist: "歌手", sheet: "歌单" }[searchType]}搜索`, "输入关键词开始搜索");
   }
+}
+$("searchTabs").addEventListener("click", (e) => {
+  const tab = e.target.closest(".search-tab");
+  if (!tab) return;
+  selectSearchType(tab.dataset.type, tab);
 });
+// ARIA tabs 模式：方向键在 tab 间移动（对齐桌面端 Tab.Group 的键盘行为）
+$("searchTabs").addEventListener("keydown", (e) => {
+  const tab = e.target.closest(".search-tab");
+  if (!tab) return;
+  const tabs = [...$("searchTabs").querySelectorAll(".search-tab")];
+  const idx = tabs.indexOf(tab);
+  let next = -1;
+  if (e.key === "ArrowRight") next = (idx + 1) % tabs.length;
+  else if (e.key === "ArrowLeft") next = (idx - 1 + tabs.length) % tabs.length;
+  else if (e.key === "Home") next = 0;
+  else if (e.key === "End") next = tabs.length - 1;
+  else return;
+  e.preventDefault();
+  selectSearchType(tabs[next].dataset.type, tabs[next]);
+});
+/** 给一组 tab 绑定方向键导航（roving tabindex） */
+function bindTablistKeys(tablist, onSelect) {
+  if (!tablist) return;
+  tablist.addEventListener("keydown", (e) => {
+    const tab = e.target.closest('[role="tab"]');
+    if (!tab) return;
+    const tabs = [...tablist.querySelectorAll('[role="tab"]')];
+    const idx = tabs.indexOf(tab);
+    if (idx < 0) return;
+    let next = -1;
+    if (e.key === "ArrowRight") next = (idx + 1) % tabs.length;
+    else if (e.key === "ArrowLeft") next = (idx - 1 + tabs.length) % tabs.length;
+    else if (e.key === "Home") next = 0;
+    else if (e.key === "End") next = tabs.length - 1;
+    else return;
+    e.preventDefault();
+    tabs[next].focus({ preventScroll: true });
+    if (onSelect) onSelect(tabs[next]);
+  });
+}
 
 // ── 搜索 ───────────────────────────────────────────────
 // 搜索分页状态：首次搜索与「加载更多」共用，切到别的视图后自然失效
@@ -1808,6 +1903,32 @@ function bindMediaCards() {
   });
 }
 
+/**
+ * 媒体卡片角标：对齐桌面端 MusicSheetlikeItem 的 album-play-info。
+ * 桌面端显示创建日期与播放量；不同插件字段名不统一，这里做多字段兜底。
+ */
+function mediaBadge(item) {
+  const parts = [];
+  // 创建时间：createAt / createTime / createDate，毫秒或秒都要能认
+  const raw = item.createAt || item.createTime || item.createDate;
+  const ts = typeof raw === "number" ? raw : Number(raw);
+  if (Number.isFinite(ts) && ts > 0) {
+    const ms = ts < 1e11 ? ts * 1000 : ts; // 秒级时间戳乘回毫秒
+    const d = new Date(ms);
+    if (!Number.isNaN(d.getTime())) {
+      parts.push(`<span class="media-badge-date">${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}</span>`);
+    }
+  }
+  // 播放量：playCount / playcount / listenCount
+  const plays = item.playCount ?? item.playcount ?? item.listenCount;
+  const n = Number(plays);
+  if (Number.isFinite(n) && n > 0) {
+    const text = n >= 10000 ? (n / 10000).toFixed(1).replace(/\.0$/, "") + " 万" : String(Math.floor(n));
+    parts.push(`<span class="media-badge-plays">🎧 ${esc(text)}</span>`);
+  }
+  return parts.join("");
+}
+
 /** 搜索结果底部状态：对齐桌面端 BottomLoadingState 的 加载更多/加载中/已到底 三态 */
 function bottomLoadingState(st, hasMore, count, unit = "首") {
   if (st.error) return `<div class="load-more-wrap"><div class="bottom-loading-state error">
@@ -1847,10 +1968,15 @@ function renderSearchResult(st) {
           const art = item.artwork ? escUrl(proxy(item.artwork)) : "";
           const title = st.type === "artist" ? (item.name || item.title) : (item.title || "未命名");
           const sub = st.type === "album" ? (item.artist || "未知歌手") : st.type === "sheet" ? (item.artist || "在线歌单") : "歌手";
+          // 角标信息：对齐桌面端 MusicSheetlikeItem 的 album-play-info（创建时间 + 播放量）
+          const badge = mediaBadge(item);
           return `<div class="media-card ${st.type}" data-i="${i}" tabindex="0" role="button" aria-label="打开${label}：${esc(title)}">
-            ${art ? `<img class="media-art" src="${art}" alt="" loading="lazy" onerror="imageFallback(this,'media-art')">` : `<div class="media-art"></div>`}
-            <div class="media-card-title">${esc(title)}</div>
-            <div class="media-card-sub">${esc(sub)}</div>
+            <div class="media-art-wrap">
+              ${art ? `<img class="media-art" src="${art}" alt="" loading="lazy" onerror="imageFallback(this,'media-art')">` : `<div class="media-art media-art-ph">♪</div>`}
+              ${badge ? `<div class="media-badge-info">${badge}</div>` : ""}
+            </div>
+            <div class="media-card-title" title="${esc(title)}">${esc(title)}</div>
+            <div class="media-card-sub" title="${esc(sub)}">${esc(sub)}</div>
           </div>`;
         }).join("")}</div></div>`;
     }).join("");
@@ -3584,6 +3710,65 @@ function refreshCurrentRow() {
 }
 
 // ── 推荐歌单 ───────────────────────────────────────────
+/**
+ * 推荐分类栏 HTML：对齐桌面端 recommend-sheets-view 的 first-tag + TagPanel。
+ * 桌面端这个栏是常驻的 —— 切换分类只换下面的歌单列表，栏还在。
+ */
+function recommendTagBarHtml(groups, currentTitle) {
+  const flatTags = groups.flatMap((g) => g.data || []);
+  return `
+    <div class="recommend-tags-bar">
+      <button class="tag-current" id="tagCurrent" title="${esc(currentTitle || "全部")}" aria-haspopup="true" aria-expanded="false">
+        <span class="tag-current-label">${esc(currentTitle || "全部")}</span><span class="tag-caret">▾</span>
+      </button>
+      <div class="tag-panel" id="tagPanel" role="menu" aria-label="推荐分类" hidden>
+        ${groups.map((g, gi) => `<div class="tag-group">
+          <div class="tag-group-title">${esc(g.title)}</div>
+          <div class="tag-group-tags">${(g.data || []).map((t, ti) =>
+            `<button class="tag-panel-item" role="menuitem" data-g="${gi}" data-t="${ti}">${esc(t.title)}</button>`).join("")}</div>
+        </div>`).join("")}
+      </div>
+    </div>`;
+}
+/** 绑定分类栏交互；onPick(tag) 由调用方决定选中后做什么 */
+function bindRecommendTagBar(groups, onPick) {
+  const panel = $("tagPanel");
+  const currentBtn = $("tagCurrent");
+  if (!panel || !currentBtn) return;
+  const setOpen = (open) => {
+    if (open) panel.removeAttribute("hidden");
+    else panel.setAttribute("hidden", "");
+    currentBtn.setAttribute("aria-expanded", String(open));
+  };
+  currentBtn.onclick = (e) => {
+    e.stopPropagation();
+    setOpen(panel.hasAttribute("hidden"));
+  };
+  $("content").querySelectorAll(".tag-panel-item").forEach((item) => {
+    item.onclick = (e) => {
+      e.stopPropagation();
+      setOpen(false);
+      const g = groups[+item.dataset.g];
+      const t = g && g.data[+item.dataset.t];
+      if (!t) return;
+      currentBtn.querySelector(".tag-current-label").textContent = t.title;
+      onPick(t);
+    };
+  });
+  // 点面板外关闭：监听挂在 document 上会随每次渲染叠加，这里用一次性委托标记
+  if (!document._tagPanelCloseBound) {
+    document._tagPanelCloseBound = true;
+    document.addEventListener("click", (e) => {
+      if (!e.target.closest(".recommend-tags-bar")) {
+        const p = $("tagPanel");
+        const b = $("tagCurrent");
+        if (p) p.setAttribute("hidden", "");
+        if (b) b.setAttribute("aria-expanded", "false");
+      }
+    });
+  }
+}
+
 async function loadRecommendTags(fresh = false) {
   const vt = viewToken();
   const platform = $("recommendSource").value;
@@ -3596,14 +3781,19 @@ async function loadRecommendTags(fresh = false) {
     const entry = (r.data || []).find((e) => e.platform === platform);
     const groups = entry?.groups || [];
     if (!groups.length) return emptyResult("✨", "该音源暂无推荐歌单", entry?.error || "试试其它音源");
-    $("content").innerHTML = groups.map((g, gi) => `<div class="source-group">
-      <div class="source-group-header"><span>${esc(g.title)}</span><span class="source-badge">${g.data.length} 个分类</span></div>
-      <div class="tag-grid">${g.data.map((t, ti) => `<button class="tag-chip" data-g="${gi}" data-t="${ti}">${esc(t.title)}</button>`).join("")}</div>
-    </div>`).join("");
     window.__tagGroups = groups;
+    // 桌面端是「当前分类 + 置顶标签」，点开是分类面板（TagPanel）列出全部分类。
+    // Web 之前把全部分类平铺成多组网格，分类一多页面就拉得极长。
+    const flatTags = groups.flatMap((g) => g.data || []);
+    const firstTag = flatTags[0] || null;
+    $("content").innerHTML = recommendTagBarHtml(groups, firstTag?.title) +
+      `<div class="tag-grid-inline" id="tagGridInline">
+        ${flatTags.slice(0, 12).map((t, i) => `<button class="tag-chip" data-flat="${i}">${esc(t.title)}</button>`).join("")}
+      </div>`;
     $("content").querySelectorAll(".tag-chip").forEach((chip) => {
-      chip.onclick = () => loadRecommendSheets(groups[+chip.dataset.g].data[+chip.dataset.t]);
+      chip.onclick = () => loadRecommendSheets(flatTags[+chip.dataset.flat]);
     });
+    bindRecommendTagBar(groups, (t) => loadRecommendSheets(t));
   } catch (e) {
     if (isViewStale(vt)) return;
     announce("加载失败：" + e.message);
@@ -3623,12 +3813,17 @@ async function loadRecommendSheets(tag) {
     if (isViewStale(vt)) return;
     const sheets = r.data || [];
     if (!sheets.length) return emptyResult("📭", "暂无歌单", r.error || "换个分类试试");
-    $("content").innerHTML = `<div class="back-bar"><button class="text-btn" onclick="loadRecommendTags()">← 返回分类</button></div>
+    // 分类栏常驻：切分类只换下面的列表，栏与面板仍在（对齐桌面端 Body 布局）
+    const groups = window.__tagGroups || [];
+    const bar = groups.length ? recommendTagBarHtml(groups, tag.title) : "";
+    $("content").innerHTML = bar +
+      `<div class="back-bar"><button class="text-btn" onclick="loadRecommendTags()">← 返回分类</button></div>
       <div class="sheet-grid">${sheets.map((s, i) => `<div class="sheet-card" data-i="${i}" tabindex="0" role="button" aria-label="打开歌单：${esc(s.title)}">
         ${s.artwork ? `<img class="sheet-cover" src="${escUrl(proxy(s.artwork))}" alt="" loading="lazy" onerror="imageFallback(this,'sheet-cover')">` : `<div class="sheet-cover sheet-cover-ph">♪</div>`}
         <div class="sheet-title">${esc(s.title)}</div>
         ${s.songCount ? `<div class="sheet-count">${s.songCount} 首</div>` : ""}
       </div>`).join("")}</div>`;
+    if (groups.length) bindRecommendTagBar(groups, (t) => loadRecommendSheets(t));
     window.__recommendSheets = sheets;
     $("content").querySelectorAll(".sheet-card").forEach((card) => {
       card.onclick = () => loadSheetSongs(sheets[+card.dataset.i]);
@@ -3738,6 +3933,13 @@ async function loadArtistDetail(item) {
 
 // ── 下载管理（对齐桌面端 download-view）───────────────────
 let downloads = loadArrJSON("mf_downloads");
+// 下载视图的 Tab：对齐桌面端 Tab.Group 的「已下载 / 下载中」两个面板。
+// 桌面端用 DownloadState 区分离散状态；Web 把「解析中/等待中」也算进行中。
+const DOWNLOAD_TABS = ["done", "pending"];
+let downloadTab = "done";
+function downloadIsPending(d) {
+  return d && (d.status === "pending" || d.status === "waiting" || d.status === "downloading" || d.status === "error");
+}
 function persistDownloads() {
   invalidateDownloadedKeys();
   if (!saveJSON("mf_downloads", downloads)) toast("下载记录保存失败", "error");
@@ -3746,7 +3948,12 @@ function safeFileName(s) { return String(s || "未命名").replace(/[\\/:*?"<>|]
 async function downloadSong(song) {
   if (!song || !song.title) return;
   const rec = { key: favKey(song), title: song.title, artist: song.artist || "",
-    platform: song.platform || "", at: Date.now(), status: "done", error: "" };
+    platform: song.platform || "", at: Date.now(), status: "pending", error: "" };
+  // 先落一条「等待中」记录再解析：桌面端下载页会实时显示等待/进行中状态，
+  // Web 之前只在结果出来后写一条，用户点完下载看不到任何反馈。
+  downloads.unshift(rec);
+  persistDownloads();
+  if (currentView === "download") renderDownloads();
   try {
     const r = await resolveMediaUrl(song);
     if (!r.url) throw new Error(r.error || "没有可用的音频地址");
@@ -3764,12 +3971,12 @@ async function downloadSong(song) {
     a.click();
     a.remove();
     toast("已开始下载，浏览器下载列表可查看进度");
+    rec.status = "done";
   } catch (e) {
     rec.status = "fail";
     rec.error = e.message || "下载失败";
     toast("下载失败：" + rec.error, "error");
   }
-  downloads.unshift(rec);
   if (downloads.length > 200) downloads.length = 200;
   persistDownloads();
   if (currentView === "download") renderDownloads();
@@ -3777,23 +3984,50 @@ async function downloadSong(song) {
 function renderDownloads() {
   currentView = "download";
   $("viewTitle").textContent = "下载管理";
-  saveNav({ view: "download" });
+  saveNav({ view: "download", sub: { type: "downloadTab", tab: downloadTab } });
   const done = downloads.filter((d) => d.status === "done").length;
-  const fail = downloads.length - done;
+  const pending = downloads.filter(downloadIsPending).length;
+  const fail = downloads.filter((d) => d.status === "fail").length;
+  // 「下载中」Tab 收纳所有未完成的记录（等待中 + 失败），与桌面端 DownloadState 分支对应
+  const tabRows = downloadTab === "done"
+    ? downloads.filter((d) => d.status === "done")
+    : downloads.filter((d) => d.status !== "done");
+  const stateText = (d) => {
+    if (d.status === "done") return "已下载";
+    if (d.status === "fail") return "失败";
+    if (d.status === "downloading") return "下载中";
+    return "等待中";
+  };
+  const stateClass = (d) => (d.status === "done" ? "done" : d.status === "fail" ? "fail" : "pending");
   $("content").innerHTML = `
-    <div class="info-bar">共 <b>${downloads.length}</b> 条记录 · 成功 ${done} · 失败 ${fail}<span class="muted-note">文件保存在浏览器默认下载目录</span></div>
+    <div class="download-tabs" role="tablist" aria-label="下载状态">
+      <button class="download-tab${downloadTab === "done" ? " active" : ""}" data-dtab="done" role="tab"
+        aria-selected="${downloadTab === "done"}">已下载 <span class="tab-count">${done}</span></button>
+      <button class="download-tab${downloadTab === "pending" ? " active" : ""}" data-dtab="pending" role="tab"
+        aria-selected="${downloadTab === "pending"}">下载中 <span class="tab-count">${pending + fail}</span></button>
+    </div>
+    <div class="info-bar">共 <b>${downloads.length}</b> 条记录 · 成功 ${done} · 进行中 ${pending} · 失败 ${fail}<span class="muted-note">文件保存在浏览器默认下载目录</span></div>
     <div class="sheet-toolbar"><button class="text-btn" id="clearDownloads">清空记录</button></div>
-    <div class="song-list">${downloads.length ? downloads.map((d, i) => `
-      <div class="song-row download-row" data-i="${i}">
-        <div class="song-index">${String(i + 1).padStart(2, "0")}</div>
+    <div class="song-list">${tabRows.length ? tabRows.map((d) => `
+      <div class="song-row download-row" data-key="${esc(d.key || "")}">
+        <div class="song-index">${String(downloads.indexOf(d) + 1).padStart(2, "0")}</div>
         <div class="song-main">
           <div class="song-title">${esc(d.title)}</div>
           <div class="song-meta"><span class="download-item-meta">${esc(d.artist || "未知歌手")} · ${esc(d.platform || "")} · ${new Date(d.at).toLocaleString("zh-CN")}${d.error ? " · " + esc(d.error) : ""}</span></div>
         </div>
-        <span class="download-state ${d.status === "done" ? "done" : "fail"}">${d.status === "done" ? "已下载" : "失败"}</span>
-        <button class="q-remove" data-remove="${i}" title="删除记录" aria-label="删除记录">✕</button>
-      </div>`).join("") : `<div class="tree-empty">还没有下载记录 · 在歌曲右键菜单点「下载」</div>`}</div>`;
+        <span class="download-state ${stateClass(d)}">${stateText(d)}</span>
+        <button class="q-remove" data-remove="${esc(d.key || "")}" title="删除记录" aria-label="删除记录">✕</button>
+      </div>`).join("") : `<div class="tree-empty">${downloadTab === "done"
+        ? "还没有已下载的记录 · 在歌曲右键菜单点「下载」"
+        : "没有进行中的下载任务"}</div>`}</div>`;
   bindSongRows();
+  $("content").querySelectorAll(".download-tab").forEach((tab) => {
+    tab.onclick = () => {
+      if (downloadTab === tab.dataset.dtab) return;
+      downloadTab = tab.dataset.dtab;
+      renderDownloads();
+    };
+  });
   $("clearDownloads").onclick = () => {
     showModal({ title: "清空下载记录", message: "只删除记录，不会删除已下载的文件。", priority: true,
       buttons: [{ label: "取消" }, { label: "清空", primary: true, onClick: () => {
@@ -3804,7 +4038,14 @@ function renderDownloads() {
     const rm = e.target.closest("[data-remove]");
     if (!rm) return;
     e.stopPropagation();
-    downloads.splice(+rm.dataset.remove, 1);
+    const raw = rm.dataset.remove;
+    const idx = Number(raw);
+    if (Number.isInteger(idx) && downloads[idx] && String(idx) === raw) downloads.splice(idx, 1);
+    else {
+      const key = raw;
+      const pos = downloads.findIndex((d) => (d.key || "") === key);
+      if (pos >= 0) downloads.splice(pos, 1);
+    }
     persistDownloads();
     renderDownloads();
   };
@@ -3915,7 +4156,7 @@ async function renderLocalMusic() {
     <div class="local-note">文件只保存在这台设备的浏览器里（IndexedDB），不会上传。支持多选；文件名按「歌手 - 歌名」自动识别。</div>
     <div class="file-drop" id="localDrop" tabindex="0" role="button" aria-label="导入本地音频文件">点击选择音频文件，或把文件拖到这里</div>
     <div class="local-view-tabs" role="tablist" aria-label="本地音乐视图">
-      ${viewTabs.map(([k, label]) => `<button class="local-view-tab${localViewMode === k ? " active" : ""}" data-mode="${k}" role="tab" aria-selected="${localViewMode === k}">${label}</button>`).join("")}
+      ${viewTabs.map(([k, label]) => `<button class="local-view-tab${localViewMode === k ? " active" : ""}" data-mode="${k}" role="tab" aria-selected="${localViewMode === k}" tabindex="${localViewMode === k ? 0 : -1}">${label}</button>`).join("")}
     </div>
     <div class="info-bar">共 <b>${songs.length}</b> 首本地音乐</div>
     <div id="localList"></div>`;
@@ -3953,21 +4194,26 @@ async function renderLocalMusic() {
     const q = e.target.value.trim().toLowerCase();
     draw(songs.filter((s) => !q || (s.title || "").toLowerCase().includes(q) || (s.artist || "").toLowerCase().includes(q)));
   };
+  const localTablist = $("content").querySelector(".local-view-tabs");
+  const applyLocalView = (mode) => {
+    localViewMode = mode;
+    if (!saveJSON("mf_local_view", localViewMode)) toast("视图偏好保存失败", "error");
+    $("content").querySelectorAll(".local-view-tab").forEach((t) => {
+      const active = t.dataset.mode === localViewMode;
+      t.classList.toggle("active", active);
+      t.setAttribute("aria-selected", String(active));
+      t.tabIndex = active ? 0 : -1;
+    });
+    draw(songs.filter((s) => {
+      const q = $("localSearch").value.trim().toLowerCase();
+      return !q || (s.title || "").toLowerCase().includes(q) || (s.artist || "").toLowerCase().includes(q);
+    }));
+  };
   $("content").querySelectorAll(".local-view-tab").forEach((tab) => {
-    tab.onclick = () => {
-      localViewMode = tab.dataset.mode;
-      if (!saveJSON("mf_local_view", localViewMode)) toast("视图偏好保存失败", "error");
-      $("content").querySelectorAll(".local-view-tab").forEach((t) => {
-        const active = t.dataset.mode === localViewMode;
-        t.classList.toggle("active", active);
-        t.setAttribute("aria-selected", String(active));
-      });
-      draw(songs.filter((s) => {
-        const q = $("localSearch").value.trim().toLowerCase();
-        return !q || (s.title || "").toLowerCase().includes(q) || (s.artist || "").toLowerCase().includes(q);
-      }));
-    };
+    tab.onclick = () => applyLocalView(tab.dataset.mode);
   });
+  // 方向键在本地音乐视图 tab 间移动
+  bindTablistKeys(localTablist, (next) => applyLocalView(next.dataset.mode));
 }
 
 // ── 最新歌曲 ───────────────────────────────────────────
@@ -4151,7 +4397,7 @@ async function playIndex(i, opt = {}) {
   // 歌词面板先清空：解析失败时 loadLyric 不会执行，否则面板标题是新歌、内容却是上一首的歌词
   lrcLines = [];
   lastLyric = -1;
-  $("lyricContent").innerHTML = `<div class="loading">暂无歌词</div>`;
+  showLyricEmpty("nosong");
   // 播放态不能只靠 CSS 类：读屏用户读不出哪一排在播，
   // aria-current="true" 让「正在播放」成为可感知的状态。
   // 只改「旧的 playing 行」和「新的 playing 行」两处：
@@ -4270,7 +4516,7 @@ function resetPlayerUI() {
   $("altBtn").style.display = "none";
   $("trialPanel").style.display = "none";
   $("lyricSong").textContent = "--";
-  $("lyricContent").innerHTML = '<div class="loading">暂无歌词</div>';
+  showLyricEmpty("nosong");
   $("timeInfo").textContent = "0:00 / 0:00";
   const fill = $("progressFill");
   if (fill) fill.style.width = "0%";
@@ -4283,15 +4529,31 @@ function resetPlayerUI() {
   broadcastMini(true);
 }
 
-/** 播放键的图形 + 可读标签必须一起更新：▶/⏸ 是符号，读屏读不出当前是播放还是暂停 */
+/**
+ * 播放键状态机：对齐桌面端 PlayerState（None / Playing / Paused / Buffering）。
+ * 之前只有 loading / paused 两个维度，缓冲中（waiting）与解析中（loading）
+ * 都显示「◌」，用户分不清是还在解析还是网络卡住了。
+ */
+let playerState = "none"; // none | loading | buffering | playing | paused | error
 function syncPlayBtn() {
   const btn = $("playBtn");
   if (!btn) return;
   const loading = btn.classList.contains("loading");
   const paused = audio.paused;
-  btn.textContent = loading ? "◌" : (paused ? "▶" : "⏸");
-  btn.setAttribute("aria-label", loading ? "正在解析音源" : (paused ? "播放" : "暂停"));
-  btn.title = loading ? "正在解析音源..." : (paused ? "播放 (空格)" : "暂停 (空格)");
+  const label = playerState === "buffering" ? "缓冲中"
+    : loading ? "正在解析音源"
+    : playerState === "error" ? "播放失败，重试"
+    : paused ? "播放" : "暂停";
+  const icon = playerState === "buffering" ? "◍"
+    : loading || playerState === "error" ? "◌"
+    : paused ? "▶" : "⏸";
+  if (btn.textContent !== icon) btn.textContent = icon;
+  btn.setAttribute("aria-label", label);
+  btn.title = playerState === "buffering" ? "缓冲中..."
+    : loading ? "正在解析音源..."
+    : playerState === "error" ? "播放失败，点击重试 (空格)"
+    : paused ? "播放 (空格)" : "暂停 (空格)";
+  btn.setAttribute("data-state", playerState);
   broadcastDesktopLyric(true); // 播放/暂停状态必须立即同步到歌词窗口
 }
 /** 播放加载态：给播放键加旋转动画，避免用户以为卡住 */
@@ -4299,12 +4561,16 @@ function setPlayLoading(on) {
   const btn = $("playBtn");
   if (!btn) return;
   btn.classList.toggle("loading", on);
+  if (on) playerState = "loading";
+  else if (playerState === "loading") playerState = audio.paused ? "paused" : "playing";
   syncPlayBtn();
 }
 
 /** 播放失败：明确原因 + 引导换源，而不是一闪而过的 toast */
 function showPlayError(msg) {
   toast(msg, "error");
+  playerState = "error";
+  syncPlayBtn();
   const badge = $("trialBadge");
   if (badge) {
     const token = playToken; // 4 秒内切歌则放弃隐藏，避免误隐藏新歌的徽标
@@ -4364,7 +4630,7 @@ async function findAlternatives(song, token, forceOpen = false) {
         $("trialPanel").style.display = "block";
         $("trialBadge").textContent = "已自动换源";
         $("trialBadge").style.display = "inline-block";
-        openLyric();
+        openLyricIfNotDismissed();
       }
       $("altList").innerHTML = altSources
         .map((c, i) => `<button class="alt-item${i === altIndex ? " active" : ""}" data-i="${i}"><span class="alt-item-platform">${esc(c.platform)}</span><span class="alt-item-title">${esc(c.song.title)}</span><span class="alt-item-artist">${esc(c.song.artist || "")}</span></button>`)
@@ -4476,15 +4742,45 @@ $("altReset").onclick = () => switchAltSource(-1);
 syncRepeatBtn();
 setPlaybackRate(playbackRate); // 同步 audio.playbackRate 与按钮文案（刷新后恢复）
 $("repeatBtn").onclick = cycleRepeatMode;
+// 常用倍速档：对齐桌面端 SpeedBtn 点击图标在 1x 与常用档之间切换的行为。
+const COMMON_SPEEDS = [1, 1.25, 1.5, 2];
+function cycleSpeed() {
+  // 从当前值往后找下一个常用档，走到末尾回到 1x
+  const i = COMMON_SPEEDS.findIndex((s) => s > playbackRate + 0.001);
+  setPlaybackRate(i === -1 ? COMMON_SPEEDS[0] : COMMON_SPEEDS[i]);
+  toast(`播放速度 ${playbackRate.toFixed(2)}x`);
+}
+function showSpeedBubble(show) {
+  const bubble = $("speedBubble");
+  if (!bubble) return;
+  bubble.style.display = show ? "flex" : "none";
+  if (show && $("speedValue")) $("speedValue").textContent = playbackRate.toFixed(2) + "x";
+}
+/** 常用倍速快捷按钮：桌面端没有这一排，但滑块精调太慢，给几个高频档一点 */
+function renderSpeedPresets() {
+  const box = $("speedPresets");
+  if (!box) return;
+  box.innerHTML = COMMON_SPEEDS.map((s) =>
+    `<button class="speed-preset${Math.abs(playbackRate - s) < 0.001 ? " active" : ""}" data-speed="${s}" title="${s.toFixed(2)}x">${s}x</button>`).join("");
+  box.querySelectorAll(".speed-preset").forEach((b) => {
+    b.onclick = (e) => { e.stopPropagation(); setPlaybackRate(Number(b.dataset.speed)); };
+  });
+}
 $("speedBtn").onclick = (e) => {
   e.stopPropagation();
-  const bubble = $("speedBubble");
-  bubble.style.display = bubble.style.display === "none" ? "flex" : "none";
+  // 点击图标 = 切到下一档倍速（对齐桌面端 SpeedBtn）；同时让气泡可见，
+  // 用户能立刻看到新倍速并用滑块精调。触屏没有 hover，靠这一步打开气泡。
+  cycleSpeed();
+  showSpeedBubble(true);
 };
 $("speedRange").oninput = (e) => setPlaybackRate(Number(e.target.value));
 $("speedReset").onclick = () => setPlaybackRate(1);
+renderSpeedPresets();
+// 悬停显示气泡：对齐桌面端 SpeedBtn 的 onMouseOver/onMouseOut
+$("speedWrap") && $("speedWrap").addEventListener("mouseenter", () => showSpeedBubble(true));
+$("speedWrap") && $("speedWrap").addEventListener("mouseleave", () => showSpeedBubble(false));
 document.addEventListener("click", (e) => {
-  if (!e.target.closest(".speed-wrap")) $("speedBubble").style.display = "none";
+  if (!e.target.closest(".speed-wrap")) showSpeedBubble(false);
 });
 $("queueBtn").onclick = () => toggleQueuePanel();
 $("queueClose").onclick = closeQueue;
@@ -4589,7 +4885,7 @@ function playDetailSong(openLyricPanel) {
   const idx = playlist.findIndex((s) => sameSong(s, song));
   if (idx >= 0) playIndex(idx);
   else { setCurrentList([song]); playIndex(0); }
-  if (openLyricPanel) openLyric();
+  if (openLyricPanel) openLyricIfNotDismissed();
 }
 $("detailPlay").onclick = () => playDetailSong(false);
 $("detailLyric").onclick = () => playDetailSong(true);
@@ -4742,6 +5038,14 @@ $("pickerList").onclick = (e) => {
 
 $("playBtn").onclick = () => {
   if (!audio.getAttribute("src")) return toast("请先选择歌曲");
+  // 失败态下点播放 = 重试当前这首歌（对齐桌面端「重新解析」）
+  if (playerState === "error") {
+    playerState = "loading";
+    syncPlayBtn();
+    const i = currentIndex;
+    if (i >= 0) { playRetryDone = false; playIndex(i); }
+    return;
+  }
   if (audio.paused) safePlay();
   else audio.pause();
 };
@@ -4750,8 +5054,24 @@ $("playBtn").onclick = () => {
 // 5 首列表会直接跳到倒数第二首 —— 与「下一首」的行为不一致且不符合直觉。
 $("prevBtn").onclick = manualPrev;
 $("nextBtn").onclick = manualNext;
-audio.onplay = () => { syncPlayBtn(); recordRecentPlay(); };
-audio.onpause = syncPlayBtn;
+audio.onplay = () => { playerState = "playing"; syncPlayBtn(); recordRecentPlay(); };
+audio.onpause = () => { playerState = "paused"; syncPlayBtn(); };
+// 缓冲中：网络慢时 audio 会先 waiting，用户看到的是「转圈」而不是明确文案
+audio.onwaiting = () => {
+  if (playerState === "playing" || playerState === "buffering") {
+    playerState = "buffering";
+    syncPlayBtn();
+  }
+};
+audio.onplaying = () => {
+  if (playerState === "buffering" || playerState === "loading") {
+    playerState = "playing";
+    syncPlayBtn();
+  }
+};
+audio.oncanplay = () => {
+  if (playerState === "buffering") { playerState = audio.paused ? "paused" : "playing"; syncPlayBtn(); }
+};
 // 播放结束自动下一首：currentIndex 为 -1 说明当前播放的歌已经不在列表里
 // （例如用户切了搜索结果，新列表不含这首歌）—— 此时不应自动跳到新列表第一首，
 // 否则用户只是搜了个别的词，歌就自己换了。
@@ -4811,7 +5131,7 @@ audio.onerror = () => {
       toast("多次播放失败，请从歌词面板手动选择其他音源", "error");
       $("trialPanel").style.display = "block";
       $("trialPanelSub").textContent = "自动换源已停止（多次失败），请手动点选候选音源：";
-      openLyric();
+      openLyricIfNotDismissed();
       return;
     }
     altFailTries++;
@@ -4930,12 +5250,34 @@ function syncVolumeIcon() {
   const v = audio.volume;
   const text = v === 0 ? "🔇" : v < 0.35 ? "🔉" : "🔊";
   if (icon.textContent !== text) icon.textContent = text;
-  const title = v === 0 ? "已静音，拖动滑块恢复" : `音量 ${Math.round(v * 100)}%`;
+  const title = v === 0 ? "已静音，点击恢复" : `音量 ${Math.round(v * 100)}%`;
   icon.title = title;
+  icon.setAttribute("aria-label", v === 0 ? "取消静音" : "静音");
   $("volume").title = title;
+  const val = $("volumeValue");
+  if (val) val.textContent = Math.round(v * 100) + "%";
 }
+/** 静音/取消静音：对齐桌面端 VolumeBtn 的点击行为（0 → 恢复上次音量 → 0） */
+let volumeBeforeMute = 0.8;
+function toggleMute() {
+  if (audio.volume > 0) {
+    volumeBeforeMute = audio.volume;
+    audio.volume = 0;
+  } else {
+    // 恢复用「静音前」的值，而不是固定 100%：用户上次听到的音量才是他想要的
+    audio.volume = volumeBeforeMute > 0 ? volumeBeforeMute : 0.8;
+  }
+  $("volume").value = audio.volume;
+  if (rememberVolume) saveJSON("mf_volume", audio.volume);
+  syncVolumeIcon();
+}
+$("volumeIcon").onclick = toggleMute;
+$("volumeIcon").addEventListener("mouseenter", () => { $("volumeBubble").style.display = "flex"; });
+$("volumeWrap").addEventListener("mouseleave", () => { $("volumeBubble").style.display = "none"; });
 $("volume").oninput = (e) => {
   audio.volume = parseFloat(e.target.value);
+  // 拖动滑块恢复音量时，静音前音量也要跟着更新，否则下次点图标会跳回旧值
+  if (audio.volume > 0) volumeBeforeMute = audio.volume;
   if (rememberVolume) saveJSON("mf_volume", audio.volume);
   syncVolumeIcon();
 };
@@ -5112,6 +5454,30 @@ const openMiniBtn = $("openMini");
 if (openMiniBtn) openMiniBtn.onclick = openMiniWindow;
 
 // ── 歌词 ───────────────────────────────────────────────
+/**
+ * 歌词空态：对齐桌面端 MusicDetail/Lyric 的「暂无歌词 + 搜索歌词」两个入口。
+ * Web 之前只有一行「暂无歌词」，用户不知道还能做什么 —— 桌面端直接给出「搜索歌词」按钮。
+ */
+function lyricEmptyState(reason) {
+  const song = currentSong;
+  const canSearch = !!song && !song._local;
+  const hints = {
+    nosong: "先选一首歌，再来查看歌词",
+    failed: "歌词接口请求失败，可能是音源暂时不可用",
+    empty: "这个音源没有提供这首歌的歌词",
+  };
+  const text = hints[reason] || hints.empty;
+  return `<div class="lyric-empty">
+    <div class="lyric-empty-title">${esc(text)}</div>
+    ${canSearch ? `<button class="lyric-empty-action" id="lyricSearchBtn">搜索歌词</button>` : ""}
+  </div>`;
+}
+function showLyricEmpty(reason) {
+  $("lyricContent").innerHTML = lyricEmptyState(reason);
+  const btn = $("lyricSearchBtn");
+  if (btn) btn.onclick = () => { if (currentSong) openLyricLink(currentSong); };
+}
+
 async function loadLyric(song, token) {
   $("lyricContent").innerHTML = `<div class="loading-state"><div class="spinner"></div><div>加载歌词...</div></div>`;
   // 关联歌词：主歌没有自己的歌词时，用来源歌去取。先查关联，命中就用来源歌请求；
@@ -5144,7 +5510,7 @@ async function loadLyric(song, token) {
     }
   } catch {
     if (token !== undefined && token !== playToken) return;
-    $("lyricContent").innerHTML = `<div class="loading">暂无歌词</div>`;
+    showLyricEmpty("failed");
     const note = $("lyricSourceNote");
     if (note) note.style.display = "none";
   }
@@ -5173,7 +5539,7 @@ function parseLyric(text) {
   }
   lrcLines.sort((a, b) => a.time - b.time);
   if (!lrcLines.length) {
-    $("lyricContent").innerHTML = `<div class="loading">暂无歌词</div>`;
+    showLyricEmpty("empty");
     broadcastDesktopLyric(true);
     return;
   }
@@ -5239,23 +5605,34 @@ function resumeLyricFollow() {
 })();
 // 歌词面板的开关统一走这两个函数，保证「面板状态」与「遮罩状态」永远同步。
 // 之前只切面板的 .open 类，遮罩（.lyric-scrim）无从得知面板开没开。
+//
+// 用户手动关闭后，自动换源/播放失败回调不应该再把面板顶开：
+// 用户明确表达过「我不想看这个面板」，异步回调再打开就是无视用户操作。
+// 这里用一个「用户手动关闭」的标记，异步路径只在自己没关过时才打开面板。
+let lyricPanelDismissedByUser = false;
 function openLyric() {
   closeQueue(); // 与队列面板互斥：两者都从右侧滑出，同时开会叠在一起
   $("lyricPanel").classList.add("open");
   const scrim = $("lyricScrim");
   if (scrim) scrim.classList.add("show");
 }
-function closeLyric() {
+function closeLyric(userInitiated = false) {
   $("lyricPanel").classList.remove("open");
   const scrim = $("lyricScrim");
   if (scrim) scrim.classList.remove("show");
+  if (userInitiated) lyricPanelDismissedByUser = true;
+}
+/** 异步路径用：用户已手动关过就不再自动弹面板 */
+function openLyricIfNotDismissed() {
+  if (lyricPanelDismissedByUser) return;
+  openLyric();
 }
 function toggleLyric() {
-  if ($("lyricPanel").classList.contains("open")) closeLyric();
-  else openLyric();
+  if ($("lyricPanel").classList.contains("open")) closeLyric(true);
+  else { lyricPanelDismissedByUser = false; openLyric(); }
 }
 $("lyricBtn").onclick = toggleLyric;
-$("lyricClose").onclick = closeLyric;
+$("lyricClose").onclick = () => closeLyric(true);
 
 /**
  * 应用歌词字号。
@@ -5364,6 +5741,7 @@ function restoreNav() {
   const knownViews = ["search", "favorites", "recent", "recommend", "latest", "toplists", "plugins", "settings", "shortcuts", "sheet", "starredSheet", "album", "artist", "download", "local", "theme"];
   if (!knownViews.includes(nav.view)) {
     switchView("search");
+    pushNavHistory("search");
     return;
   }
   navRestoring = true;
@@ -5381,6 +5759,7 @@ function restoreNav() {
           const on = b.dataset.type === searchType;
           b.classList.toggle("active", on);
           b.setAttribute("aria-selected", String(on));
+          b.tabIndex = on ? 0 : -1;
         });
       }
       if (nav.keyword) {
@@ -5415,6 +5794,7 @@ function restoreNav() {
       renderRecent();
     } else if (view === "download") {
       switchView("download", { restore: true, skipLoad: true });
+      if (sub?.type === "downloadTab" && DOWNLOAD_TABS.includes(sub.tab)) downloadTab = sub.tab;
       renderDownloads();
     } else if (view === "local") {
       switchView("local", { restore: true, skipLoad: true });
@@ -5444,6 +5824,8 @@ function restoreNav() {
     // 子页面加载函数是异步的，用宏任务延迟解除抑制，确保它们内部的 saveNav 被忽略
     done();
   }
+  // 恢复出来的视图作为历史栈起点：此时「后退」应不可用，「前进」也不可用
+  pushNavHistory(view);
   // 列表异步渲染后再滚回原位置：等 loading 态消失，最多重试约 4 秒
   // 优先用按视图记录的位置（旧数据只有单一 scrollY）
   const targetY = (nav.scrollByView && nav.scrollByView[nav.view] != null)

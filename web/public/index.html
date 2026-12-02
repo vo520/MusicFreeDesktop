@@ -62,6 +62,11 @@
   <main class="main">
     <header class="topbar">
       <button class="menu-btn" id="menuBtn" title="菜单">☰</button>
+      <!-- 前进/后退：对齐桌面端 Header 的 Navigator -->
+      <div class="nav-navigator" id="navNavigator">
+        <button class="navigator-btn" id="navBackBtn" title="后退" aria-label="后退" disabled>‹</button>
+        <button class="navigator-btn" id="navForwardBtn" title="前进" aria-label="前进" disabled>›</button>
+      </div>
       <div id="viewTitle" class="view-title">搜索音乐</div>
       <div id="searchBox" class="search-box">
         <div class="search-input-wrap">
@@ -77,10 +82,10 @@
 
     <!-- 搜索分类：对齐桌面端 SearchResult 的 歌曲/专辑/歌手/歌单 四类 -->
     <div class="search-tabs" id="searchTabs" style="display:none" role="tablist" aria-label="搜索结果分类">
-      <button class="search-tab active" data-type="music" role="tab" aria-selected="true">歌曲</button>
-      <button class="search-tab" data-type="album" role="tab" aria-selected="false">专辑</button>
-      <button class="search-tab" data-type="artist" role="tab" aria-selected="false">歌手</button>
-      <button class="search-tab" data-type="sheet" role="tab" aria-selected="false">歌单</button>
+      <button class="search-tab active" data-type="music" role="tab" aria-selected="true" tabindex="0">歌曲</button>
+      <button class="search-tab" data-type="album" role="tab" aria-selected="false" tabindex="-1">专辑</button>
+      <button class="search-tab" data-type="artist" role="tab" aria-selected="false" tabindex="-1">歌手</button>
+      <button class="search-tab" data-type="sheet" role="tab" aria-selected="false" tabindex="-1">歌单</button>
     </div>
 
     <!-- 搜索/加载结果由 JS 整块替换，读屏用户需要一句明确播报才知道发生了什么 -->
@@ -126,12 +131,13 @@
         <option value="high">高音质</option>
         <option value="super">无损</option>
       </select>
-      <div class="speed-wrap">
-        <button id="speedBtn" class="icon-text-btn" title="播放速度" aria-label="播放速度">1.00x</button>
+      <div class="speed-wrap" id="speedWrap">
+        <button id="speedBtn" class="icon-text-btn" title="播放速度（点击切换下一档）" aria-label="播放速度">1.00x</button>
         <div class="speed-bubble" id="speedBubble" style="display:none">
           <input id="speedRange" type="range" min="0.25" max="2" step="0.05" value="1" aria-label="播放速度">
           <span id="speedValue">1.00x</span>
           <button id="speedReset" class="mini-btn" title="恢复常速">重置</button>
+          <div class="speed-presets" id="speedPresets" role="group" aria-label="常用倍速"></div>
         </div>
       </div>
       <button id="repeatBtn" class="icon-text-btn" title="列表循环" aria-label="播放模式"><span id="repeatIcon">🔁</span></button>
@@ -140,9 +146,12 @@
       <button id="lyricBtn" class="text-btn" title="歌词">
         <span class="btn-icon" aria-hidden="true">词</span><span class="btn-label">歌词</span>
       </button>
-      <div class="volume-wrap">
-        <span class="volume-icon" id="volumeIcon" title="音量">🔊</span>
+      <div class="volume-wrap" id="volumeWrap">
+        <button class="volume-icon" id="volumeIcon" title="音量" aria-label="静音">🔊</button>
         <input id="volume" class="volume" type="range" min="0" max="1" step="0.01" value="0.8" title="音量" aria-label="音量">
+        <div class="volume-bubble" id="volumeBubble" style="display:none">
+          <span id="volumeValue">80%</span>
+        </div>
       </div>
     </div>
   </div>
