@@ -2057,8 +2057,9 @@ function sortSongRows(list, column) {
     }
   });
   const st = list._sortState || (list._sortState = { col: "", dir: 0 });
-  // 三态：首次升序 → 再点降序 → 再点恢复原始顺序（与桌面端 getToggleSortingHandler 一致）
-  if (st.col === column) st.dir = st.dir === 1 ? -1 : 0;
+  // 三态循环：升序 → 降序 → 原序 → 升序（原序后再点必须能重新升序，否则永久卡在原序）
+  // 与桌面端 getToggleSortingHandler 一致。
+  if (st.col === column) st.dir = st.dir === 1 ? -1 : st.dir === -1 ? 0 : 1;
   else { st.col = column; st.dir = 1; }
   if (st.dir === 0) {
     rows.sort((a, b) => (a._origIndex || 0) - (b._origIndex || 0));
@@ -2074,7 +2075,10 @@ function sortSongRows(list, column) {
     });
   }
   rows.forEach((r) => list.appendChild(r)); // DOM 重排，保留行上挂的歌曲引用与监听器
-  list.querySelectorAll(".th").forEach((th) => {
+  // 表头是 list 的前兄弟节点（injectTableHead 用 insertBefore 插在 list 外），
+  // 不在 list.querySelectorAll(".th") 范围内 —— 必须从 _tableHead 取，否则排序生效但箭头/高亮永不更新。
+  const ths = list._tableHead ? list._tableHead.querySelectorAll(".th") : [];
+  ths.forEach((th) => {
     const s = th.dataset.sort === st.col ? st.dir : 0;
     th.dataset.state = s === 1 ? "asc" : s === -1 ? "desc" : "none";
     const icon = th.querySelector("i");
