@@ -171,6 +171,11 @@ body {
 .error-state { text-align: center; padding: 80px 20px; color: var(--muted); }
 .retry-btn { margin-top: 16px; background: var(--primary); color: #1a1a1f; border: none; border-radius: 8px; padding: 8px 20px; cursor: pointer; font-size: 13px; }
 .retry-btn:hover { background: #e85d2a; }
+/* 搜索分页：服务端已支持 page 与 isEnd，前端提供「加载更多」入口 */
+.load-more-wrap { display: flex; justify-content: center; padding: 18px 0 8px; }
+.load-more-btn { background: var(--panel); color: var(--primary); border: 1px solid var(--border); border-radius: 8px; padding: 9px 22px; cursor: pointer; font-size: 13px; }
+.load-more-btn:hover:not(:disabled) { background: var(--primary-soft); }
+.load-more-btn:disabled { opacity: .6; cursor: default; }
 .menu-btn { display: none; background: transparent; border: none; font-size: 20px; cursor: pointer; color: var(--text); }
 
 /* 搜索框与历史 */

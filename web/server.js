@@ -49,8 +49,6 @@ function loadModule(name) {
 const express = loadModule("express");
 const axiosModule = loadModule("axios");
 const axios = axiosModule.default || axiosModule;
-// 插件会共享并可能修改 axios 实例；代理使用独立实例隔离
-const proxyHttp = axios.create();
 const cheerio = loadModule("cheerio");
 const CryptoJS = loadModule("crypto-js");
 const dayjs = loadModule("dayjs");
@@ -331,8 +329,26 @@ app.use((req, res, next) => {
 // 后台自请求静默刷新，下次请求即新数据（stale-while-revalidate）。
 // fresh（前端带 _t）时强制穿透并刷新缓存，供用户显式「重试」使用。
 const listCache = new Map();       // key -> { data, ts }
-const listRefreshing = new Set();  // 正在后台刷新的 key
+const listRefreshing = new Map();  // key -> 本次刷新 token（对象）；热重载清标记后旧请求不能误删新标记
 const listFailCooldown = new Map(); // key -> 冷却截止时间；上游持续失败时暂停派生后台刷新，防放大风暴
+// 插件热重载时递增。飞行中的请求若用的是旧插件，完成后不得把结果写进新缓存 ——
+// 否则清完缓存又被旧结果填回去，用户要吃 30 分钟旧插件行为。
+let cacheGeneration = 0;
+// 后台自请求的全局并发上限。
+//
+// 没有闸门时的自我放大：每个过期的缓存 key 都会派生一个后台自请求，
+// 而每个自请求又要打一次音源上游。listCache 上限 800 —— 也就是说
+// 一次「不同关键词的批量搜索」就能派生 800 个并发上游请求。
+// 这是用户请求放大成上游 DDoS 的典型形态（公网上极易被随机关键词触发）。
+//
+// 超出上限时直接跳过本次刷新：数据稍后自然过期，用户再次访问时会命中
+// 「过期但有旧值」的分支返回旧数据 —— 用一点点数据新鲜度换上游健康。
+const MAX_BG_REFRESH = 4;
+let bgRefreshActive = 0;
+// 插件返回值的元素级防御：外层是数组不代表元素是对象。
+// 一个 [null] 会让 .map(item => item.id) 抛错，把同批所有正常结果一起毁掉
+// （搜索里是整个音源被标记不可用，推荐歌单里是整个请求 502）。
+const safeItems = (arr) => (Array.isArray(arr) ? arr : []).filter((x) => x && typeof x === "object");
 const LIST_TTL = {
   "/api/plugins": 30 * 60 * 1000,
   "/api/search": 10 * 60 * 1000,
@@ -356,13 +372,15 @@ function cachedList(ttl) {
     const now = Date.now();
 
     // 拦截 res.json，把成功结果写入缓存（错误结果不缓存）
+    // 捕获发起时的代次：若请求飞行期间插件热重载，旧插件的结果不能再写回缓存
+    const cacheGen = cacheGeneration;
     const origJson = res.json.bind(res);
     let returningCache = false;
     res.json = (data) => {
       // 全源失败的结果（_allFailed）不写缓存：短暂网络故障不该被放大成 10 分钟"无结果"
       // 写入前先验证可序列化：插件返回的数据若含循环引用，JSON.stringify 会抛，
       // 而这个拦截器在 res.json 的调用栈上，抛错会让响应变成 HTML 500 错误页。
-      if (!returningCache && data && !data.error && !data._allFailed) {
+      if (!returningCache && data && !data.error && !data._allFailed && cacheGeneration === cacheGen) {
         try {
           JSON.stringify(data);
           // 用 cacheSet 逐出最旧的一条，而不是直接 listCache.set：
@@ -384,7 +402,25 @@ function cachedList(ttl) {
       // 缓存过期：先返回旧数据，后台自请求刷新（带 _t 穿透，结果由上面的拦截写回）
       // 上游持续失败时进入 10s 冷却，避免每个用户请求都派生一次自请求、把短暂故障放大成风暴
       if (now >= (listFailCooldown.get(key) || 0) && !listRefreshing.has(key)) {
-        listRefreshing.add(key);
+        // 并发闸门：已在刷新的后台请求太多就跳过本次刷新。
+        // 跳过后 listRefreshing 不加这个 key，下次用户请求会再尝试（数据会自然过期）。
+        if (bgRefreshActive >= MAX_BG_REFRESH) {
+          return res.json(hit.data);
+        }
+        const bgToken = {};
+        listRefreshing.set(key, bgToken);
+        bgRefreshActive++;
+        // 三种结束路径（正常 end / 20s 超时 destroy / error）都必须释放计数，
+        // 且只能释放一次 —— end 与 timeout 可能竞态同时触发。
+        let settled = false;
+        const finishBg = () => {
+          if (settled) return;
+          settled = true;
+          bgRefreshActive = Math.max(0, bgRefreshActive - 1);
+          // 只在标记仍属于本次请求时删除：插件热重载会 clear 掉标记，
+          // 之后同一 key 可能派生新的刷新；旧的 finish 不能把新标记删掉。
+          if (listRefreshing.get(key) === bgToken) listRefreshing.delete(key);
+        };
         const sep = req.originalUrl.includes("?") ? "&" : "?";
         const bg = http.get(
           `http://127.0.0.1:${PORT}${req.originalUrl}${sep}_t=bg${now}`,
@@ -408,12 +444,12 @@ function cachedList(ttl) {
               }
             }
             r.resume();
-            r.on("end", () => listRefreshing.delete(key));
+            r.on("end", finishBg);
           },
         );
         // 自请求若挂起（如音源无响应），必须超时释放刷新标记，否则缓存永久陈旧
-        bg.setTimeout(20000, () => { bg.destroy(); listRefreshing.delete(key); });
-        bg.on("error", () => listRefreshing.delete(key));
+        bg.setTimeout(20000, () => { bg.destroy(); finishBg(); });
+        bg.on("error", finishBg);
       }
       returningCache = true;
       return res.json(hit.data);
@@ -427,6 +463,7 @@ function cachedList(ttl) {
 // 插件变更时清空所有派生缓存，避免旧插件行为被缓存最长 30 分钟。
 // 用函数声明提升，fs.watch 回调在模块初始化完成后才可能触发，届时各 Map 均已定义。
 function clearApiCaches() {
+  cacheGeneration++;
   [listCache, altCache, sheetCache, topListProbe, listFailCooldown].forEach((m) => { try { m.clear(); } catch { /* ignore */ } });
   // 插件热重载时，正在飞行的旧后台刷新若写回缓存会覆盖新插件的数据；一并清掉刷新标记
   listRefreshing.clear();
@@ -534,7 +571,7 @@ app.get("/api/search", cachedList(LIST_TTL["/api/search"]), async (req, res) => 
       try {
         // 单源搜索 8s 超时：正常源 2s 内返回，失效源不必让用户等满 15s
         const r = await withTimeout(p.instance.search(keyword, normalizePage(page), type), 8000);
-        const data = Array.isArray(r?.data) ? r.data : [];
+        const data = safeItems(r?.data);
         // 归一化为播放器需要的字段
         return {
           platform: p.name,
@@ -810,6 +847,7 @@ app.post("/api/url-alt", async (req, res) => {
   const { title, artist, platform, quality = "standard" } = req.body;
   if (!title) return res.json({ data: [] });
   const key = `${title}::${artist || ""}::${platform || ""}::${quality}`;
+  const altGen = cacheGeneration;
   const cached = altCache.get(key);
   if (cached && Date.now() - cached.ts < 5 * 60 * 1000) return res.json({ data: cached.data });
 
@@ -820,7 +858,7 @@ app.post("/api/url-alt", async (req, res) => {
     targets.map(async (p) => {
       try {
         const r = await withTimeout(p.instance.search(`${title} ${artist || ""}`.trim(), 1, "music"), 12000);
-        const songs = Array.isArray(r?.data) ? r.data : [];
+        const songs = safeItems(r?.data);
         return songs
           .map((s) => ({ platform: p.name, song: s, score: titleScore(s, title, artist) }))
           .filter((x) => x.score >= 70)
@@ -869,7 +907,7 @@ app.post("/api/url-alt", async (req, res) => {
     }),
   );
   const data = checked.filter(Boolean).slice(0, 6);
-  cacheSet(altCache, key, { data, ts: Date.now() });
+  if (cacheGeneration === altGen) cacheSet(altCache, key, { data, ts: Date.now() });
   res.json({ data });
 });
 
@@ -941,7 +979,7 @@ app.get("/api/recommend-tags", cachedList(LIST_TTL["/api/recommend-tags"]), asyn
           .map((g) => ({
             title: g.title || g.name || "推荐",
             platform: p.name,
-            data: (Array.isArray(g.data) ? g.data : []).map((t) => ({
+            data: safeItems(g.data).map((t) => ({
               id: t.id,
               title: t.title || t.name || String(t.id),
               platform: p.name,
@@ -973,20 +1011,22 @@ app.get("/api/recommend-sheets", cachedList(LIST_TTL["/api/recommend-sheets"]), 
     return res.json({ data: [] });
   }
   try {
+    const sheetGen = cacheGeneration;
     const r = await withTimeout(ownerPlugin.instance.getRecommendSheetsByTag({ ...tagItem, platform: ownerPlatform }, normalizePage(page)));
-    const data = Array.isArray(r)
+    const rawData = Array.isArray(r)
       ? r
       : Array.isArray(r?.data)
         ? r.data
         : Array.isArray(r?.musicSheets)
           ? r.musicSheets
           : [];
+    const data = safeItems(rawData);
     res.json({
       isEnd: r?.isEnd ?? true,
       data: data.map((item) => {
         // 缓存完整对象，供 /api/sheet 取回（含 musicList 等插件特有字段）
         // 缓存键必须用 ownerPlatform：写入时与 /api/sheet 取回时的平台要一致，否则永远未命中
-        if (item.id !== undefined) cacheSet(sheetCache, sheetKey(ownerPlatform, item.id), item);
+        if (cacheGeneration === sheetGen && item.id !== undefined) cacheSet(sheetCache, sheetKey(ownerPlatform, item.id), item);
         const embedded = Array.isArray(item.musicList)
           ? item.musicList
           : Array.isArray(item.data)
@@ -1018,7 +1058,7 @@ app.get("/api/toplists", cachedList(LIST_TTL["/api/toplists"]), async (req, res)
     const data = await withTimeout(plugin.instance.getTopLists());
     // 裁剪字段：与 /api/search 等接口保持一致，不把插件原始对象整体透传给前端。
     // 各插件返回结构不一（musicSheets / data / list），统一拍平并只保留榜单必要字段。
-    const groups = Array.isArray(data) ? data : [];
+    const groups = safeItems(data);
     res.json({
       data: groups.map((g) => {
         const sheets = Array.isArray(g?.musicSheets)
@@ -1057,13 +1097,8 @@ app.get("/api/toplist", cachedList(LIST_TTL["/api/toplist"]), async (req, res) =
     if (!listItem) return res.json({ data: [] });
     const r = await withTimeout(plugin.instance.getTopListDetail(listItem, normalizePage(page)));
     // 不同插件返回字段不一：musicList / data / list
-    const data = Array.isArray(r?.musicList)
-      ? r.musicList
-      : Array.isArray(r?.data)
-        ? r.data
-        : Array.isArray(r?.list)
-          ? r.list
-          : [];
+    // extractSongs 已统一处理 musicList/data/list 三种字段；safeItems 再挡住 null 元素
+    const data = safeItems(extractSongs(r));
     res.json({
       data: data.map((item) => ({
         id: item.id,
@@ -1083,13 +1118,15 @@ app.get("/api/toplist", cachedList(LIST_TTL["/api/toplist"]), async (req, res) =
 
 /** 榜单详情字段解析（各插件 musicList/data/list 不一） */
 function extractSongs(r) {
-  return Array.isArray(r?.musicList)
-    ? r.musicList
-    : Array.isArray(r?.data)
-      ? r.data
-      : Array.isArray(r?.list)
-        ? r.list
-        : [];
+  return safeItems(
+    Array.isArray(r?.musicList)
+      ? r.musicList
+      : Array.isArray(r?.data)
+        ? r.data
+        : Array.isArray(r?.list)
+          ? r.list
+          : [],
+  );
 }
 
 /** 榜单可用性探测缓存（5 分钟），避免前端点到失效榜单 */
@@ -1133,17 +1170,18 @@ function probeTopList(platform, sheet) {
     return Promise.resolve({ available: false, songCount: 0, ts: Date.now() });
   }
 
+  const probeGen = cacheGeneration;
   const task = runProbeSlot(() =>
     withTimeout(plugin.instance.getTopListDetail(sheet, 1), 8000)
       .then((r) => {
         const songs = extractSongs(r);
         const val = { available: songs.length > 0, songCount: songs.length, ts: Date.now() };
-        cacheSet(topListProbe, key, val);
+        if (cacheGeneration === probeGen) cacheSet(topListProbe, key, val);
         return val;
       })
       .catch(() => {
         const val = { available: false, songCount: 0, ts: Date.now() };
-        cacheSet(topListProbe, key, val);
+        if (cacheGeneration === probeGen) cacheSet(topListProbe, key, val);
         return val;
       }),
   );
@@ -1162,7 +1200,7 @@ app.get("/api/all-toplists", cachedList(LIST_TTL["/api/all-toplists"]), async (r
       .map(async (p) => {
         try {
           const raw = await withTimeout(p.instance.getTopLists());
-          const rawGroups = Array.isArray(raw) ? raw : [];
+          const rawGroups = safeItems(raw);
           // 并发探测全部榜单可用性，避免串行累积超时
           const groups = await Promise.all(
             rawGroups.map(async (g) => {
@@ -1229,13 +1267,8 @@ app.get("/api/sheet", cachedList(LIST_TTL["/api/sheet"]), async (req, res) => {
     const r = await withTimeout(
       plugin.instance.getMusicSheetInfo(item, normalizePage(page)),
     );
-    const data = Array.isArray(r?.musicList)
-      ? r.musicList
-      : Array.isArray(r?.data)
-        ? r.data
-        : Array.isArray(r?.list)
-          ? r.list
-          : [];
+    // extractSongs 已统一处理 musicList/data/list 三种字段；safeItems 再挡住 null 元素
+    const data = safeItems(extractSongs(r));
     res.json({
       data: data.map((item) => ({
         id: item.id,
@@ -1271,18 +1304,16 @@ app.get("/api/latest", cachedList(LIST_TTL["/api/latest"]), async (req, res) => 
       .map(async (p) => {
         try {
           const groups = await withTimeout(p.instance.getTopLists());
-          const flat = (Array.isArray(groups) ? groups : []).flatMap((g) =>
-            Array.isArray(g?.musicSheets) ? g.musicSheets : Array.isArray(g?.data) ? g.data : [],
+          const flat = safeItems(groups).flatMap((g) =>
+            safeItems(g?.musicSheets).length ? g.musicSheets : safeItems(g?.data),
           );
           // 挑选"新歌/最新/新曲/飙升/趋势"类榜单
           const target = flat.find((t) => /新歌|最新|新曲|飙升|趋势/.test(t.title || t.name || ""));
           if (!target) return null;
           const r = await withTimeout(p.instance.getTopListDetail(target, 1));
-          const songs = Array.isArray(r?.musicList)
-            ? r.musicList
-            : Array.isArray(r?.data)
-              ? r.data
-              : [];
+          const songs = safeItems(r?.musicList).length
+            ? safeItems(r?.musicList)
+            : safeItems(r?.data);
           if (!songs.length) return null;
           return {
             platform: p.name,

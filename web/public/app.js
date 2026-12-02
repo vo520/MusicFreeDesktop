@@ -1313,6 +1313,9 @@ $("toplistSource").onchange = () => { if (currentView === "toplists") loadToplis
 $("menuBtn").onclick = () => toggleSidebar();
 
 // ── 搜索 ───────────────────────────────────────────────
+// 搜索分页状态：首次搜索与「加载更多」共用，切到别的视图后自然失效
+let searchMoreState = null;
+
 async function doSearch(fresh = false) {
   const kw = $("searchInput").value.trim();
   if (!kw) return toast("请输入关键词");
@@ -1363,33 +1366,75 @@ async function doSearch(fresh = false) {
       saveJSON("mf_source_choice", [...enabledSources]);
     }
     renderSources();
-    if (!groups.length) return emptyResult("😔", "没有找到结果", "试试其他关键词，或检查左侧音源筛选");
-    let idx = 0;
-    const failCount = groups.filter((g) => g.error && !g.data.length).length;
-    // 分组可折叠：一次搜索可能返回十几个音源 × 几十首，页面会长到要滚动好几屏。
-    // 让用户能只展开关心的音源，而不是被迫一路滚到底。
-    // 折叠状态按音源名记忆（localStorage），下次搜同一个词还保持原样。
-    const collapsed = new Set(loadJSON("mf_collapsed_groups", []));
-    $("content").innerHTML = `<div class="info-bar">搜索「<b>${esc(kw)}</b>」· ${groups.reduce((n, g) => n + g.data.length, 0)} 首结果${failCount ? ` · <span class="muted-note">${failCount} 个音源暂不可用</span>` : ""}</div>` +
-      groups.map((g) => {
-        if (g.error && !g.data.length) return `<div class="source-group source-group-failed"><div class="source-group-header"><span>${esc(g.platform)} <span class="source-state-badge">暂不可用</span></span><span class="source-error">${esc(g.error)}</span></div></div>`;
-        const isCollapsed = collapsed.has(g.platform);
-        // 折叠头做成按钮：可聚焦、可回车触发，键盘用户也能展开/收起
-        return `<div class="source-group${isCollapsed ? " collapsed" : ""}" data-group="${esc(g.platform)}">
-          <button class="source-group-header group-toggle" aria-expanded="${!isCollapsed}" aria-controls="grp-${esc(g.platform)}">
-            <span class="group-caret" aria-hidden="true">${isCollapsed ? "▸" : "▾"}</span>
-            <span>${esc(g.platform)}</span><span class="source-badge">${g.data.length} 首</span>
-          </button>
-          <div class="song-list" id="grp-${esc(g.platform)}"${isCollapsed ? " hidden" : ""}>${g.data.map((s) => songRow(s, idx++)).join("")}</div>
-        </div>`;
-      }).join("");
-    setCurrentList(groups.flatMap((g) => g.data || []));
-    bindSongRows();
-    bindGroupToggles();
+    if (!groups.length) { searchMoreState = null; return emptyResult("😔", "没有找到结果", "试试其他关键词，或检查左侧音源筛选"); }
+    searchMoreState = { kw, page: 1, groups, sources };
+    renderSearchResult(searchMoreState);
   } catch (e) {
     if (seq !== searchSeq) return;
     announce("搜索失败：" + e.message);
     $("content").innerHTML = `<div class="error-state"><div>搜索失败</div><div class="empty-hint">${esc(e.message)}</div><button class="retry-btn" onclick="doSearch(true)">重试</button></div>`;
+  }
+}
+
+/**
+ * 渲染搜索结果分组（首次搜索与「加载更多」共用）。
+ * 服务端已经返回 isEnd 并支持 page 参数，但前端以前硬编码 page=1 且忽略 isEnd，
+ * 用户想听第一页之后的歌完全没有入口。
+ */
+function renderSearchResult(st) {
+  const { kw, groups } = st;
+  let idx = 0;
+  const failCount = groups.filter((g) => g.error && !g.data.length).length;
+  // 分组可折叠：一次搜索可能返回十几个音源 × 几十首，页面会长到要滚动好几屏。
+  // 让用户能只展开关心的音源，而不是被迫一路滚到底。
+  // 折叠状态按音源名记忆（localStorage），下次搜同一个词还保持原样。
+  const collapsed = new Set(loadJSON("mf_collapsed_groups", []));
+  const hasMore = groups.some((g) => g.isEnd === false);
+  $("content").innerHTML = `<div class="info-bar">搜索「<b>${esc(kw)}</b>」· ${groups.reduce((n, g) => n + g.data.length, 0)} 首结果${failCount ? ` · <span class="muted-note">${failCount} 个音源暂不可用</span>` : ""}</div>` +
+    groups.map((g) => {
+      if (g.error && !g.data.length) return `<div class="source-group source-group-failed"><div class="source-group-header"><span>${esc(g.platform)} <span class="source-state-badge">暂不可用</span></span><span class="source-error">${esc(g.error)}</span></div></div>`;
+      const isCollapsed = collapsed.has(g.platform);
+      // 折叠头做成按钮：可聚焦、可回车触发，键盘用户也能展开/收起
+      return `<div class="source-group${isCollapsed ? " collapsed" : ""}" data-group="${esc(g.platform)}">
+        <button class="source-group-header group-toggle" aria-expanded="${!isCollapsed}" aria-controls="grp-${esc(g.platform)}">
+          <span class="group-caret" aria-hidden="true">${isCollapsed ? "▸" : "▾"}</span>
+          <span>${esc(g.platform)}</span><span class="source-badge">${g.data.length} 首</span>
+        </button>
+        <div class="song-list" id="grp-${esc(g.platform)}"${isCollapsed ? " hidden" : ""}>${g.data.map((s) => songRow(s, idx++)).join("")}</div>
+      </div>`;
+    }).join("") +
+    (hasMore ? `<div class="load-more-wrap"><button class="load-more-btn" onclick="loadMoreSearch()">加载更多 · 第 ${st.page + 1} 页</button></div>` : "");
+  setCurrentList(groups.flatMap((g) => g.data || []));
+  bindSongRows();
+  bindGroupToggles();
+}
+
+/** 追加下一页：按 platform 合并到已有分组，不能丢掉第一页结果 */
+async function loadMoreSearch() {
+  const st = searchMoreState;
+  if (!st || st.loading) return;
+  st.loading = true;
+  const next = st.page + 1;
+  const btn = document.querySelector(".load-more-btn");
+  if (btn) { btn.disabled = true; btn.textContent = "加载中..."; }
+  try {
+    const r = await api(`/api/search?keyword=${encodeURIComponent(st.kw)}&page=${next}&platform=${st.sources}`, undefined, { fresh: true });
+    (r.data || []).forEach((g) => {
+      const old = st.groups.find((x) => x.platform === g.platform);
+      if (!old) { st.groups.push(g); return; }
+      // 去重：部分插件不同页会重复返回同一首歌
+      const seen = new Set(old.data.map(favKey));
+      old.data.push(...(g.data || []).filter((s) => !seen.has(favKey(s))));
+      if (g.isEnd !== undefined) old.isEnd = g.isEnd;
+    });
+    st.page = next;
+    renderSearchResult(st);
+    toast(`已加载第 ${next} 页`);
+  } catch (e) {
+    toast("加载更多失败：" + e.message, "error");
+    if (btn) { btn.disabled = false; btn.textContent = `加载更多 · 第 ${next} 页`; }
+  } finally {
+    st.loading = false;
   }
 }
 $("searchBtn").onclick = () => doSearch(); // 不能直接绑定：事件对象会被当成 fresh 参数，导致每次都绕过缓存
@@ -1657,6 +1702,23 @@ window.addEventListener("storage", (e) => {
       break;
   }
 });
+
+// ── 未捕获错误兜底 ───────────────────────────────────────
+// 之前某个 async 函数漏了 catch，用户只会看到"点了没反应"，控制台之外没有任何线索。
+// 这里给出本地提示 + 控制台诊断信息；不上传任何错误内容（隐私边界：用户数据不出本机）。
+let lastErrorToastAt = 0;
+function reportUnexpected(kind, err) {
+  // AbortError 是"我让你停的"（切歌/取消请求），不是失败 —— 不能弹假告警
+  if (err && (err.name === "AbortError" || /AbortError/.test(String(err)))) return;
+  console.error("[" + kind + "]", err);
+  // 多源并发失败时会同时 reject 几十次：防抖，只弹一次，避免刷屏
+  const now = Date.now();
+  if (now - lastErrorToastAt < 1500) return;
+  lastErrorToastAt = now;
+  try { toast("操作失败，请重试或刷新页面", "error"); } catch { /* 兜底自身不能再抛错 */ }
+}
+window.addEventListener("error", (e) => reportUnexpected("未捕获错误", e.error || e.message));
+window.addEventListener("unhandledrejection", (e) => reportUnexpected("未处理的 Promise 错误", e.reason));
 
 // ── 设置页 ──────────────────────────────────────────────
 function renderSettings() {
