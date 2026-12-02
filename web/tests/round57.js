@@ -14,6 +14,7 @@ const URL = process.env.MF_URL || 'http://127.0.0.1:8080/';
       localStorage.setItem('mf_theme', JSON.stringify('light'));
       localStorage.setItem('mf_list_view', JSON.stringify('card'));
       localStorage.removeItem('mf_hidden_cols');
+      localStorage.removeItem('mf_collapsed_groups');
       localStorage.setItem('mf_nav_state', JSON.stringify({view:'search'}));
     })()`);
     await cdp.navigate(URL);

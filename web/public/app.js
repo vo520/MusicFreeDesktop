@@ -2,7 +2,8 @@ const $ = (id) => document.getElementById(id);
 const audio = $("audio");
 let plugins = [];
 let enabledSources = new Set();
-let sourceStatus = loadJSON("mf_source_status", {}); // 音源实测状态：ok / fail / empty
+let sourceStatus = loadObjJSON("mf_source_status"); // 音源实测状态：ok / fail / empty
+loadFailsJSON(); // 启动即校验一次：坏计数表必须为后续写入让路
 // 推荐音源种子：自动模式冷启动（无实测状态）时按此顺序优先选取。
 // 搜索后 sourceStatus 会按真实结果更新，自动模式据此动态切换（失效源剔除、可用源纳入）。
 const PREFERRED_SOURCES = ["Z·网易云", "Z·哔哩哔哩", "好听轻音乐", "猫耳FM"];
@@ -92,8 +93,8 @@ const ALT_MAX_TRIES = 3;
 let searchSeq = 0;          // 搜索请求序号：旧响应不得覆盖新关键词结果
 let listSeq = 0;            // 列表加载序号：快切视图后旧响应不得覆盖新页面
 let altSearchSeq = 0;       // 换源搜索序号：同 token 下试听后台搜索与失败兜底搜索会并发，旧结果不得覆盖新结果
-let searchHistory = loadJSON("mf_history", []);
-let favorites = loadJSON("mf_favorites", []);
+let searchHistory = loadArrJSON("mf_history");
+let favorites = loadArrJSON("mf_favorites");
 /**
  * 收藏/去重的键。
  *
@@ -131,7 +132,7 @@ function sameSong(a, b) {
 // 最近播放：与"搜索历史"是两回事 —— 搜索历史记的是搜过什么，最近播放记的是放过什么。
 // 播放器缺这一块时用户只能靠记忆回忆"上次那首叫什么"，换设备更是完全找不回。
 const RECENT_MAX = 100;   // 上限 100 条：够回溯，又不至于把 localStorage 撑爆
-let recentPlays = loadJSON("mf_recent_plays", []);
+let recentPlays = loadArrJSON("mf_recent_plays");
 
 /** 统一切换当前歌曲列表：playlist 必须与界面展示的 __songs 同步，否则"下一首"会播放上一个视图的歌 */
 function setCurrentList(songs) {
@@ -356,6 +357,37 @@ function loadJSON(key, fallback) {
     const raw = localStorage.getItem(key);
     return raw === null ? fallback : JSON.parse(raw);
   } catch { return fallback; }
+}
+/** 读对象型持久化状态：数组/字符串/数字一律当作不存在。
+ *  坏形状若混进计数表，`(fails[p] || 0) + 1` 会拼出 "abc1"，
+ *  Math.min 得到 NaN，失败计数从此永不生效且再也自愈不了。 */
+function loadObjJSON(key) {
+  const v = loadJSON(key, {});
+  if (v && typeof v === "object" && !Array.isArray(v)) return v;
+  // 自愈：坏形状直接删掉，避免每次读取重复判断，也避免备份把坏值带到别的设备
+  try { localStorage.removeItem(key); } catch { /* 隐私模式忽略 */ }
+  return {};
+}
+/** 数组型状态（收藏/历史/歌单/下载/折叠组/缓存索引）同理：坏形状会让
+ *  .map / .filter / new Set 直接抛错，整页脚本中断。 */
+function loadArrJSON(key) {
+  const v = loadJSON(key, []);
+  if (Array.isArray(v)) return v;
+  try { localStorage.removeItem(key); } catch { /* 隐私模式忽略 */ }
+  return [];
+}
+/** 失败计数表：外层是对象还不够，每个值必须是非负有限数。
+ *  {"猫耳FM":"abc"} 会让 (fails[p] || 0) + 1 拼成 "abc1"，Math.min 得到 NaN。 */
+function loadFailsJSON() {
+  const raw = loadObjJSON("mf_source_fails");
+  const out = {};
+  let dirty = false;
+  for (const [k, v] of Object.entries(raw)) {
+    if (Number.isFinite(v) && v >= 0) out[k] = v;
+    else dirty = true;
+  }
+  if (dirty) saveJSON("mf_source_fails", out);
+  return out;
 }
 /**
  * 写入 localStorage。
@@ -957,7 +989,7 @@ function cacheRead(url, options) {
 function dropCacheEntry(key) {
   try {
     localStorage.removeItem(key);
-    const idx = loadJSON(CACHE_INDEX_KEY, []);
+    const idx = loadArrJSON(CACHE_INDEX_KEY);
     if (idx.includes(key)) {
       saveJSON(CACHE_INDEX_KEY, idx.filter((k) => k !== key));
     }
@@ -972,7 +1004,7 @@ function cacheWrite(url, options, data) {
   const key = CACHE_PREFIX + cacheKey(url, options);
   try {
     localStorage.setItem(key, JSON.stringify({ t: Date.now(), d: data }));
-    const idx = loadJSON(CACHE_INDEX_KEY, []).filter((k) => k !== key);
+    const idx = loadArrJSON(CACHE_INDEX_KEY).filter((k) => k !== key);
     idx.push(key);
     // 逐出策略：优先删「已经过期」的条目，再删最旧的。
     // 只按 FIFO 删会留下大量过期条目占着 localStorage 配额 ——
@@ -987,7 +1019,7 @@ function cacheWrite(url, options, data) {
   } catch (e) {
     // localStorage 满：丢弃最旧的一半，保证后续缓存可用
     try {
-      const idx = loadJSON(CACHE_INDEX_KEY, []);
+      const idx = loadArrJSON(CACHE_INDEX_KEY);
       idx.slice(0, Math.ceil(idx.length / 2)).forEach((k) => localStorage.removeItem(k));
       saveJSON(CACHE_INDEX_KEY, idx.slice(Math.ceil(idx.length / 2)));
     } catch { /* 隐私模式忽略 */ }
@@ -1011,7 +1043,7 @@ function isCacheExpired(key) {
 }
 function clearApiCache() {
   try {
-    (loadJSON(CACHE_INDEX_KEY, []) || []).forEach((k) => localStorage.removeItem(k));
+    (loadArrJSON(CACHE_INDEX_KEY) || []).forEach((k) => localStorage.removeItem(k));
     localStorage.removeItem(CACHE_INDEX_KEY);
   } catch { /* ignore */ }
 }
@@ -1087,7 +1119,7 @@ function markSourceOk(platform) {
   sourceStatus[platform] = "ok";
   saveJSON("mf_source_status", sourceStatus);
   // 换源成功：清零失败计数，并把此前被误剔除的音源恢复回来
-  const fails = loadJSON("mf_source_fails", {});
+  const fails = loadFailsJSON();
   if (fails[platform]) { delete fails[platform]; saveJSON("mf_source_fails", fails); }
   if (autoSourceMode) {
     enabledSources.add(platform);
@@ -1099,7 +1131,7 @@ function markSourceOk(platform) {
 // 累计 3 次播放失败才剔除音源，期间任意一次换源成功即清零恢复。
 function markSourceFail(platform) {
   if (!platform) return;
-  const fails = loadJSON("mf_source_fails", {});
+  const fails = loadFailsJSON();
   // 计数封顶在阈值：累计到 3 次就已经判定失效，这个源的"存活期"结束。
   // 继续累加毫无意义 —— 永久失效的源每搜一次就 +1，
   // 界面会显示出"连续失败 23/3 次"这种没人看得懂的数字。
@@ -1269,7 +1301,7 @@ $("toggleAllSources").onclick = () => {
  * 实测结果，并把全部能力方法摊开（原来只显示前 3 个 + "..."，用户不知道省略了什么）。
  */
 function renderPluginList() {
-  const fails = loadJSON("mf_source_fails", {});
+  const fails = loadFailsJSON();
   const searchable = plugins.filter((p) => p.methods.includes("search"));
   const enabledCount = searchable.filter((p) => enabledSources.has(p.name)).length;
   const cards = plugins.map((p) => {
@@ -1596,7 +1628,7 @@ async function doSearch(fresh = false) {
     // 若沿用循环前读到的旧快照写回，会把 markSourceFail 刚累加的计数覆盖回旧值，
     // 导致「累计 3 次才剔除」的容错永远达不到。
     if (resetFails.length) {
-      const fails = loadJSON("mf_source_fails", {});
+      const fails = loadFailsJSON();
       let changed = false;
       resetFails.forEach((name) => { if (fails[name]) { delete fails[name]; changed = true; } });
       if (changed) saveJSON("mf_source_fails", fails);
@@ -1689,19 +1721,22 @@ function renderSearchResult(st) {
   // 分组可折叠：一次搜索可能返回十几个音源 × 几十首，页面会长到要滚动好几屏。
   // 让用户能只展开关心的音源，而不是被迫一路滚到底。
   // 折叠状态按音源名记忆（localStorage），下次搜同一个词还保持原样。
-  const collapsed = new Set(loadJSON("mf_collapsed_groups", []));
+  const collapsed = new Set(loadArrJSON("mf_collapsed_groups"));
   const hasMore = groups.some((g) => g.isEnd === false);
   $("content").innerHTML = `<div class="info-bar">搜索「<b>${esc(kw)}</b>」· ${groups.reduce((n, g) => n + g.data.length, 0)} 首结果${failCount ? ` · <span class="muted-note">${failCount} 个音源暂不可用</span>` : ""}</div>` +
-    groups.map((g) => {
+    groups.map((g, gi) => {
       if (g.error && !g.data.length) return `<div class="source-group source-group-failed"><div class="source-group-header"><span>${esc(g.platform)} <span class="source-state-badge">暂不可用</span></span><span class="source-error">${esc(g.error)}</span></div></div>`;
       const isCollapsed = collapsed.has(g.platform);
+      // aria-controls 是 IDREFS（空格分隔）：音源名含空格（如 "Internet Archive"）会被
+      // 拆成两个 id，辅助技术无法关联。用分组序号生成稳定、合法的 id。
+      const gid = `grp-${gi}`;
       // 折叠头做成按钮：可聚焦、可回车触发，键盘用户也能展开/收起
       return `<div class="source-group${isCollapsed ? " collapsed" : ""}" data-group="${esc(g.platform)}">
-        <button class="source-group-header group-toggle" aria-expanded="${!isCollapsed}" aria-controls="grp-${esc(g.platform)}">
+        <button class="source-group-header group-toggle" aria-expanded="${!isCollapsed}" aria-controls="${gid}">
           <span class="group-caret" aria-hidden="true">${isCollapsed ? "▸" : "▾"}</span>
           <span>${esc(g.platform)}</span><span class="source-badge">${g.data.length} 首</span>
         </button>
-        <div class="song-list" id="grp-${esc(g.platform)}"${isCollapsed ? " hidden" : ""}>${g.data.map((s) => songRow(s, idx++)).join("")}</div>
+        <div class="song-list" id="${gid}"${isCollapsed ? " hidden" : ""}>${g.data.map((s) => songRow(s, idx++)).join("")}</div>
       </div>`;
     }).join("") +
     (hasMore ? `<div class="load-more-wrap"><button class="load-more-btn" onclick="loadMoreSearch()">加载更多 · 第 ${st.page + 1} 页</button></div>` : "");
@@ -1878,8 +1913,8 @@ function hideContextMenu() {
 }
 // ── 歌单体系（对齐桌面端 MusicSheet / MySheets / StarredSheets）──
 // 本地歌单存 localStorage。只存播放必需的字段，避免 artwork/base64 把 5MB 配额撑爆。
-let localSheets = loadJSON("mf_sheets", []);
-let starredSheets = loadJSON("mf_starred_sheets", []);
+let localSheets = loadArrJSON("mf_sheets");
+let starredSheets = loadArrJSON("mf_starred_sheets");
 function persistSheets() {
   if (!saveJSON("mf_sheets", localSheets)) toast("歌单保存失败：本地存储已满", "error");
 }
@@ -2323,7 +2358,7 @@ function bindSongRows() {
  * 不用每次重新展开。
  */
 function bindGroupToggles() {
-  const collapsed = new Set(loadJSON("mf_collapsed_groups", []));
+  const collapsed = new Set(loadArrJSON("mf_collapsed_groups"));
   document.querySelectorAll(".source-group[data-group]").forEach((group) => {
     const btn = group.querySelector(".group-toggle");
     const body = group.querySelector(".song-list");
@@ -2358,14 +2393,14 @@ function toggleFavorite(song) {
   // 写前重新读一次 localStorage：
   // 另一个标签页可能刚收藏了别的歌，内存里的 favorites 是旧的。
   // 直接用旧值写回去会把对方的收藏抹掉（read-modify-write 竞态）。
-  favorites = loadJSON("mf_favorites", []) || [];
+  favorites = loadArrJSON("mf_favorites") || [];
   const wasFaved = favorites.some((f) => favKey(f) === key);
   if (wasFaved) favorites = favorites.filter((f) => favKey(f) !== key);
   else favorites.push({ platform: song.platform, id: song.id, title: song.title, artist: song.artist, artwork: song.artwork, _songId: song._songId });
   // 写失败（隐私模式/配额仍满）必须回滚内存状态并告知用户：
   // 否则界面显示 ♥、toast 说「已收藏」，刷新后却什么都没有。
   if (!saveJSON("mf_favorites", favorites)) {
-    favorites = loadJSON("mf_favorites", []) || [];
+    favorites = loadArrJSON("mf_favorites") || [];
     toast("收藏失败：浏览器存储空间不足或被禁用", "error");
     updateFavBtn();
     if (currentView === "favorites") renderFavorites();
@@ -2441,12 +2476,12 @@ window.addEventListener("storage", (e) => {
   if (!e.key) return;
   switch (e.key) {
     case "mf_favorites":
-      favorites = loadJSON("mf_favorites", []) || [];
+      favorites = loadArrJSON("mf_favorites") || [];
       updateFavBtn();
       if (currentView === "favorites") renderFavorites();
       break;
     case "mf_recent_plays":
-      recentPlays = loadJSON("mf_recent_plays", []) || [];
+      recentPlays = loadArrJSON("mf_recent_plays") || [];
       if (currentView === "recent") renderRecent();
       break;
     case "mf_theme":
@@ -2455,7 +2490,7 @@ window.addEventListener("storage", (e) => {
       if (currentView === "settings") renderSettings();
       break;
     case "mf_history":
-      searchHistory = loadJSON("mf_history", []) || [];
+      searchHistory = loadArrJSON("mf_history") || [];
       renderSearchHistory();
       break;
     case "mf_source_choice":
@@ -2946,7 +2981,7 @@ function recordRecentPlay() {
   const key = favKey(s);
   // 写前重新读：另一个标签页可能刚播过别的歌，内存里的 recentPlays 是旧的，
   // 直接写回去会抹掉对方的记录（与收藏同一个 read-modify-write 竞态）。
-  recentPlays = loadJSON("mf_recent_plays", []) || [];
+  recentPlays = loadArrJSON("mf_recent_plays") || [];
   // 同一首歌再次播放要移到最前，而不是追加一条重复记录
   recentPlays = recentPlays.filter((r) => favKey(r) !== key);
   recentPlays.unshift({
@@ -2958,7 +2993,7 @@ function recordRecentPlay() {
   if (recentPlays.length > RECENT_MAX) recentPlays = recentPlays.slice(0, RECENT_MAX);
   // 写失败就回滚：界面显示"已加入最近播放"但实际没存，等于骗用户
   if (!saveJSON("mf_recent_plays", recentPlays)) {
-    recentPlays = loadJSON("mf_recent_plays", []) || [];
+    recentPlays = loadArrJSON("mf_recent_plays") || [];
   }
 }
 function renderRecent() {
@@ -3308,7 +3343,7 @@ async function loadArtistDetail(item) {
 }
 
 // ── 下载管理（对齐桌面端 download-view）───────────────────
-let downloads = loadJSON("mf_downloads", []);
+let downloads = loadArrJSON("mf_downloads");
 function persistDownloads() { if (!saveJSON("mf_downloads", downloads)) toast("下载记录保存失败", "error"); }
 function safeFileName(s) { return String(s || "未命名").replace(/[\\/:*?"<>|]/g, "_").slice(0, 80); }
 async function downloadSong(song) {
@@ -3321,6 +3356,11 @@ async function downloadSong(song) {
       body: JSON.stringify({ platform: song.platform, song, quality: $("quality").value }),
     });
     if (!r.url) throw new Error(r.error || "没有可用的音频地址");
+    // HLS 是分片播放列表，不是音频文件：直接下载再起名 .m4a 会得到打不开的假文件。
+    // 浏览器端没有转封装能力，明确告知用户，比给一个损坏文件负责得多。
+    if (/\.m3u8(?:\?|$)/i.test(r.url) || /\/hls(?:\?|$)/i.test(r.url)) {
+      throw new Error("该音源是 HLS 流，浏览器无法直接下载为音频文件，请用支持 HLS 的工具下载");
+    }
     const ref = r.headers?.Referer || "";
     const ext = (r.url.match(/\.(m4a|mp3|flac|wav|ogg|aac)(?:\?|$)/i) || [])[1] || "m4a";
     const a = document.createElement("a");
@@ -4515,7 +4555,13 @@ syncPlayBtn();
 updateFavBtn(); // 初始化收藏态：未选歌时禁用并给出可读标签
 // 应用持久化的歌词字号（必须在顶层：面板打开前就要有正确的字号）
 $("lyricPanel").style.setProperty("--lyric-font", lyricFontSize + "px");
-$("quality").value = loadJSON("mf_quality", "standard");
+// 音质是 select 的 value：坏持久化值会让 value 变成空串，之后所有 /api/url 都收到空音质。
+// 按实际 option 列表校验，既不硬编码也不依赖 QUALITY_LABELS 的声明顺序。
+(() => {
+  const sel = $("quality");
+  const saved = loadJSON("mf_quality", "standard");
+  sel.value = [...sel.options].some((o) => o.value === saved) ? saved : "standard";
+})();
 /**
  * 窄屏（≤460px）播放器横向空间不足，音质下拉只放得下 1~2 个字，
  * 原生 select 会把「标准」裁成「标」，用户看不懂。

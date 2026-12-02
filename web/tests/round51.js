@@ -13,6 +13,14 @@ const APP = fs.readFileSync(path.join(__dirname, '../public/app.js'), 'utf8');
   const errs = collectErrors(cdp);
   try {
     await waitFor(cdp, `document.querySelectorAll('#sourceList .source-item').length > 0`, 12000);
+    // 归零持久化：前几轮会留下隐藏列/折叠组/主题状态，否则开关点击方向依赖运行顺序
+    await cdp.evaluate(`(() => {
+      localStorage.setItem('mf_hidden_cols', JSON.stringify([]));
+      localStorage.removeItem('mf_collapsed_groups');
+      localStorage.setItem('mf_theme', JSON.stringify('light'));
+    })()`);
+    await cdp.navigate(URL); await cdp.waitReady(500);
+    await waitFor(cdp, `document.querySelectorAll('#sourceList .source-item').length > 0`, 12000);
 
     // 1. 进入设置页
     await cdp.evaluate(`document.querySelector('.nav-item[data-view="settings"]').click()`);

@@ -16,7 +16,7 @@ HTMLAnchorElement.prototype.click = function(){ if(this.download) window.__downl
     ck.ok(SRC.includes('"' + k + '"'), `BACKUP_KEYS 含 ${k}`);
   ck.ok(/const entries = Object\.entries\(parsed\.data\)\.filter\(\(\[k\]\) => BACKUP_KEYS\.includes\(k\)\)/.test(SRC), '导入与导出共用白名单');
   ck.ok(/function saveJSON\(key, value\)[\s\S]{0,800}return true;[\s\S]{0,300}return false;/.test(SRC), 'saveJSON 返回写入结果');
-  ck.ok(/favorites = loadJSON\("mf_favorites", \[\]\) \|\| \[\];/.test(SRC), '收藏写前重读 localStorage');
+  ck.ok(/favorites = loadArrJSON\("mf_favorites"\)/.test(SRC), '收藏写前重读 localStorage');
 
   const t = await newTarget('about:blank');
   const { cdp } = await attach(t);

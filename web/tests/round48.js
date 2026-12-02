@@ -9,8 +9,13 @@ const CONTRAST_FN = `
 function __lum(c){ const m=c.match(/[\\d.]+/g); if(!m||m.length<3)return null;
   const [r,g,b]=m.slice(0,3).map(Number).map(v=>{v/=255;return v<=0.03928?v/12.92:Math.pow((v+0.055)/1.055,2.4)});
   return 0.2126*r+0.7152*g+0.0722*b; }
+function __norm(c){ const d=document.createElement('div'); d.style.color=c; document.body.appendChild(d);
+  const v=getComputedStyle(d).color; d.remove(); return v; }
 function __bg(el){ let n=el; while(n){ const c=getComputedStyle(n).backgroundColor;
-  if(c && !/rgba\\(0, 0, 0, 0\\)|transparent/.test(c)) return c; n=n.parentElement; } return 'rgb(255,255,255)'; }
+  if(c && !/rgba\\(0, 0, 0, 0\\)|transparent/.test(c)) return c; n=n.parentElement; }
+  // 页面底色来自 --bg 变量而非元素 backgroundColor；dark 主题下硬编码白色会误报低对比度
+  const v=getComputedStyle(document.documentElement).getPropertyValue('--bg').trim();
+  return __norm(v || '#ffffff'); }
 function __ratio(el){ const a=__lum(getComputedStyle(el).color), b=__lum(__bg(el));
   if(a===null||b===null)return null; const hi=Math.max(a,b), lo=Math.min(a,b); return (hi+0.05)/(lo+0.05); }
 `;
@@ -20,6 +25,10 @@ function __ratio(el){ const a=__lum(getComputedStyle(el).color), b=__lum(__bg(el
   const { cdp, target } = await openPage(BASE);
   const errs = collectErrors(cdp);
   try {
+    await waitFor(cdp, `document.querySelectorAll('#sourceList .source-item').length > 0`, 12000);
+    // 折叠组状态会影响歌曲行的可见性（[hidden] → rect 全 0），先归零再测
+    await cdp.evaluate(`localStorage.removeItem('mf_collapsed_groups')`);
+    await cdp.navigate(BASE); await cdp.waitReady(500);
     await waitFor(cdp, `document.querySelectorAll('#sourceList .source-item').length > 0`, 12000);
     // ---- 桌面：基础无障碍约定 ----
     ck.ok(await cdp.evaluate(`document.querySelector('meta[name=viewport]').content.includes('viewport-fit=cover')`), 'viewport-fit=cover');

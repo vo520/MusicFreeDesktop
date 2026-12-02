@@ -17,8 +17,15 @@
   function send(msg) { if (channel) channel.postMessage({ ...msg, from: FROM }); }
   function proxy(url) {
     if (!url) return "";
-    if (/^(data:|blob:|\/api\/)/i.test(url)) return url;
-    return "/api/proxy?url=" + encodeURIComponent(url);
+    const u = String(url);
+    if (u.startsWith("/api/") || u.startsWith("blob:")) return u;
+    // 伪协议不进代理：服务端虽会 400 拒绝，但会产生无意义请求 + console 错误。
+    // 这里只用于封面，所以 data: 只放行图片，与 app.js 的 proxy 形成纵深防御。
+    const lower = u.toLowerCase().replace(/[\s\u0000-\u001f]/g, "");
+    if (/^(javascript|vbscript|file):/.test(lower)) return "";
+    if (/^data:image\//.test(lower)) return u;
+    if (/^data:/.test(lower)) return "";
+    return "/api/proxy?url=" + encodeURIComponent(u);
   }
   function render() {
     const label = state.line || state.title || "♪";

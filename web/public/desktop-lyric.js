@@ -77,17 +77,21 @@
   }
 
   function render() {
-    const key = [state.title, state.artist, state.active, state.playing, (state.lines || []).length].join("|");
-    if (key === renderKey) return; // 进度每 250ms 广播一次，无变化就别重设文本（会闪烁）
-    renderKey = key;
     const lines = state.lines || [];
     const i = state.active;
     const current = i >= 0 && lines[i] ? lines[i].content : "";
+    const previous = i > 0 && lines[i - 1] ? lines[i - 1].content : "";
+    const next = i >= 0 && lines[i + 1] ? lines[i + 1].content : "";
+    // renderKey 必须包含「实际渲染的三行文本」：关联歌词替换后行数、标题、
+    // 进度都可能相同，只比行数会误判为无变化，歌词永远停在旧内容。
+    const key = [state.title, state.artist, i, state.playing, current, previous, next].join("|");
+    if (key === renderKey) return; // 进度每 250ms 广播一次，无变化就别重设文本（会闪烁）
+    renderKey = key;
     $("dlCurrent").textContent = current || (
       state.title ? state.title + (state.artist ? " - " + state.artist : "") : "♪"
     );
-    $("dlPrevLine").textContent = i > 0 && lines[i - 1] ? lines[i - 1].content : "";
-    $("dlNextLine").textContent = i >= 0 && lines[i + 1] ? lines[i + 1].content : "";
+    $("dlPrevLine").textContent = previous;
+    $("dlNextLine").textContent = next;
     $("dlPlay").textContent = state.playing ? "⏸" : "▶";
     document.title = state.title ? "桌面歌词 · " + state.title : "桌面歌词";
   }
