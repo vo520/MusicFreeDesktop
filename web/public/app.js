@@ -9,6 +9,12 @@ const PREFERRED_SOURCES = ["Z·网易云", "Z·哔哩哔哩", "好听轻音乐",
 const AUTO_SOURCE_LIMIT = 6;                            // 自动模式最多启用的音源数，避免全源搜索拖慢
 const FAIL_THRESHOLD = 3;                               // 连续失败多少次判定音源失效（计数封顶在此值）
 let autoSourceMode = loadJSON("mf_auto_sources", true); // 自动音源模式，默认开启
+// 播放失败后的兜底策略：对齐桌面端 setting-view/PlayMusic 的 playError（pause / skip），
+// web 额外保留 auto（自动换源，本站默认，比桌面端更积极）
+const PLAY_ERROR_MODES = ["auto", "pause", "skip"];
+let playErrorMode = PLAY_ERROR_MODES.includes(loadJSON("mf_play_error", "auto")) ? loadJSON("mf_play_error", "auto") : "auto";
+// 自动加载更多：对齐桌面端 normal.autoLoadMore，滚到搜索结果底部自动翻下一页
+let autoLoadMore = loadJSON("mf_auto_load_more", false) === true;
 let playlist = [];
 let currentIndex = -1;
 // ── 播放模式 / 倍速 / 队列：对齐桌面端 track-player 的 RepeatMode ──
@@ -31,6 +37,11 @@ const DL_CHANNEL_NAME = "musicfree-desktop-lyric";
 let dlChannel = typeof BroadcastChannel !== "undefined" ? new BroadcastChannel(DL_CHANNEL_NAME) : null;
 let dlWindow = null;
 let dlTimer = 0;
+// 迷你播放器：与桌面歌词不同的独立通道，避免两个窗口互相收到对方的消息
+const MINI_CHANNEL_NAME = "musicfree-mini";
+let miniChannel = typeof BroadcastChannel !== "undefined" ? new BroadcastChannel(MINI_CHANNEL_NAME) : null;
+let miniWindow = null;
+let miniTimer = 0;
 // 列表视图：card（默认，紧凑卡片）/ table（对齐桌面端的可排序表格）
 let listViewMode = loadJSON("mf_list_view", "card") === "table" ? "table" : "card";
 // 当前播放的歌曲快照：onplay 事件里拿不到"是哪首歌"，
@@ -395,6 +406,13 @@ window.addEventListener("scroll", () => {
     nav.scrollByView = { ...(nav.scrollByView || {}), [currentView]: window.scrollY };
     try { localStorage.setItem(NAV_KEY, JSON.stringify(nav)); } catch { /* ignore */ }
   }, 150);
+  // 自动加载更多：滚到搜索结果底部且还有下一页时触发。
+  // loadMoreSearch 自带 st.loading 守卫与 searchSeq 竞态守卫，这里不必重复加锁。
+  if (!autoLoadMore || currentView !== "search") return;
+  const st = searchMoreState;
+  if (!st || st.loading || !document.querySelector(".load-more-btn")) return;
+  const atBottom = window.scrollY + window.innerHeight >= document.documentElement.scrollHeight - 160;
+  if (atBottom) loadMoreSearch();
 }, { passive: true });
 
 function toast(msg, type = "") {
@@ -2427,8 +2445,9 @@ const BACKUP_KEYS = ["mf_favorites", "mf_history", "mf_recent_plays", "mf_sheets
   "mf_downloads", "mf_source_choice", "mf_source_status", "mf_source_fails", "mf_auto_sources",
   "mf_repeat_mode", "mf_playback_rate", "mf_lyric_font", "mf_theme", "mf_accent", "mf_quality",
   "mf_volume", "mf_remember_volume", "mf_nav_state", "mf_collapsed_groups",
-  // 桌面歌词样式与列表视图都是用户调过的偏好，换设备/重装后要跟着备份走
-  "mf_dl_config", "mf_list_view"];
+  // 桌面歌词样式、列表视图、歌词关联、本地音乐视图都是用户调过/建过的数据，换设备/重装后要跟着备份走
+  "mf_dl_config", "mf_list_view", "mf_linked_lyrics", "mf_local_view",
+  "mf_play_error", "mf_auto_load_more"];
 function exportBackup() {
   const data = {};
   BACKUP_KEYS.forEach((k) => { const v = localStorage.getItem(k); if (v !== null) data[k] = v; });
@@ -2511,6 +2530,25 @@ function renderSettings() {
           </div>
           <button class="switch" id="setRememberVolume" role="switch" aria-checked="${rememberVolume}"
             aria-label="记住音量"></button>
+        </div>
+        <div class="settings-row">
+          <div class="settings-info">
+            <div class="settings-label">播放失败时</div>
+            <div class="settings-desc">自动换源（默认）/ 暂停 / 跳到下一首，对齐桌面端的播放失败策略</div>
+          </div>
+          <select id="setPlayError" aria-label="播放失败时">
+            <option value="auto"${playErrorMode === "auto" ? " selected" : ""}>自动换源</option>
+            <option value="pause"${playErrorMode === "pause" ? " selected" : ""}>暂停</option>
+            <option value="skip"${playErrorMode === "skip" ? " selected" : ""}>跳下一首</option>
+          </select>
+        </div>
+        <div class="settings-row">
+          <div class="settings-info">
+            <div class="settings-label">自动加载更多</div>
+            <div class="settings-desc">搜索结果滚动到底时自动加载下一页</div>
+          </div>
+          <button class="switch" id="setAutoLoadMore" role="switch" aria-checked="${autoLoadMore}"
+            aria-label="自动加载更多"></button>
         </div>
         <div class="settings-row">
           <div class="settings-info">
@@ -2614,6 +2652,22 @@ function renderSettings() {
     if (rememberVolume) saveJSON("mf_volume", audio.volume);
     toast(rememberVolume ? "将记住音量" : "已关闭音量记忆，刷新后恢复 80%");
   };
+  // 播放失败策略
+  const pe = $("setPlayError");
+  if (pe) pe.onchange = () => {
+    if (!PLAY_ERROR_MODES.includes(pe.value)) return;
+    playErrorMode = pe.value;
+    if (!saveJSON("mf_play_error", playErrorMode)) toast("保存失败", "error");
+    else toast("播放失败策略已设为「" + ({ auto: "自动换源", pause: "暂停", skip: "跳下一首" }[pe.value]) + "」");
+  };
+  // 自动加载更多开关
+  const alm = $("setAutoLoadMore");
+  if (alm) alm.onclick = () => {
+    autoLoadMore = !autoLoadMore;
+    alm.setAttribute("aria-checked", String(autoLoadMore));
+    if (!saveJSON("mf_auto_load_more", autoLoadMore)) toast("保存失败", "error");
+    else toast(autoLoadMore ? "已开启自动加载更多" : "已关闭自动加载更多");
+  };
   // 数据操作
   const clearHist = $("clearHistoryBtn");
   if (clearHist) clearHist.onclick = () => {
@@ -2647,7 +2701,7 @@ function renderSettings() {
     showModal({
       priority: true, // 用户主动触发的确认框：应覆盖自动弹窗
       icon: "↩", title: "恢复默认设置",
-      message: "将重置音量、音质、音源选择与主题设置。收藏与搜索记录会保留。",
+      message: "将重置音量、音质、音源选择、主题与播放/加载偏好。收藏与搜索记录会保留。",
       buttons: [
         { label: "取消" },
         { label: "确认恢复", primary: true, onClick: () => {
@@ -2657,6 +2711,8 @@ function renderSettings() {
           saveJSON("mf_source_choice", [...enabledSources]);
           renderSources();
           applyTheme("auto");
+          playErrorMode = "auto"; saveJSON("mf_play_error", "auto");
+          autoLoadMore = false; saveJSON("mf_auto_load_more", false);
           renderSettings();
           toast("已恢复默认设置");
         } },
@@ -3179,6 +3235,8 @@ function renderDownloads() {
 let localTracks = [];
 let localDb = null;
 const localObjectUrls = {};
+// 对齐桌面端 local-music-view 的 list/artist/album 三视图（folder 依赖本地路径，浏览器无此概念）
+let localViewMode = ["list", "artist", "album"].includes(loadJSON("mf_local_view", "list")) ? loadJSON("mf_local_view", "list") : "list";
 function openLocalDb() {
   return new Promise((resolve) => {
     if (localDb) return resolve(localDb);
@@ -3268,6 +3326,7 @@ async function renderLocalMusic() {
     title: t.title || "未命名", artist: t.artist || "未知歌手", album: t.album || "",
     duration: 0, _local: true, _size: t.size }));
   setCurrentList(songs);
+  const viewTabs = [["list", "☰ 列表"], ["artist", "👤 歌手"], ["album", "💿 专辑"]];
   $("content").innerHTML = `
     <div class="local-toolbar">
       <input id="localSearch" class="local-search" placeholder="搜索本地音乐（歌名 / 歌手）" aria-label="搜索本地音乐">
@@ -3276,9 +3335,34 @@ async function renderLocalMusic() {
     </div>
     <div class="local-note">文件只保存在这台设备的浏览器里（IndexedDB），不会上传。支持多选；文件名按「歌手 - 歌名」自动识别。</div>
     <div class="file-drop" id="localDrop" tabindex="0" role="button" aria-label="导入本地音频文件">点击选择音频文件，或把文件拖到这里</div>
+    <div class="local-view-tabs" role="tablist" aria-label="本地音乐视图">
+      ${viewTabs.map(([k, label]) => `<button class="local-view-tab${localViewMode === k ? " active" : ""}" data-mode="${k}" role="tab" aria-selected="${localViewMode === k}">${label}</button>`).join("")}
+    </div>
     <div class="info-bar">共 <b>${songs.length}</b> 首本地音乐</div>
-    <div class="song-list" id="localList">${songs.length ? songs.map((s, i) => songRow(s, i)).join("") : `<div class="tree-empty">还没有导入本地音乐</div>`}</div>`;
-  bindSongRows();
+    <div id="localList"></div>`;
+  const renderGrouped = (list) => {
+    if (!list.length) return `<div class="tree-empty">没有匹配的本地音乐</div>`;
+    if (localViewMode === "list") return `<div class="song-list">${list.map((s) => songRow(s, songs.indexOf(s))).join("")}</div>`;
+    const keyOf = (s) => localViewMode === "artist" ? (s.artist || "未知歌手") : (s.album || "未知专辑");
+    const groups = new Map();
+    list.forEach((s) => {
+      const k = keyOf(s);
+      if (!groups.has(k)) groups.set(k, []);
+      groups.get(k).push(s);
+    });
+    return [...groups.entries()].map(([name, items]) => {
+      const label = localViewMode === "artist" ? "👤" : "💿";
+      return `<details class="local-group" open>
+        <summary class="local-group-title">${label} ${esc(name)} <span class="source-badge">${items.length} 首</span></summary>
+        <div class="song-list">${items.map((s) => songRow(s, songs.indexOf(s))).join("")}</div>
+      </details>`;
+    }).join("");
+  };
+  const draw = (list) => {
+    $("localList").innerHTML = renderGrouped(list);
+    bindSongRows();
+  };
+  draw(songs);
   const input = $("localFileInput");
   $("localImportBtn").onclick = () => input.click();
   $("localDrop").onclick = () => input.click();
@@ -3288,9 +3372,23 @@ async function renderLocalMusic() {
   $("localDrop").ondrop = (e) => { e.preventDefault(); if (e.dataTransfer.files.length) importLocalFiles(e.dataTransfer.files); };
   $("localSearch").oninput = (e) => {
     const q = e.target.value.trim().toLowerCase();
-    const found = songs.filter((s) => !q || (s.title || "").toLowerCase().includes(q) || (s.artist || "").toLowerCase().includes(q));
-    $("localList").innerHTML = found.length ? found.map((s) => songRow(s, songs.indexOf(s))).join("") : `<div class="tree-empty">没有匹配的本地音乐</div>`;
+    draw(songs.filter((s) => !q || (s.title || "").toLowerCase().includes(q) || (s.artist || "").toLowerCase().includes(q)));
   };
+  $("content").querySelectorAll(".local-view-tab").forEach((tab) => {
+    tab.onclick = () => {
+      localViewMode = tab.dataset.mode;
+      if (!saveJSON("mf_local_view", localViewMode)) toast("视图偏好保存失败", "error");
+      $("content").querySelectorAll(".local-view-tab").forEach((t) => {
+        const active = t.dataset.mode === localViewMode;
+        t.classList.toggle("active", active);
+        t.setAttribute("aria-selected", String(active));
+      });
+      draw(songs.filter((s) => {
+        const q = $("localSearch").value.trim().toLowerCase();
+        return !q || (s.title || "").toLowerCase().includes(q) || (s.artist || "").toLowerCase().includes(q);
+      }));
+    };
+  });
 }
 
 // ── 最新歌曲 ───────────────────────────────────────────
@@ -3878,6 +3976,90 @@ $("detailLyric").onclick = () => playDetailSong(true);
 $("detailNext").onclick = () => { if (detailSong) { addToQueue(detailSong); closeSongDetail(); } };
 $("detailDownload").onclick = () => { if (detailSong) { const s = detailSong; closeSongDetail(); downloadSong(s); } };
 
+// ── 关联歌词（对齐桌面端 core/link-lyric）────────────────────
+// 语义：主歌 → 来源歌。播放主歌时若自身无歌词，改用来源歌的歌词。
+// 桌面端把映射写进 IndexedDB 的 musicStore；web 没有曲库表，存 localStorage。
+const LINK_LYRIC_KEY = "mf_linked_lyrics";
+let linkedLyrics = loadJSON(LINK_LYRIC_KEY, {});
+function linkedLyricOf(song) {
+  if (!song) return null;
+  const v = linkedLyrics[favKey(song)];
+  return v && typeof v === "object" && v.platform && v.id !== undefined ? v : null;
+}
+function setLinkedLyric(song, source) {
+  if (!song || !source) return false;
+  // 只存最小集：搜索结果带一堆运行时字段，全量存会撑爆 localStorage
+  linkedLyrics[favKey(song)] = {
+    platform: source.platform, id: source.id, title: source.title || "",
+    artist: source.artist || "", album: source.album || "", artwork: source.artwork || "",
+  };
+  if (!saveJSON(LINK_LYRIC_KEY, linkedLyrics)) {
+    delete linkedLyrics[favKey(song)]; // 写失败回滚，别让用户以为存上了
+    return false;
+  }
+  // 正在播的就是主歌时立即重取歌词（对齐桌面端 fetchCurrentLyric(true)）
+  if (currentSong && sameSong(currentSong, song)) loadLyric(song, playToken);
+  return true;
+}
+function unlinkLyric(song) {
+  if (!song) return false;
+  const key = favKey(song);
+  if (!(key in linkedLyrics)) return false;
+  delete linkedLyrics[key];
+  if (!saveJSON(LINK_LYRIC_KEY, linkedLyrics)) return false;
+  if (currentSong && sameSong(currentSong, song)) loadLyric(song, playToken);
+  return true;
+}
+let lyricLinkSong = null;
+function openLyricLink(song) {
+  if (!song) return;
+  if (song._local) return toast("本地音乐不支持关联歌词", "error");
+  lyricLinkSong = song;
+  $("lyricLinkSub").textContent = `为「${song.title || "未命名"}」选择歌词来源`;
+  const linked = linkedLyricOf(song);
+  $("lyricLinkUnlinkWrap").style.display = linked ? "flex" : "none";
+  $("lyricLinkInput").value = "";
+  $("lyricLinkList").innerHTML = "";
+  $("lyricLinkBackdrop").style.display = "flex";
+  $("lyricLinkInput").focus();
+}
+function closeLyricLink() { $("lyricLinkBackdrop").style.display = "none"; lyricLinkSong = null; }
+async function searchLyricSource() {
+  const kw = $("lyricLinkInput").value.trim();
+  if (!kw) return toast("请输入歌名或歌手");
+  const box = $("lyricLinkList");
+  box.innerHTML = `<div class="loading">搜索中...</div>`;
+  try {
+    const r = await api(`/api/search?keyword=${encodeURIComponent(kw)}&type=music&page=1`);
+    const groups = r.data || [];
+    const items = groups.flatMap((g) => (g.data || []).map((s) => ({ ...s, platform: g.platform || s.platform })));
+    if (!items.length) { box.innerHTML = `<div class="loading">没有找到相关歌曲</div>`; return; }
+    box.innerHTML = items.slice(0, 20).map((s, i) =>
+      `<button class="picker-item" data-i="${i}"><span>${esc(s.title || "未命名")}</span><span class="p-count">${esc(s.artist || "未知歌手")} · ${esc(s.platform || "")}</span></button>`
+    ).join("");
+    box._items = items.slice(0, 20);
+  } catch (e) { box.innerHTML = ""; toast("搜索失败：" + e.message, "error"); }
+}
+$("detailLinkLyric").onclick = () => { const s = detailSong; closeSongDetail(); openLyricLink(s); };
+$("lyricLinkClose").onclick = closeLyricLink;
+$("lyricLinkBackdrop").onclick = (e) => { if (e.target === $("lyricLinkBackdrop")) closeLyricLink(); };
+$("lyricLinkSearch").onclick = searchLyricSource;
+$("lyricLinkInput").addEventListener("keydown", (e) => { if (e.key === "Enter") searchLyricSource(); });
+$("lyricLinkList").onclick = (e) => {
+  const btn = e.target.closest(".picker-item");
+  if (!btn || !lyricLinkSong) return;
+  const src = ($("lyricLinkList")._items || [])[Number(btn.dataset.i)];
+  if (!src) return;
+  if (setLinkedLyric(lyricLinkSong, src)) {
+    toast(`已将「${src.title || "该歌曲"}」的歌词关联到当前歌曲`);
+    closeLyricLink();
+  } else toast("关联保存失败，请检查浏览器存储", "error");
+};
+$("lyricLinkUnlink").onclick = () => {
+  if (unlinkLyric(lyricLinkSong)) { toast("已解除歌词关联"); closeLyricLink(); }
+  else toast("解除失败", "error");
+};
+
 // ── 侧栏歌单树 / 添加到歌单选择器：事件绑定 ──────────────────
 function openSheetItem(el) {
   const id = el.dataset.sheet;
@@ -3971,6 +4153,18 @@ audio.onerror = () => {
     // 自动换源尝试次数超限：说明这条链路整体不通，继续重试只会形成热循环（反复请求 /api/url-alt、
     // 反复弹 toast、把上游打满）。此时停止自动兜底，改为把候选列表摆给用户手动选。
     if (altFailTries >= ALT_MAX_TRIES) {
+      // 播放失败策略（对齐桌面端 playError）：pause=停在这首，skip=跳下一首，auto=展示候选让用户手选
+      if (playErrorMode === "pause") {
+        audio.pause();
+        showPlayError(`${plat} 无法播放，已暂停`);
+        toast("播放失败，已暂停", "error");
+        return;
+      }
+      if (playErrorMode === "skip") {
+        toast("播放失败，正在跳到下一首", "error");
+        manualNext();
+        return;
+      }
       showPlayError(`${plat} 多次播放失败，已停止自动换源，请手动选择其他音源`);
       toast("多次播放失败，请从歌词面板手动选择其他音源", "error");
       $("trialPanel").style.display = "block";
@@ -4174,6 +4368,9 @@ function desktopLyricState() {
 }
 /** force=true 用于切歌/歌词/播放态变化；进度类更新走 200ms 节流，别把每行 DOM 都推一遍 */
 function broadcastDesktopLyric(force) {
+  // 迷你播放器与桌面歌词共享同一批触发时机（切歌/播放态/歌词行/进度），
+  // 在这里顺带推送，避免在每个调用点重复写一遍；broadcastMini 是函数声明，提升后此处可安全调用。
+  broadcastMini(force);
   if (!dlChannel) return;
   const push = () => { try { dlChannel.postMessage(desktopLyricState()); } catch { /* 窗口已关 */ } };
   if (force) { clearTimeout(dlTimer); dlTimer = 0; push(); return; }
@@ -4212,20 +4409,92 @@ if (dlChannel) {
 const openDesktopLyricBtn = $("openDesktopLyric");
 if (openDesktopLyricBtn) openDesktopLyricBtn.onclick = openDesktopLyric;
 
+// ── 迷你播放器（对齐桌面端 renderer-minimode）──────────────
+function miniState() {
+  const line = lastLyric >= 0 && lrcLines[lastLyric] ? lrcLines[lastLyric].content : "";
+  const pct = audio && Number.isFinite(audio.duration) && audio.duration > 0
+    ? (audio.currentTime / audio.duration) * 100 : 0;
+  return {
+    type: "state",
+    title: currentSong ? currentSong.title : "",
+    artist: currentSong ? currentSong.artist : "",
+    artwork: currentSong ? currentSong.artwork : "",
+    line, playing: !!audio && !audio.paused, progress: pct,
+  };
+}
+/** force=true 用于切歌/播放态；进度走 200ms 节流（与桌面歌词同理，别每次 ontimeupdate 都推） */
+function broadcastMini(force) {
+  if (!miniChannel) return;
+  const push = () => { try { miniChannel.postMessage(miniState()); } catch { /* 窗口已关 */ } };
+  if (force) { clearTimeout(miniTimer); miniTimer = 0; push(); return; }
+  if (miniTimer) return;
+  miniTimer = setTimeout(() => { miniTimer = 0; push(); }, 200);
+}
+function openMiniWindow() {
+  if (miniWindow && !miniWindow.closed) { miniWindow.focus(); broadcastMini(true); return; }
+  const features = "width=300,height=104,menubar=no,toolbar=no,location=no,status=no,scrollbars=no,resizable=yes";
+  miniWindow = window.open("/api/mini-window", "musicfree_mini_player", features);
+  if (!miniWindow) return toast("浏览器拦截了弹窗，请允许本站弹出窗口后重试", "error");
+  broadcastMini(true);
+  toast("迷你播放器已打开；鼠标移入显示控制，双击封面返回主窗口");
+}
+function closeMiniWindow() {
+  if (miniChannel) { try { miniChannel.postMessage({ type: "bye" }); } catch {} }
+  if (miniWindow && !miniWindow.closed) { try { miniWindow.close(); } catch {} }
+  miniWindow = null;
+}
+if (miniChannel) {
+  miniChannel.onmessage = (e) => {
+    const msg = e.data;
+    if (!msg || typeof msg !== "object") return;
+    if (msg.type === "hello") broadcastMini(true);
+    else if (msg.type === "command") {
+      if (msg.action === "prev") manualPrev();
+      else if (msg.action === "next") manualNext();
+      else if (msg.action === "toggle") $("playBtn").click();
+      else if (msg.action === "close") { miniWindow = null; toast("迷你播放器已关闭"); }
+      else if (msg.action === "focus") window.focus();
+    } else if (msg.type === "bye") { miniWindow = null; }
+  };
+}
+const openMiniBtn = $("openMini");
+if (openMiniBtn) openMiniBtn.onclick = openMiniWindow;
+
 // ── 歌词 ───────────────────────────────────────────────
 async function loadLyric(song, token) {
   $("lyricContent").innerHTML = `<div class="loading-state"><div class="spinner"></div><div>加载歌词...</div></div>`;
+  // 关联歌词：主歌没有自己的歌词时，用来源歌去取。先查关联，命中就用来源歌请求；
+  // 若来源歌也取不到词，回退到主歌自己再试一次（关联不应让原本有词的歌变成无词）。
+  const linked = linkedLyricOf(song);
+  const source = linked || song;
   try {
-    const r = await api("/api/lyric", {
+    let r = await api("/api/lyric", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ platform: song.platform, song }),
+      body: JSON.stringify({ platform: source.platform, song: source }),
     });
     if (token !== undefined && token !== playToken) return; // 快切歌时丢弃旧歌词
+    if (!r.lyric && linked) {
+      r = await api("/api/lyric", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ platform: song.platform, song }),
+      });
+      if (token !== undefined && token !== playToken) return;
+    }
     parseLyric(r.lyric || "");
+    // 标注歌词来源，避免用户以为这是主歌自己的歌词
+    const note = $("lyricSourceNote");
+    if (note) {
+      const usedLinked = !!(linked && r.lyric);
+      note.textContent = usedLinked ? `歌词来自：${linked.title || "关联歌曲"}` : "";
+      note.style.display = usedLinked ? "block" : "none";
+    }
   } catch {
     if (token !== undefined && token !== playToken) return;
     $("lyricContent").innerHTML = `<div class="loading">暂无歌词</div>`;
+    const note = $("lyricSourceNote");
+    if (note) note.style.display = "none";
   }
 }
 function parseLyric(text) {

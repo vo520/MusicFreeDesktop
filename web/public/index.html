@@ -114,6 +114,7 @@
       <button id="prevBtn" title="上一首 (←)">⏮</button>
       <button id="playBtn" class="play-btn" title="播放/暂停 (空格)" aria-label="播放">▶</button>
       <button id="nextBtn" title="下一首 (→)">⏭</button>
+      <button id="openMini" title="迷你播放器（独立窗口）" aria-label="打开迷你播放器">▢</button>
     </div>
     <div class="player-extra">
       <span id="timeInfo" class="time-info">0:00 / 0:00</span>
@@ -175,6 +176,7 @@
     <div class="alt-list" id="altList"></div>
     <button class="alt-reset" id="altReset" style="display:none">↩ 切回原音源</button>
   </div>
+  <div class="lyric-source-note" id="lyricSourceNote" style="display:none"></div>
   <div class="lyric-content" id="lyricContent"><div class="loading">暂无歌词</div></div>
   <button class="lyric-locate" id="lyricLocate" style="display:none" title="回到正在播放的歌词">↓ 回到当前歌词</button>
 </div>
@@ -216,6 +218,24 @@
       <button class="text-btn" id="detailFav">♡ 收藏</button>
       <button class="text-btn" id="detailNext">＋ 下一首播放</button>
       <button class="text-btn" id="detailDownload">⬇ 下载</button>
+      <button class="text-btn" id="detailLinkLyric">🔗 关联歌词</button>
+    </div>
+  </div>
+</div>
+
+<!-- 关联歌词：对齐桌面端 SearchLyric 弹窗（把别的歌的歌词关联到当前歌）-->
+<div class="picker-backdrop" id="lyricLinkBackdrop" style="display:none">
+  <div class="picker-card" role="dialog" aria-modal="true" aria-labelledby="lyricLinkTitle">
+    <button class="detail-close" id="lyricLinkClose" title="关闭" aria-label="关闭">✕</button>
+    <div class="picker-title" id="lyricLinkTitle">关联歌词</div>
+    <div class="picker-sub" id="lyricLinkSub">搜索一首歌，用它的歌词作为当前歌曲的歌词</div>
+    <div class="picker-new" style="border-top:0;padding-top:0">
+      <input id="lyricLinkInput" placeholder="输入歌名或歌手搜索歌词来源" maxlength="60" aria-label="搜索歌词来源">
+      <button class="text-btn" id="lyricLinkSearch">搜索</button>
+    </div>
+    <div class="picker-list" id="lyricLinkList"></div>
+    <div class="picker-new" id="lyricLinkUnlinkWrap" style="display:none">
+      <button class="text-btn" id="lyricLinkUnlink">✕ 解除当前关联</button>
     </div>
   </div>
 </div>

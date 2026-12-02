@@ -1,0 +1,26 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>迷你播放器</title>
+<link rel="stylesheet" href="mini-window.css">
+</head>
+<body>
+<div class="mini-bg" id="miniBg"></div>
+<div class="mini-page" id="miniPage">
+  <img class="mini-art" id="miniArt" alt="" title="双击返回主窗口">
+  <div class="mini-body" id="miniBody">
+    <div class="mini-text" id="miniText"><span id="miniLine">♪</span></div>
+    <div class="mini-options" id="miniOptions">
+      <button class="mini-btn" id="miniClose" title="关闭迷你模式" aria-label="关闭迷你模式">✕</button>
+      <button class="mini-btn" id="miniPrev" title="上一首" aria-label="上一首">⏮</button>
+      <button class="mini-btn mini-play" id="miniPlay" title="播放/暂停" aria-label="播放或暂停">▶</button>
+      <button class="mini-btn" id="miniNext" title="下一首" aria-label="下一首">⏭</button>
+    </div>
+  </div>
+  <div class="mini-progress"><div class="mini-progress-fill" id="miniProgressFill"></div></div>
+</div>
+<script src="mini-window.js"></script>
+</body>
+</html>

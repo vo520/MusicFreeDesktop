@@ -463,6 +463,10 @@ body {
   overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .alt-reset { margin-top: 9px; border: none; background: transparent; color: var(--muted); font-size: 11px; cursor: pointer; padding: 0; }
 .alt-reset:hover { color: var(--primary); }
+/* 关联歌词来源标注：让用户知道这段词不是当前歌自己的 */
+.lyric-source-note {
+  padding: 6px 20px 0; font-size: 11px; color: var(--accent, var(--primary)); opacity: .85;
+}
 /* 歌词字号由 JS 通过 --lyric-font 下发（可在面板里 A−/A+ 调整），
    初始值 14px 与 --lyric-font-default 一致 */
 .lyric-content {
@@ -1394,6 +1398,23 @@ body { background: linear-gradient(180deg, #fdfdfd 0%, #f7f7f9 100%); }
   font-size: 12px; background: var(--panel); color: var(--text); min-width: 180px; flex: 1;
 }
 .local-note { font-size: 11px; color: var(--muted-strong); margin-bottom: 14px; line-height: 1.6; }
+/* 本地音乐三视图切换（对齐桌面端 local-music-view 的 list/artist/album） */
+.local-view-tabs { display: flex; gap: 6px; margin-bottom: 12px; flex-wrap: wrap; }
+.local-view-tab {
+  border: 1px solid var(--border); background: var(--panel); color: var(--muted-strong);
+  border-radius: 6px; padding: 5px 12px; font-size: 12px; cursor: pointer;
+}
+.local-view-tab:hover { color: var(--primary); border-color: var(--primary); }
+.local-view-tab.active { background: var(--primary-soft); border-color: var(--primary); color: var(--primary); font-weight: 600; }
+.local-view-tab:focus-visible { outline: 2px solid var(--primary); outline-offset: 1px; }
+.local-group { border: 1px solid var(--border); border-radius: 8px; margin-bottom: 10px; overflow: hidden; }
+.local-group-title {
+  padding: 10px 14px; background: var(--panel); font-size: 13px; font-weight: 600;
+  cursor: pointer; display: flex; align-items: center; gap: 8px; list-style: none;
+}
+.local-group-title::-webkit-details-marker { display: none; }
+.local-group-title:focus-visible { outline: 2px solid var(--primary); outline-offset: -2px; }
+.local-group .song-list { padding: 6px; }
 .download-item-meta { font-size: 11px; color: var(--muted-strong); }
 .download-state { font-size: 11px; padding: 2px 8px; border-radius: 20px; background: var(--bg); border: 1px solid var(--border); }
 .download-state.done { color: #2f9e55; border-color: #a8dfc0; }

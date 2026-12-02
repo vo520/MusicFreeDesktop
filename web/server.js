@@ -577,6 +577,8 @@ const NEVER_CACHED_FILES = {
   ver: "ver.js", app: "app.js", style: "style.css", hls: "hls.min.js",
   // 桌面歌词独立窗口的 JS/CSS 同样走无缓存通道，改了样式用户立刻能看到
   lyricjs: "desktop-lyric.js", lyriccss: "desktop-lyric.css",
+  // 迷你模式窗口同样走无缓存通道
+  mini: "mini-window.js", minicss: "mini-window.css",
 };
 app.get("/api/static/:file", (req, res) => {
   // 只接受不带扩展名的 key：带扩展名的路径会命中 Cloudflare 的缓存规则，
@@ -608,6 +610,22 @@ app.get("/api/lyric-window", (req, res) => {
     let html = fs.readFileSync(path.join(PUBLIC_DIR, "desktop-lyric.html"), "utf8");
     html = html.replace(/(["'])desktop-lyric\.js\1/g, (m, q) => `${q}/api/static/lyricjs${q}`);
     html = html.replace(/(["'])desktop-lyric\.css\1/g, (m, q) => `${q}/api/static/lyriccss${q}`);
+    res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate");
+    res.setHeader("CDN-Cache-Control", "no-store");
+    res.type("html").send(html);
+  } catch {
+    res.status(404).send("not found");
+  }
+});
+
+/**
+ * 迷你模式窗口入口（对齐桌面端 renderer-minimode，/api/* 永不缓存）。
+ */
+app.get("/api/mini-window", (req, res) => {
+  try {
+    let html = fs.readFileSync(path.join(PUBLIC_DIR, "mini-window.html"), "utf8");
+    html = html.replace(/(["'])mini-window\.js\1/g, (m, q) => `${q}/api/static/mini${q}`);
+    html = html.replace(/(["'])mini-window\.css\1/g, (m, q) => `${q}/api/static/minicss${q}`);
     res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate");
     res.setHeader("CDN-Cache-Control", "no-store");
     res.type("html").send(html);

@@ -1,0 +1,33 @@
+/* 迷你播放器：对齐桌面端 renderer-minimode 的「封面背景 + 歌词/控制切换」 */
+* { box-sizing: border-box; }
+html, body { margin: 0; height: 100%; overflow: hidden; background: #14161a; font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif; }
+.mini-bg {
+  position: fixed; inset: -20px; background-size: cover; background-position: center;
+  filter: blur(28px) brightness(.45); transform: scale(1.15); z-index: 0;
+}
+.mini-page {
+  position: relative; z-index: 1; height: 100%; display: flex; align-items: center; gap: 12px;
+  padding: 10px 14px; color: #fff;
+}
+.mini-art {
+  width: 76px; height: 76px; border-radius: 8px; object-fit: cover; flex: none;
+  background: #2a2d33; cursor: pointer; box-shadow: 0 2px 10px rgba(0,0,0,.4);
+}
+.mini-body { position: relative; flex: 1; min-width: 0; height: 76px; }
+.mini-text, .mini-options {
+  position: absolute; inset: 0; display: flex; align-items: center; transition: opacity .18s;
+}
+.mini-text { font-size: 15px; overflow: hidden; }
+.mini-text span { display: block; max-height: 100%; overflow: hidden; text-overflow: ellipsis; }
+.mini-options { gap: 6px; opacity: 0; pointer-events: none; justify-content: flex-start; }
+.mini-page:hover .mini-text, .mini-page:focus-within .mini-text { opacity: 0; }
+.mini-page:hover .mini-options, .mini-page:focus-within .mini-options { opacity: 1; pointer-events: auto; }
+.mini-btn {
+  width: 32px; height: 32px; border: none; border-radius: 50%; background: rgba(255,255,255,.14);
+  color: #fff; font-size: 14px; cursor: pointer; display: grid; place-items: center;
+}
+.mini-btn:hover, .mini-btn:focus-visible { background: rgba(255,255,255,.28); outline: 2px solid #fff; outline-offset: 1px; }
+.mini-btn.mini-play { background: #ff7a45; font-size: 13px; }
+.mini-progress { position: absolute; left: 0; right: 0; bottom: 0; height: 3px; background: rgba(255,255,255,.18); }
+.mini-progress-fill { height: 100%; width: 0; background: #ff7a45; transition: width .25s linear; }
+.mini-no-channel { font-size: 12px; color: #ffb4a0; }
