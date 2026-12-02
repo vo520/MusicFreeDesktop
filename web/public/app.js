@@ -1631,11 +1631,18 @@ async function loadMoreSearch() {
   const st = searchMoreState;
   if (!st || st.loading) return;
   st.loading = true;
+  // 捕获发起时的搜索序号：翻页请求飞行中用户可能搜了新词（doSearch 递增 searchSeq
+  // 并换掉 searchMoreState）。若不校验，旧翻页回来后会用旧 st 重绘 content，
+  // 把用户刚看到的新搜索结果整个覆盖回旧词——界面凭空倒退。
+  const seq = searchSeq;
   const next = st.page + 1;
   const btn = document.querySelector(".load-more-btn");
   if (btn) { btn.disabled = true; btn.textContent = "加载中..."; }
   try {
     const r = await api(`/api/search?keyword=${encodeURIComponent(st.kw)}&page=${next}&platform=${st.sources}&type=${st.type || "music"}`, undefined, { fresh: true });
+    // 新搜索已发起 或 状态对象已被换掉（视图切换等）：丢弃这次过期结果，
+    // 绝不能重绘——否则旧词的结果会盖掉用户正在看的新词结果。
+    if (seq !== searchSeq || searchMoreState !== st) return;
     (r.data || []).forEach((g) => {
       const old = st.groups.find((x) => x.platform === g.platform);
       if (!old) { st.groups.push(g); return; }
@@ -1648,10 +1655,11 @@ async function loadMoreSearch() {
     renderSearchResult(st);
     toast(`已加载第 ${next} 页`);
   } catch (e) {
+    if (seq !== searchSeq || searchMoreState !== st) return; // 过期请求的失败也不该弹给用户
     toast("加载更多失败：" + e.message, "error");
     if (btn) { btn.disabled = false; btn.textContent = `加载更多 · 第 ${next} 页`; }
   } finally {
-    st.loading = false;
+    st.loading = false; // 旧对象即使过期也要解锁，避免它永远停在 loading 态（虽然已被丢弃）
   }
 }
 $("searchBtn").onclick = () => doSearch(); // 不能直接绑定：事件对象会被当成 fresh 参数，导致每次都绕过缓存
