@@ -1576,6 +1576,15 @@ function renderSearchResult(st) {
           </div>`;
         }).join("")}</div></div>`;
     }).join("");
+    // 当前启用的音源大多不支持 sheet 搜索（只有少数插件实现），
+    // 空结果要给明确出路，否则用户会以为搜索坏了。
+    if (!window.__mediaItems.length) {
+      const tip = st.type === "sheet" ? "当前音源不支持歌单搜索，推荐歌单页有更多发现" : "换个关键词，或到音源管理启用更多音源";
+      $("content").innerHTML = `<div class="empty-state"><div class="empty-icon">🔍</div><div>没有找到${label}结果</div><div class="empty-hint">${tip}</div>` +
+        (st.type === "sheet" ? `<div class="settings-actions" style="justify-content:center;margin-top:14px"><button class="text-btn" onclick="switchView('recommend')">去推荐歌单 →</button></div>` : "") + `</div>`;
+      setCurrentList([]);
+      return;
+    }
     const hasMore = groups.some((g) => g.isEnd === false);
     $("content").innerHTML = `<div class="info-bar">搜索「<b>${esc(kw)}</b>」· ${window.__mediaItems.length} 个${label}结果</div>${cards}` +
       (hasMore ? `<div class="load-more-wrap"><button class="load-more-btn" onclick="loadMoreSearch()">加载更多 · 第 ${st.page + 1} 页</button></div>` : "");
