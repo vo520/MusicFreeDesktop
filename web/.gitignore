@@ -3,3 +3,5 @@ data/
 .env
 .DS_Store
 *.log
+# 排查用的临时诊断脚本，不进版本库（正式回归脚本 round41-50.js 保留）
+tests/round41-diag*.js

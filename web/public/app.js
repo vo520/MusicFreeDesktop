@@ -72,6 +72,7 @@ let audioSrcToken = 0;      // 当前 audio.src 是在哪个 playToken 下设置
                             // 算到「当前这一首」头上 —— 给好端端的源误标记为失效。
                             // 靠这个令牌把过期的错误挡在门外。
 let hlsInstance = null;     // m3u8 音源（如猫耳FM）的 HLS 实例
+let hlsWatchdog = null;     // HLS 加载兜底计时器：hls.js 的 fatal 事件可能丢失（worker/DRM），超时后必须主动换源
 let mseUrl = null;          // fMP4 音源（如B站）的 MediaSource blob URL
 let mseSource = null;       // 当前 MediaSource 实例：切歌/降级时必须显式关闭，否则内部缓冲不释放
 let mseAbort = null;        // 当前 MSE 数据下载的 AbortController：切歌时中止，避免白下一整个音频
@@ -588,6 +589,11 @@ function proxy(url, referer) {
   const u = String(url || "");
   if (!u) return "";
   if (/^data:/i.test(u) || u.startsWith("/api/") || u.startsWith("blob:")) return u;
+  // 伪协议不进代理：服务端虽会 400 拒绝（无 XSS 风险），但这会产生无意义请求 +
+  // console 错误。在生成代理 URL 的最上游挡掉，与 escUrl 形成纵深防御。
+  const lower = u.toLowerCase().replace(/[\s\u0000-\u001f]/g, "");
+  if (/^(javascript|vbscript|file):/.test(lower)) return "";
+  if (/^data:/.test(lower) && !/^data:image\//.test(lower)) return "";
   return `/api/proxy?url=${encodeURIComponent(u)}${referer ? "&referer=" + encodeURIComponent(referer) : ""}`;
 }
 
@@ -638,14 +644,20 @@ function setAudioSource(url, referer) {
       hls.on(Hls.Events.ERROR, (_evt, data) => {
         if (myToken !== playToken) return;
         if (data.fatal) {
-          hls.destroy();
-          if (hlsInstance === hls) hlsInstance = null; // 只清自己，避免误清新实例
-          toast("HLS 音源加载失败：" + (data.details || "未知错误"), "error");
-          showPlayError("HLS 音源加载失败，正在自动换源");
-          findAlternatives(playlist[currentIndex], playToken, true); // 与其它播放路径一致的兜底
+          hlsDegrade(hls, myToken, data.details || "未知错误");
         }
       });
       hlsInstance = hls;
+      // 兜底：hls.js 的 fatal 事件并非总可靠（enableWorker 下 DRM/解密错误可能在 worker 内吞掉，
+      // manifest 解析成功但分片永远加载不出来时也不会报错）。10 秒内没进入可播放状态就主动换源，
+      // 否则用户只会看到「解析音源...」一直转圈、既无提示也无降级。
+      clearHlsWatchdog();
+      hlsWatchdog = setTimeout(() => {
+        hlsWatchdog = null;
+        if (myToken !== playToken || hlsInstance !== hls) return;
+        if (audio.readyState >= 2 || audio.currentTime > 0) return; // 已在播，计时器自然失效
+        hlsDegrade(hls, myToken, "加载超时或浏览器不支持该流的加密方式");
+      }, 10000);
       return true; // 由 MANIFEST_PARSED 触发播放；返回 true 让调用方跳过外层 safePlay，避免重复 play()
     }
     if (audio.canPlayType("application/vnd.apple.mpegurl")) {
@@ -656,7 +668,39 @@ function setAudioSource(url, referer) {
   audio.src = proxy(url, referer);
 }
 
+function clearHlsWatchdog() {
+  if (hlsWatchdog) {
+    clearTimeout(hlsWatchdog);
+    hlsWatchdog = null;
+  }
+}
+
+/**
+ * HLS 失败的统一降级路径。
+ * 原实现只在 fatal 事件里 toast 一句 + 触发换源：DRM 流 / worker 内吞掉的错误
+ * 会让用户永久停在「解析音源...」。这里统一释放实例、给出常驻说明、再找候选。
+ */
+function hlsDegrade(hls, token, reason) {
+  if (token !== playToken || hlsInstance !== hls) return; // 只处理仍属于当前播放实例的 HLS
+  clearHlsWatchdog();
+  try { hls.destroy(); } catch { /* ignore */ }
+  hlsInstance = null;
+  // removeAttribute 而非赋空串：后者会被解析成文档 URL，触发一次无意义请求。
+  audio.pause();
+  audio.removeAttribute("src");
+  setPlayLoading(false);
+  const drm = /keySystem|license|encrypted|drm/i.test(String(reason));
+  const msg = drm ? "当前音源受 DRM 保护，浏览器无法播放" : "HLS 音源加载失败：" + reason;
+  showPlayError(msg);
+  setTrialPanelTitle("failed");
+  $("trialPanel").style.display = "block";
+  $("trialPanelSub").textContent = "正在为你寻找其他可用音源...";
+  const song = playlist[currentIndex];
+  if (song) findAlternatives(song, token, true);
+}
+
 function stopHls() {
+  clearHlsWatchdog();
   if (hlsInstance) {
     try { hlsInstance.destroy(); } catch { /* ignore */ }
     hlsInstance = null;
@@ -2473,7 +2517,9 @@ function importBackupFile(file) {
       parsed = JSON.parse(String(reader.result));
       if (!parsed.data || typeof parsed.data !== "object") throw new Error("文件里没有备份数据");
     } catch (e) { return toast("备份文件无效：" + e.message, "error"); }
-    const entries = Object.entries(parsed.data).filter(([k]) => /^mf_[\w-]+$/.test(k));
+    // 必须与导出的 BACKUP_KEYS 用同一份白名单：只按 mf_ 前缀过滤会让备份文件
+    // 写入 mf_api_* 缓存、mf_ver_checked 等非用户数据键（旧缓存被恢复后可能长期过期）。
+    const entries = Object.entries(parsed.data).filter(([k]) => BACKUP_KEYS.includes(k));
     if (!entries.length) return toast("备份文件里没有可恢复的数据", "error");
     showModal({ title: "恢复备份", priority: true,
       message: `将恢复 ${entries.length} 项数据，覆盖当前的收藏、歌单与设置。`,
@@ -4161,7 +4207,12 @@ audio.onended = () => {
   if (repeatMode === "shuffle" && currentIndex >= 0) shuffleHistory.push(currentIndex);
   playIndex(pickNextIndex());
 };
-audio.onloadedmetadata = () => updateTime();
+audio.onloadedmetadata = () => {
+  updateTime();
+  // 有元数据且可播放才撤销 HLS 兜底计时器。仅 MANIFEST_PARSED 不代表分片能播
+  // （DRM 流会在 FRAG_LOADING 之后才失败），过早清除等于没有兜底。
+  if (audio.readyState >= 2) clearHlsWatchdog();
+};
 audio.ontimeupdate = () => { updateTime(); highlightLyric(audio.currentTime); };
 audio.onerror = () => {
   // 注意：audio.src getter 在无 src 时会返回 document URL（非空字符串），
