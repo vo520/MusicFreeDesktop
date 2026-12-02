@@ -84,6 +84,7 @@ let activeAlt = null;       // 当前实际在播的换源候选 {platform, song
 const ALT_MAX_TRIES = 3;
 let searchSeq = 0;          // 搜索请求序号：旧响应不得覆盖新关键词结果
 let listSeq = 0;            // 列表加载序号：快切视图后旧响应不得覆盖新页面
+let altSearchSeq = 0;       // 换源搜索序号：同 token 下试听后台搜索与失败兜底搜索会并发，旧结果不得覆盖新结果
 let searchHistory = loadJSON("mf_history", []);
 let favorites = loadJSON("mf_favorites", []);
 /**
@@ -3735,6 +3736,7 @@ function setTrialPanelTitle(kind) {
 /** 试听片段或播放失败时，异步搜索其他音源的完整版。forceOpen=true 时自动打开换源面板 */
 async function findAlternatives(song, token, forceOpen = false) {
   if (!song) return; // playlist 被替换后旧索引可能已越界，避免访问 song.title 抛错
+  const seq = ++altSearchSeq;
   try {
     // 换源候选带 10 分钟本地缓存：同一首歌重试不再反复扫全部音源
     const r = await api("/api/url-alt", {
@@ -3742,9 +3744,12 @@ async function findAlternatives(song, token, forceOpen = false) {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ title: song.title, artist: song.artist, platform: song.platform, quality: $("quality").value }),
     });
-    if (token !== playToken) return;
+    if (token !== playToken || seq !== altSearchSeq) return;
+    // 元素也要校验：一个缺 song / url 的坏候选会让下面 c.song.title 的 .map 抛错，
+    // 连累同批所有好候选都显示不出来（与 safeItems 同一个坑）。
+    const all = (r.data || []).filter((c) => c && typeof c === "object" && c.url && c.platform
+      && c.song && typeof c.song === "object");
     // 过滤掉已试失败的候选：否则自动换源会反复选中同一个坏源，形成死循环
-    const all = r.data || [];
     const fresh = all.filter((c) => !failedAltUrls.has(c.url));
     // 用户手动选中的候选要保留高亮位置，不能因为重建列表就跳回第 1 项
     const curUrl = altIndex >= 0 && altSources[altIndex] ? altSources[altIndex].url : "";
@@ -3787,7 +3792,7 @@ async function findAlternatives(song, token, forceOpen = false) {
       toast("其他音源暂无完整版，该平台可能需 VIP 才可听全曲", "error");
     }
   } catch (e) {
-    if (token === playToken) toast("换源搜索失败：" + e.message, "error");
+    if (token === playToken && seq === altSearchSeq) toast("换源搜索失败：" + e.message, "error");
   }
 }
 
@@ -3802,31 +3807,33 @@ function syncAltUi() {
 /** 切换音源：传索引切到指定候选；不传则在候选与原音源间循环 */
 function switchAltSource(index) {
   if (!altSources.length) return;
-  const token = ++playToken;
-  // 候选源若偶发失效，onerror 不应再用原歌曲/原平台重解析（会把用户切好的源悄悄换回去）
-  playRetryDone = true;
   if (index === undefined) {
     altIndex++;
     if (altIndex >= altSources.length) altIndex = -1; // 回到原音源
   } else {
     altIndex = index;
   }
+  // 先确认目标源存在，再递增 playToken。否则「原音源不可用 / 候选越界」的 early return
+  // 会递增令牌却不调用 setAudioSource，audioSrcToken 与 playToken 失配，
+  // 当前音频的真实 onerror 被守卫吞掉 —— 用户点切源失败却看不到任何错误提示。
+  const target = altIndex === -1 ? originalSource : altSources[altIndex];
+  if (!target) {
+    if (altIndex === -1) toast("原音源不可用，无法切回", "error");
+    altIndex = -1;
+    syncAltUi(); // 高亮/文案与实际状态一致，别停在已失效的候选上
+    return;
+  }
+  const token = ++playToken;
+  // 候选源若偶发失效，onerror 不应再用原歌曲/原平台重解析（会把用户切好的源悄悄换回去）
+  playRetryDone = true;
   let deferred = false;
   if (altIndex === -1) {
-    // 原音源可能根本没解析成功（解析失败时 originalSource 始终为 null）。
-    // 此时不能静默 return —— 那会让按钮文案与高亮停在候选上，与实际播放源脱节。
-    if (!originalSource) {
-      toast("原音源不可用，无法切回", "error");
-      syncAltUi();
-      return;
-    }
-    deferred = setAudioSource(originalSource.url, originalSource.headers.Referer || "https://music.163.com/");
+    deferred = setAudioSource(target.url, target.headers.Referer || "https://music.163.com/");
     $("trackArtist").textContent = `${playlist[currentIndex]?.artist || ""} — ${playlist[currentIndex]?.platform || ""}（试听）`;
     activeAlt = null;
     toast("已切回原音源（试听片段）");
   } else {
-    const c = altSources[altIndex];
-    if (!c) { altIndex = -1; syncAltUi(); return; }
+    const c = target;
     const ref = (c.headers && c.headers.Referer) || (/\.m3u8/i.test(c.url) ? "https://www.missevan.com/" : "https://www.bilibili.com/");
     deferred = setAudioSource(c.url, ref);
     $("trackArtist").textContent = `${c.song.artist || ""} — ${c.platform}（完整版）`;
