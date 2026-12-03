@@ -1877,7 +1877,8 @@ function historyMax() {
 let historyIndex = -1;  // 键盘高亮的下拉项索引：-1 = 未进入列表
 function renderSearchHistory() {
   const box = $("searchHistory");
-  if (!searchHistory.length) { box.innerHTML = ""; historyIndex = -1; return; }
+  // 清空/删光后必须收起下拉，否则留下一个带边框的空白浮层挡住内容
+  if (!searchHistory.length) { box.innerHTML = ""; box.classList.remove("show"); historyIndex = -1; return; }
   box.innerHTML = `<div class="history-title">最近搜索 <button id="clearHistory">清空</button></div>` +
     // 展示上限与存储上限保持一致：存 20 条只显示 8 条时，第 9~20 条永远点不到
     `<div class="history-list" role="listbox" aria-label="最近搜索">` +
@@ -1897,13 +1898,30 @@ function renderSearchHistory() {
     btn.onclick = (e) => {
       e.stopPropagation();
       const k = btn.dataset.del;
-      searchHistory = searchHistory.filter((x) => x !== k);
-      saveJSON("mf_history", searchHistory);
+      const items = [...box.querySelectorAll(".history-item")];
+      const idx = items.indexOf(btn.closest(".history-item"));
+      // 与 addHistory 同理：写前重读，别让别的标签页刚加的记录被旧副本吞掉
+      const next = loadArrJSON("mf_history").filter((x) => x !== k);
+      if (!saveJSON("mf_history", next)) {
+        toast("删除失败：浏览器存储不可用", "error");
+        return;
+      }
+      searchHistory = next;
       renderSearchHistory();
+      // 重建 DOM 后焦点会掉到 body，键盘用户得从头 Tab；把焦点交给相邻的删除按钮
+      const after = [...box.querySelectorAll(".history-del")];
+      if (after.length) after[Math.min(idx, after.length - 1)].focus();
+      else $("searchInput").focus();
       toast(`已删除「${k}」`);
     };
   });
-  $("clearHistory").onclick = (e) => { e.stopPropagation(); searchHistory = []; saveJSON("mf_history", []); renderSearchHistory(); };
+  $("clearHistory").onclick = (e) => {
+    e.stopPropagation();
+    if (!saveJSON("mf_history", [])) { toast("清空失败：浏览器存储不可用", "error"); return; }
+    searchHistory = [];
+    renderSearchHistory();
+    $("searchInput").focus();
+  };
 }
 /** 关闭历史下拉并把焦点还给输入框 */
 function closeHistory() {
@@ -1932,7 +1950,8 @@ function highlightHistory(i) {
   }
 }
 function addHistory(kw) {
-  const next = [kw, ...searchHistory.filter((k) => k !== kw)].slice(0, historyMax());
+  // 写前重读：内存副本可能过期（另一个标签页刚加过词），直接覆盖会丢数据
+  const next = [kw, ...loadArrJSON("mf_history").filter((k) => k !== kw)].slice(0, historyMax());
   // 写失败就回滚，避免界面显示一条实际没存下的历史记录
   if (!saveJSON("mf_history", next)) {
     toast("搜索历史保存失败：浏览器存储不可用", "error");
@@ -4316,6 +4335,14 @@ function updateFavBtn() {
     btn.setAttribute("aria-pressed", "false");
     btn.setAttribute("aria-label", "收藏当前歌曲（尚未选择歌曲）");
     btn.disabled = true;
+    // 展开面板里的收藏按钮是同一首歌的另一个视图，必须一起复位，
+    // 否则清空队列后仍显示上一首的「♥ 已收藏」。
+    const tdFavBtn = $("trackDetailFav");
+    if (tdFavBtn) {
+      tdFavBtn.textContent = "♡ 收藏";
+      tdFavBtn.setAttribute("aria-pressed", "false");
+      tdFavBtn.disabled = true;
+    }
     return;
   }
   const fav = favorites.some((f) => favKey(f) === favKey(song));
@@ -4329,6 +4356,7 @@ function updateFavBtn() {
   if (tdFavBtn) {
     tdFavBtn.textContent = fav ? "♥ 已收藏" : "♡ 收藏";
     tdFavBtn.setAttribute("aria-pressed", String(fav));
+    tdFavBtn.disabled = false;
   }
 }
 $("favBtn").onclick = () => { if (playlist[currentIndex]) toggleFavorite(playlist[currentIndex]); };
@@ -4690,36 +4718,19 @@ async function loadArtistDetail(item, type = "music") {
     // 「歌曲 / 专辑」双 Tab：对齐桌面端 artist-view Body 的 supportedMediaType
     const isAlbum = type === "album";
     if (isAlbum) {
-      // 专辑结果用卡片网格展示（不是歌曲行）
-      setCurrentList([]);
-      window.__mediaType = "album"; // 点卡片时按专辑详情打开
-      const items = window.__mediaItems = [];
-      $("content").innerHTML = `<div class="back-bar"><button class="text-btn" onclick="backToSearch()">← 返回搜索</button></div>
-        ${mediaHeaderHtml({
-          title: name,
-          platform: item.platform,
-          artwork: item.artwork || item.avatar,
-          description: item.description,
-          count: songs.length, countLabel: "专辑",
-        })}
-        <div class="artist-tabs" role="tablist" aria-label="歌手内容">
-          <button class="artist-tab" data-mt="music" role="tab" aria-selected="false">歌曲</button>
-          <button class="artist-tab active" data-mt="album" role="tab" aria-selected="true">专辑</button>
-        </div>
-        ${songs.length ? `<div class="media-grid">${songs.map((al) => {
-          const i = items.push({ ...al, platform: item.platform }) - 1;
-          return `<div class="media-card album" data-i="${i}" tabindex="0" role="button" aria-label="打开专辑：${esc(al.title || "未命名")}">
-            ${al.artwork ? `<img class="media-art" src="${escUrl(proxy(al.artwork))}" alt="" loading="lazy" data-art="media-art">` : `<div class="media-art"></div>`}
-            <div class="media-card-title">${esc(al.title || "未命名")}</div>
-            <div class="media-card-sub">${esc(al.artist || "未知歌手")}</div>
-          </div>`;
-        }).join("")}</div>` : emptyHtml("💿", "暂无专辑", "该歌手还没有专辑作品")}`;
-      bindArtistTabs(item);
-      bindMediaCards();
-      bindArtFallback($("content"));
-      bindMediaHeaderDesc();
+      // 服务端 /api/artist 已支持 page/isEnd，前端必须消费，否则只拿得到第一页
+      artistAlbumPaging = {
+        item, page: 1, isEnd: r.isEnd !== false, loading: false,
+        items: songs.map((x) => ({ ...x, platform: x.platform || item.platform })),
+      };
+      renderArtistAlbumGrid(item, name, artistAlbumPaging);
       return;
     }
+    // 从「专辑」Tab 切回「歌曲」必须清掉卡片类型：媒体卡片的点击分支是全局状态，
+    // 残留 "album" 会让之后搜索页的专辑/歌单卡片全部误打开专辑详情。
+    window.__mediaType = "";
+    window.__mediaItems = [];
+    artistAlbumPaging = null;
     setCurrentList(songs);
     $("content").innerHTML = `<div class="back-bar"><button class="text-btn" onclick="backToSearch()">← 返回搜索</button></div>
       ${mediaHeaderHtml({
@@ -4741,6 +4752,66 @@ async function loadArtistDetail(item, type = "music") {
   } catch (e) {
     if (isViewStale(vt)) return;
     toast("加载歌手作品失败：" + e.message, "error");
+  }
+}
+/** 歌手专辑分页状态（与专辑详情的 albumPaging 分开，避免互相覆盖） */
+let artistAlbumPaging = null;
+/** 渲染歌手专辑网格 + 分页底栏（首屏与「加载更多」共用） */
+function renderArtistAlbumGrid(item, name, paging) {
+  const items = paging.items;
+  setCurrentList([]);
+  window.__mediaType = "album"; // 点卡片时按专辑详情打开
+  window.__mediaItems = items.slice();
+  const more = !paging.isEnd;
+  $("content").innerHTML = `<div class="back-bar"><button class="text-btn" onclick="backToSearch()">← 返回搜索</button></div>
+    ${mediaHeaderHtml({
+      title: name,
+      platform: item.platform,
+      artwork: item.artwork || item.avatar,
+      description: item.description,
+      count: items.length, countLabel: "专辑",
+    })}
+    <div class="artist-tabs" role="tablist" aria-label="歌手内容">
+      <button class="artist-tab" data-mt="music" role="tab" aria-selected="false">歌曲</button>
+      <button class="artist-tab active" data-mt="album" role="tab" aria-selected="true">专辑</button>
+    </div>
+    ${items.length ? `<div class="media-grid">${items.map((al, i) => `
+      <div class="media-card album" data-i="${i}" tabindex="0" role="button" aria-label="打开专辑：${esc(al.title || "未命名")}">
+        ${al.artwork ? `<img class="media-art" src="${escUrl(proxy(al.artwork))}" alt="" loading="lazy" data-art="media-art">` : `<div class="media-art"></div>`}
+        <div class="media-card-title">${esc(al.title || "未命名")}</div>
+        <div class="media-card-sub">${esc(al.artist || "未知歌手")}</div>
+      </div>`).join("")}</div>` : emptyHtml("💿", "暂无专辑", "该歌手还没有专辑作品")}
+    ${more ? `<div class="load-more-wrap"><button class="load-more-btn" id="artistAlbumMore">加载更多 · 第 ${paging.page + 1} 页</button></div>`
+      : `<div class="load-more-wrap"><div class="bottom-loading-state reached-end">已到底 · 共 ${items.length} 张</div></div>`}`;
+  bindArtistTabs(item);
+  bindMediaCards();
+  bindArtFallback($("content"));
+  bindMediaHeaderDesc();
+  const btn = $("artistAlbumMore");
+  if (btn) btn.onclick = loadMoreArtistAlbums;
+}
+/** 加载歌手专辑下一页 */
+async function loadMoreArtistAlbums() {
+  const st = artistAlbumPaging;
+  if (!st || st.loading || st.isEnd) return;
+  st.loading = true;
+  const btn = $("artistAlbumMore");
+  if (btn) { btn.disabled = true; btn.textContent = "加载中..."; }
+  const vt = viewToken();
+  try {
+    const r = await api(`/api/artist?platform=${encodeURIComponent(st.item.platform)}&id=${encodeURIComponent(st.item.id)}&artist=${encodeURIComponent(JSON.stringify(st.item))}&page=${st.page + 1}&type=album`, undefined, { fresh: true });
+    if (isViewStale(vt) || artistAlbumPaging !== st) return;
+    const more = Array.isArray(r.data) ? r.data : [];
+    st.items = st.items.concat(more.map((x) => ({ ...x, platform: x.platform || st.item.platform })));
+    st.page += 1;
+    st.isEnd = r.isEnd !== false;
+    renderArtistAlbumGrid(st.item, st.item.name || st.item.title || "未知歌手", st);
+  } catch (e) {
+    if (isViewStale(vt) || artistAlbumPaging !== st) return;
+    toast("加载更多专辑失败：" + e.message, "error");
+    if (btn) { btn.disabled = false; btn.textContent = `加载更多 · 第 ${st.page + 1} 页`; }
+  } finally {
+    st.loading = false;
   }
 }
 /** 歌手详情 Tab 切换（对齐桌面端 artist-view 的 Tab.Group） */
@@ -5529,6 +5600,12 @@ function syncTrackDetailPanel(song) {
     $("trackDetailMeta").innerHTML = "";
     const a = $("trackDetailArt");
     if (a) { a.removeAttribute("src"); a.classList.remove("art-error"); }
+    // 清空播放状态必须同步派生 UI：面板展开着却写着「未选歌曲」= 一块空白占位
+    toggleTrackDetail(false);
+    ["trackDetailFav", "trackDetailDownload", "trackDetailLyric", "trackDetailComment"].forEach((id) => {
+      const b = $(id);
+      if (b) b.disabled = true;
+    });
     return;
   }
   $("trackDetailTitle").textContent = song.title || "未命名";
@@ -5546,18 +5623,22 @@ function syncTrackDetailPanel(song) {
   // 评论入口：只有音源支持 getMusicComments 时才可用（对齐桌面端 isSupportFeatureMethod 判定）
   const cBtn = $("trackDetailComment");
   if (cBtn) {
-    const support = currentSong && plugins.some((p) =>
-      p.name === currentSong.platform && Array.isArray(p.methods) && p.methods.includes("getMusicComments"));
+    const support = song && plugins.some((p) =>
+      p.name === song.platform && Array.isArray(p.methods) && p.methods.includes("getMusicComments"));
     cBtn.disabled = !support;
     cBtn.title = support ? "查看评论" : "当前音源不支持评论";
   }
   const dlBtn = $("trackDetailDownload");
-  if (dlBtn) dlBtn.style.display = song._local ? "none" : "";
+  if (dlBtn) { dlBtn.style.display = song._local ? "none" : ""; dlBtn.disabled = false; }
+  const lyBtn = $("trackDetailLyric");
+  if (lyBtn) lyBtn.disabled = false;
 }
 function toggleTrackDetail(force) {
   const panel = $("trackDetailPanel");
   if (!panel) return;
   const open = typeof force === "boolean" ? force : !trackDetailOpen;
+  // 没有当前歌时展开只会看到「未选歌曲」的空白面板
+  if (open && !currentSong) return;
   trackDetailOpen = open;
   panel.hidden = !open;
   const btn = $("trackDetailToggle");
@@ -6332,6 +6413,7 @@ audio.onerror = () => {
 };
 // 进度条：支持点击跳转 + 按住拖动预览，松开才真正 seek（避免拖动时反复 seek 卡顿）
 let seeking = false;
+let seekLastX = 0;   // 指针可能在窗口外释放，保留最后的预览位置用于提交
 function updateTime() {
   // 拖动预览期间不要被 timeupdate 覆盖，否则进度条与时间会来回抖动
   if (seeking) return;
@@ -6385,6 +6467,7 @@ $("progressWrap").addEventListener("pointerdown", (e) => {
   const d = playableDuration();
   if (!d) return;
   seeking = true;
+  seekLastX = e.clientX;
   $("progressWrap").classList.add("seeking");
   $("progressWrap").setPointerCapture(e.pointerId);
   const t = seekAt(e.clientX);
@@ -6397,26 +6480,32 @@ $("progressWrap").addEventListener("pointerdown", (e) => {
 $("progressWrap").addEventListener("pointermove", (e) => {
   const d = playableDuration();
   if (!seeking || !d) return;
+  seekLastX = e.clientX;
   const t = seekAt(e.clientX);
   $("progressFill").style.width = (t / d * 100) + "%";
   $("timeInfo").textContent = `${fmtTime(t)} / ${fmtTime(d)}`;
   showProgressTip(e.clientX, t);
 });
-const endSeek = () => {
+/** commit=true 提交最后预览位置；false 表示系统取消，只复位 UI */
+const endSeek = (commit) => {
   if (!seeking) return;
   seeking = false;
   $("progressWrap").classList.remove("seeking");
   hideProgressTip();
+  if (commit) audio.currentTime = seekAt(seekLastX);
+  // 预览期间 timeupdate 被屏蔽，收尾时必须把填充条/时间/ARIA 同步回真实播放位置，
+  // 否则取消或窗口外释放后会留下一个「进度停在 50% 但还在 12 秒处」的假进度条。
+  updateTime();
 };
 $("progressWrap").addEventListener("pointerup", (e) => {
   if (!seeking) return;
-  const t = seekAt(e.clientX);
-  endSeek();
-  audio.currentTime = t;
+  seekLastX = e.clientX;
+  endSeek(true);
 });
-$("progressWrap").addEventListener("pointercancel", endSeek);
-// 指针在窗口外释放时不会触发 pointerup，必须靠 lostpointercapture 复位，否则进度条停在预览态
-$("progressWrap").addEventListener("lostpointercapture", endSeek);
+$("progressWrap").addEventListener("pointercancel", () => endSeek(false));
+// 指针在窗口外释放时不会触发 pointerup，但会触发 lostpointercapture：
+// 此时若仍在 seeking，用最后预览位置提交，别让拖到的位置悄悄丢失。
+$("progressWrap").addEventListener("lostpointercapture", () => { if (seeking) endSeek(true); });
 // 进度条键盘可达：聚焦后 ←/→ ±5 秒、Home/End 跳到首尾。
 // 必须 stopPropagation —— 全局快捷键的 ←/→ 是切歌，不拦住会导致「跳进度」同时「换歌」。
 $("progressWrap").addEventListener("keydown", (e) => {
@@ -6680,7 +6769,12 @@ async function loadComments() {
     st.isEnd = r.isEnd !== false;
     if (!st.items.length) {
       $("commentList").innerHTML = `<div class="comment-empty">${r.error ? esc(r.error) : "还没有评论"}</div>`;
-      $("commentFooter").innerHTML = "";
+      // 上游明确报错时给重试入口；纯空评论不给（点了也只是重复请求）
+      $("commentFooter").innerHTML = r.error ? `<button class="comment-more" id="commentRetry">重试</button>` : "";
+      if (r.error) {
+        const retry = $("commentRetry");
+        if (retry) retry.onclick = () => loadComments();
+      }
       return;
     }
     $("commentList").innerHTML = st.items.map((c) => `
@@ -6688,7 +6782,7 @@ async function loadComments() {
         <div class="comment-head">
           ${c.avatar ? `<img class="comment-avatar" src="${escUrl(proxy(c.avatar))}" alt="" onerror="this.classList.add('art-error')">` : `<span class="comment-avatar comment-avatar-ph">👤</span>`}
           <span class="comment-nick">${esc(c.nickName || "匿名用户")}</span>
-          ${c.createAt ? `<span class="comment-date">${new Date(c.createAt).toLocaleDateString("zh-CN")}</span>` : ""}
+          ${Number.isFinite(Date.parse(c.createAt)) ? `<span class="comment-date">${new Date(Date.parse(c.createAt)).toLocaleDateString("zh-CN")}</span>` : ""}
         </div>
         <div class="comment-body">${esc(c.comment || "")}</div>
         ${c.like !== null && c.like !== undefined ? `<div class="comment-like">👍 ${esc(String(c.like))}</div>` : ""}
@@ -6700,13 +6794,19 @@ async function loadComments() {
     if (more) more.onclick = () => { st.page++; loadComments(); };
   } catch (e) {
     if (commentState !== st) return;
-    $("commentList").innerHTML = `<div class="comment-empty">加载失败：${esc(e.message || "未知错误")}</div>`;
-    $("commentFooter").innerHTML = `<button class="comment-more" id="commentRetry">重试</button>`;
-    const retry = $("commentRetry");
-    if (retry) retry.onclick = () => loadComments();
+    // 翻页失败不能抹掉已加载的评论：用户只是暂时拿不到下一页，
+    // 不是前面几页失效了。保留列表，只在底部提示 + 重试。
+    showCommentRetry(e.message || "未知错误", st.items.length > 0);
   } finally {
     st.loading = false;
   }
+}
+/** 评论错误提示：keepList=true 时保留已加载列表，仅在底部提示 */
+function showCommentRetry(msg, keepList) {
+  if (!keepList) $("commentList").innerHTML = `<div class="comment-empty">加载失败：${esc(msg)}</div>`;
+  $("commentFooter").innerHTML = `<div class="comment-empty">加载失败：${esc(msg)}</div><button class="comment-more" id="commentRetry">重试</button>`;
+  const retry = $("commentRetry");
+  if (retry) retry.onclick = () => loadComments();
 }
 $("commentClose").onclick = closeCommentPanel;
 $("commentScrim").onclick = closeCommentPanel;
@@ -7126,6 +7226,7 @@ document.addEventListener("keydown", (e) => {
     // 那样只会隐藏面板，遮罩会留在屏幕上挡住整个界面。
     closeLyric();
     closeQueue();
+    closeCommentPanel();
     closeSidebar();
     $("searchHistory").classList.remove("show");
     hidePlayGate();
@@ -7140,6 +7241,8 @@ document.addEventListener("keydown", (e) => {
   if (ctxOpen) return;
   // 歌词面板打开时方向键属于歌词滚动（用户手动翻词），不能被切歌快捷键抢走
   if ($("lyricPanel") && $("lyricPanel").classList.contains("open")) return;
+  // 评论面板同理：方向键用于滚动评论列表，不能切走正在评论的那首歌
+  if ($("commentPanel") && $("commentPanel").classList.contains("open")) return;
   // 焦点在按钮上时，空格/回车属于这个按钮（HTML 原生行为），不能抢来当播放快捷键。
   // 之前只判断了 INPUT/TEXTAREA/SELECT，按钮被漏掉：实测在「搜索」按钮上按空格，
   // 触发的却是播放/暂停，搜索按钮自己完全没反应。

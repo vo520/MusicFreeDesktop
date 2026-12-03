@@ -67,6 +67,11 @@
     root.style.setProperty("--dl-sw", cfg.strokeWidth + "px");
     $("dlWrap").classList.toggle("locked", !!cfg.locked);
     $("dlLock").textContent = cfg.locked ? "🔒" : "🔓";
+    // 锁定态统一在这里收敛：从存储加载、收到主窗 config、点击锁定按钮三条路径都生效。
+    // 之前只有后两条手动隐藏设置面板，刷新后按钮仍是可点的（锁了个寂寞）。
+    const setBtn = $("dlSetting");
+    if (setBtn) setBtn.disabled = !!cfg.locked;
+    if (cfg.locked) $("dlSettings").style.display = "none";
     $("dlSize").value = cfg.size;
     $("dlSizeVal").textContent = cfg.size;
     $("dlFont").value = cfg.font;
@@ -77,8 +82,10 @@
   }
 
   function render() {
-    const lines = state.lines || [];
-    const i = state.active;
+  // 外层是数组不代表元素可用：一个 [null] 就能让 .content 抛异常、歌词窗白屏
+  const lines = Array.isArray(state.lines)
+    ? state.lines.filter((l) => l && typeof l.content === "string") : [];
+  const i = state.active;
     const current = i >= 0 && lines[i] ? lines[i].content : "";
     const previous = i > 0 && lines[i - 1] ? lines[i - 1].content : "";
     const next = i >= 0 && lines[i + 1] ? lines[i + 1].content : "";
@@ -118,8 +125,7 @@
         if (typeof msg.cfg.stroke === "string" && /^#[0-9a-fA-F]{6}$/.test(msg.cfg.stroke)) cfg.stroke = msg.cfg.stroke;
         if (typeof msg.cfg.locked === "boolean") cfg.locked = msg.cfg.locked;
         saveCfg();
-        applyCfg();
-        if (cfg.locked) $("dlSettings").style.display = "none";
+        applyCfg(); // 锁定态的按钮/面板/把手状态统一在 applyCfg 收敛
       }
     };
   } else {
@@ -133,6 +139,7 @@
   $("dlClose").onclick = () => { send({ type: "command", action: "close" }); try { window.close(); } catch {} };
 
   $("dlSetting").onclick = () => {
+    if (cfg.locked) return;
     const box = $("dlSettings");
     box.style.display = box.style.display === "none" ? "flex" : "none";
   };
@@ -140,7 +147,6 @@
     cfg.locked = !cfg.locked;
     saveCfg();
     applyCfg();
-    if (cfg.locked) $("dlSettings").style.display = "none";
     send({ type: "config", cfg });
   };
 
