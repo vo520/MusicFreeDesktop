@@ -71,10 +71,23 @@
     // 之前只有后两条手动隐藏设置面板，刷新后按钮仍是可点的（锁了个寂寞）。
     const setBtn = $("dlSetting");
     if (setBtn) setBtn.disabled = !!cfg.locked;
-    if (cfg.locked) $("dlSettings").style.display = "none";
+    // 锁定时收起面板；解锁时恢复 —— 只在锁定态设 none 的话，
+    // 解锁后面板仍留在隐藏态，用户要点两次设置按钮才看得到（内联 display 覆盖了 CSS 的 flex）。
+    // 但解锁时只在「面板是被锁定藏起来的」状态下恢复：
+    // 用户自己点设置按钮关闭的面板，不能被异步的 config 推送顶开。
+    const panel = $("dlSettings");
+    if (panel) {
+      if (cfg.locked) { panel.style.display = "none"; panel.dataset.hiddenByLock = "1"; }
+      else if (panel.dataset.hiddenByLock === "1") {
+        panel.style.display = "flex";
+        delete panel.dataset.hiddenByLock;
+      }
+    }
     $("dlSize").value = cfg.size;
     $("dlSizeVal").textContent = cfg.size;
-    $("dlFont").value = cfg.font;
+    // select 只能接受白名单里的值：赋一个不存在的值会把 select 置空（选项不匹配）
+    const fontEl = $("dlFont");
+    if (fontEl) fontEl.value = FONT_CHOICES.indexOf(cfg.font) >= 0 ? cfg.font : "";
     $("dlColor").value = cfg.color;
     $("dlStroke").value = cfg.stroke;
     $("dlStrokeWidth").value = cfg.strokeWidth;
@@ -154,7 +167,12 @@
     const el = $(id);
     if (!el) return;
     el.oninput = () => {
-      cfg[key] = parse ? parse(el.value) : el.value;
+      const next = { ...cfg };
+      next[key] = parse ? parse(el.value) : el.value;
+      // 推出去前先过一遍 sanitizeCfg：主窗口会把收到的 cfg 直接落盘到 mf_dl_config。
+      // 原始输入绕过校验的话（Number("") → 0、select 值被外部改成白名单外），
+      // 坏值会写进主窗口的配置，桌面歌词窗自己下次加载能自愈，主窗口读到的却是坏的。
+      cfg = sanitizeCfg(next);
       saveCfg();
       applyCfg();
       send({ type: "config", cfg });

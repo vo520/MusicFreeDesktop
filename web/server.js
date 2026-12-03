@@ -1088,9 +1088,12 @@ app.post("/api/url", async (req, res) => {
     let result = await withTimeout(plugin.instance.getMediaSource(song, quality));
     if (!result?.url) return res.status(404).json({ error: "未找到音源（可能需要 VIP 或已下架）" });
     // 处理「二次解析 API」型音源（如 Z·哔哩哔哩返回 suol.cc 的解析接口）
-    result = await resolveMediaUrl(result);
+    // 这两步都是网络请求（代理解析、HEAD 探测），必须各自加超时：
+    // withTimeout 只包住了插件调用，上游解析接口或音频站挂住时整个请求会无限期挂着，
+    // 浏览器 fetch 一直等 → 播放条永远停在「解析中」，用户连失败提示都看不到。
+    result = await withTimeout(resolveMediaUrl(result), 12000);
     if (result.resolveNote) console.warn("[url] 二次解析提示:", result.resolveNote, result.url);
-    const size = await probeAudioSize(result.url, result.headers || {});
+    const size = await withTimeout(probeAudioSize(result.url, result.headers || {}), 8000);
     const trial = judgeTrial(result.url, size, toSeconds(song?.duration));
     res.json({ ...result, isTrial: trial, fileSize: size || undefined });
   } catch (e) {
@@ -1164,8 +1167,10 @@ app.post("/api/url-alt", async (req, res) => {
         if (!p || typeof p.instance.getMediaSource !== "function") return null;
         let result = await withTimeout(p.instance.getMediaSource(c.song, quality), 12000);
         if (!result?.url) return null;
-        result = await resolveMediaUrl(result);
-        const size = await probeAudioSize(result.url, result.headers || {});
+        // 同样要加超时：换源候选接口在后台批量探测候选音源，
+        // 某一步挂住会让整个 /api/url-alt 无限期挂着，前端换源面板一直转圈。
+        result = await withTimeout(resolveMediaUrl(result), 12000);
+        const size = await withTimeout(probeAudioSize(result.url, result.headers || {}), 8000);
         if (judgeTrial(result.url, size, toSeconds(c.song.duration))) return null;
         return {
           platform: c.platform,

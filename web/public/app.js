@@ -1441,6 +1441,21 @@ function clearApiCache() {
   } catch { /* ignore */ }
 }
 
+/**
+ * API 请求超时（毫秒）。
+ *
+ * 为什么必须有：浏览器发起的 fetch 可以无限期挂起（网络半开、代理不响应、
+ * 服务端某一步卡住）。挂着不返回时，调用方的「解析中」状态永远不会结束，
+ * 用户看不到失败提示、也点不了换源 —— 界面看起来像死了。
+ *
+ * 取值 45 秒：要大于服务端的最坏耗时，否则会出现「服务端刚好还在努力、
+ * 前端已经放弃」的误报（用户看到超时，其实再等一会儿就能拿到地址）。
+ * 服务端 /api/url 的串联上限是 插件 15s + 代理解析 12s + 音频探测 8s = 35s，
+ * /api/url-alt 还要更久（多音源候选并发探测）。
+ * 前端只负责兜底「彻底挂死」的情况，不该抢在服务端之前放弃。
+ */
+const API_TIMEOUT_MS = 45000;
+
 async function api(url, options, opts = {}) {
   const cacheUrl = url;       // 缓存 key 始终用原始 URL，刷新后覆盖旧值
   const cacheOptions = options;
@@ -1460,8 +1475,26 @@ async function api(url, options, opts = {}) {
   }
   let res;
   try {
-    res = await fetch(fetchUrl, fetchOptions);
+    // fetch 必须带超时：浏览器发起的请求可以无限期挂起（网络半开、代理不响应、
+    // 服务端某步卡住）。挂着不返回时，调用方的「解析中」状态永远不结束，
+    // 用户既看不到失败提示也点不了换源 —— 界面像死了。
+    // 超时用 AbortController 实现（fetch 原生支持 signal）。
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), API_TIMEOUT_MS);
+    try {
+      res = await fetch(fetchUrl, { ...fetchOptions, signal: ctrl.signal });
+    } finally {
+      clearTimeout(timer);
+    }
   } catch (e) {
+    // 超时要与「网络不通」区分开：AbortError 是我们自己主动中止的，
+    // 报成「网络连接失败」会让用户去查网线，而真实原因是服务端太慢。
+    if (e && (e.name === "AbortError" || e.code === 20)) {
+      const err = new Error("请求超时，请稍后重试");
+      err.status = 504;
+      err.timeout = true;
+      throw err;
+    }
     // fetch 抛错 = 网络层失败（断网/离线/DNS 失败/CORS），
     // 原样抛出的 "Failed to fetch" 对用户毫无意义。
     // 包成 Error 并带上 status=0，让调用方能区分「网络不通」与「资源失效(404)」。
@@ -7215,8 +7248,11 @@ if (dlChannel) {
       else if (msg.action === "toggle") $("playBtn").click();
       else if (msg.action === "close") { dlWindow = null; toast("桌面歌词已关闭"); }
     } else if (msg.type === "config") {
-      // 歌词窗口改了字号/颜色，同源 localStorage 直接共享；写回是为了让设置页能读到
-      saveJSON("mf_dl_config", msg.cfg || {});
+      // 歌词窗口改了字号/颜色，同源 localStorage 直接共享；写回是为了让设置页能读到。
+      // 落盘前必须校验形状：msg.cfg 来自另一个窗口，不能无条件信任。
+      // 桌面歌词窗自己会 sanitizeCfg，但主窗这边也要挡一层 —— 纵深防御，
+      // 否则一个坏配置会永久留在 mf_dl_config 里（桌面歌词窗能自愈，主窗读到的却是坏的）。
+      saveJSON("mf_dl_config", sanitizeDlConfig(msg.cfg));
     } else if (msg.type === "bye") {
       // 歌词窗自行关闭（beforeunload 广播）时同步清掉主窗引用与待推送的定时器，
       // 否则主窗仍以为弹窗活着，后续每次歌词行变化都会做一次无效推送。
@@ -7661,12 +7697,36 @@ function applyLyricFont() {
   }
   announce(`歌词字号 ${lyricFontSize}px`);
 }
+/**
+ * 桌面歌词窗配置的形状校验（主窗侧副本）。
+ * 与 desktop-lyric.js 的 sanitizeCfg 保持同一套规则：
+ * 数值有区间、颜色必须 #rrggbb、字体在白名单内、locked 必须是布尔。
+ * 目的是：外部写进 mf_dl_config 的坏值在这里就被挡掉，不会一路传到界面。
+ */
+const DL_FONT_CHOICES = ["", "PingFang SC, -apple-system, sans-serif", "Microsoft YaHei, sans-serif",
+  "Songti SC, serif", "KaiTi, serif", "Arial, sans-serif"];
+function sanitizeDlConfig(raw) {
+  const c = raw && typeof raw === "object" && !Array.isArray(raw) ? raw : {};
+  const num = (v, min, max, def) => {
+    if (v === null || v === undefined || v === "") return def;
+    const n = Number(v);
+    return Number.isFinite(n) ? Math.min(max, Math.max(min, Math.round(n))) : def;
+  };
+  const hex = (v, def) => (typeof v === "string" && /^#[0-9a-f]{6}$/i.test(v) ? v : def);
+  return {
+    size: num(c.size, 16, 80, 48),
+    font: DL_FONT_CHOICES.indexOf(c.font) >= 0 ? c.font : "",
+    color: hex(c.color, "#ffffff"),
+    stroke: hex(c.stroke, "#000000"),
+    strokeWidth: num(c.strokeWidth, 0, 8, 3),
+    locked: typeof c.locked === "boolean" ? c.locked : false,
+  };
+}
+
 /** 把主窗的歌词字号/配色推给桌面歌词窗（它有自己的一套配置存储） */
 function syncLyricWindowStyle() {
   if (!dlChannel) return;
-  let cfg = loadJSON("mf_dl_config", {});
-  if (!cfg || typeof cfg !== "object" || Array.isArray(cfg)) cfg = {};
-  cfg = { ...cfg, color: lyricColor, stroke: lyricStroke };
+  const cfg = { ...sanitizeDlConfig(loadJSON("mf_dl_config", {})), color: lyricColor, stroke: lyricStroke };
   saveJSON("mf_dl_config", cfg);
   try { dlChannel.postMessage({ type: "config", from: MINI_TAB_ID, cfg }); } catch { /* 窗口已关 */ }
 }
@@ -7676,14 +7736,13 @@ function syncLyricWindowStyle() {
  * 状态存在 mf_dl_config.locked —— 桌面歌词窗自己也用这个键。
  */
 function desktopLyricLocked() {
-  const cfg = loadJSON("mf_dl_config", {});
-  return !!(cfg && typeof cfg === "object" && !Array.isArray(cfg) && cfg.locked === true);
+  return sanitizeDlConfig(loadJSON("mf_dl_config", {})).locked;
 }
 /** 设置锁定状态并推给歌词窗 */
 function setDesktopLyricLocked(v) {
-  let cfg = loadJSON("mf_dl_config", {});
-  if (!cfg || typeof cfg !== "object" || Array.isArray(cfg)) cfg = {};
-  cfg = { ...cfg, locked: !!v };
+  // 读-改-写前先过校验：mf_dl_config 可能被外部写成坏形状，
+  // 直接 {...cfg} 展开会把坏值原样带回去。校验后写回的是干净配置。
+  const cfg = { ...sanitizeDlConfig(loadJSON("mf_dl_config", {})), locked: !!v };
   saveJSON("mf_dl_config", cfg);
   if (dlChannel) {
     try { dlChannel.postMessage({ type: "config", from: MINI_TAB_ID, cfg }); } catch { /* 窗口已关 */ }

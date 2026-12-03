@@ -48,6 +48,16 @@ const CSS = fs.readFileSync(path.join(__dirname, '..', 'public', 'desktop-lyric.
     await sleep(100);
     ck.ok(!(await cdp.evaluate(`document.querySelector('#dlSetting').disabled`)), '解锁后设置按钮恢复');
     ck.ok(await cdp.evaluate(`getComputedStyle(document.querySelector('#dlResize')).display`) !== 'none', '解锁后缩放把手可见');
+    // 解锁时 applyCfg 会把「被锁定藏起」的面板恢复显示（hiddenByLock 标记），
+    // 所以此时面板可能已经是 flex。语义上要验证的是「解锁后面板可用」，
+    // 而不是「点一次按钮后一定是 flex」—— 再点一次会把已显示的面板关掉。
+    const disp = await cdp.evaluate(`document.querySelector('#dlSettings').style.display`);
+    ck.ok(disp === 'flex' || disp === '', '解锁后设置面板可见（未隐藏）', disp);
+    // 显式走一遍「点设置按钮」的路径：先确保关闭，再点开
+    await cdp.evaluate(`(() => {
+      const box = document.querySelector('#dlSettings');
+      if (box.style.display !== 'none') box.style.display = 'none';
+    })()`);
     await cdp.evaluate(`document.querySelector('#dlSetting').click()`);
     ck.ok(await cdp.evaluate(`document.querySelector('#dlSettings').style.display`) === 'flex', '解锁后可打开设置面板');
 

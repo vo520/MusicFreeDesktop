@@ -23,6 +23,10 @@
     // 这里只用于封面，所以 data: 只放行图片，与 app.js 的 proxy 形成纵深防御。
     const lower = u.toLowerCase().replace(/[\s\u0000-\u001f]/g, "");
     if (/^(javascript|vbscript|file):/.test(lower)) return "";
+    // data:image/svg+xml 必须单独挡掉：SVG 能内嵌 <script>，
+    // 赋给 backgroundImage 的 url() 时在部分浏览器会执行。
+    // app.js 的 proxy 早就挡了这条，这里补齐 —— 同一工具函数复制到多文件时每个都要审。
+    if (/^data:image\/svg\+xml/.test(lower)) return "";
     if (/^data:image\//.test(lower)) return u;
     if (/^data:/.test(lower)) return "";
     return "/api/proxy?url=" + encodeURIComponent(u);
