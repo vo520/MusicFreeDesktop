@@ -955,12 +955,16 @@ function fmtTime(s) {
 function proxy(url, referer) {
   const u = String(url || "");
   if (!u) return "";
-  if (/^data:/i.test(u) || u.startsWith("/api/") || u.startsWith("blob:")) return u;
   // 伪协议不进代理：服务端虽会 400 拒绝（无 XSS 风险），但这会产生无意义请求 +
   // console 错误。在生成代理 URL 的最上游挡掉，与 escUrl 形成纵深防御。
+  // 判据必须放在 data: 直通之前：原实现先短路 data:，导致后面的「非图片 data: 返回空」
+  // 永远执行不到 —— 文档/脚本型 data: URI 被赋给 a.href 会打开可执行页面。
   const lower = u.toLowerCase().replace(/[\s\u0000-\u001f]/g, "");
   if (/^(javascript|vbscript|file):/.test(lower)) return "";
-  if (/^data:/.test(lower) && !/^data:image\//.test(lower)) return "";
+  if (/^data:(text\/html|text\/javascript|application\/javascript|image\/svg\+xml)/.test(lower)) return "";
+  // 内联图片/音频、本站代理地址与 blob 不需要再包一层；其它 data: 保持直通
+  // （插件可能返回 data:audio/mpeg 内联音源，包进代理反而 400）。
+  if (/^data:/i.test(u) || u.startsWith("/api/") || u.startsWith("blob:")) return u;
   return `/api/proxy?url=${encodeURIComponent(u)}${referer ? "&referer=" + encodeURIComponent(referer) : ""}`;
 }
 
@@ -1353,7 +1357,9 @@ function dropCacheEntry(key) {
 }
 function cacheWrite(url, options, data) {
   const ttl = API_TTL[cachePath(url)];
-  if (!ttl || data == null || data.error) return;
+  // _allFailed 表示「找到候选但上游全挂了」，与 error 同理不能缓存：
+  // 缓存它会让故障恢复后 10 分钟内点「候选切换」仍然拿到空列表。
+  if (!ttl || data == null || data.error || data._allFailed) return;
   // 结构不对的数据不写进缓存：坏数据一旦落盘，会在 TTL 内一直生效，
   // 让应用进入「缓存自愈不了」的状态（用户刷新多少次都没用）。
   if (!isCacheShapeValid(url, data)) return;
@@ -6995,8 +7001,21 @@ async function loadComments() {
     // 期间用户可能换了歌或关了面板：过期响应不落盘
     if (commentState !== st) return;
     const list = Array.isArray(r.data) ? r.data : [];
-    st.items = st.items.concat(list);
-    st.isEnd = r.isEnd !== false;
+    // 不能复用 freshPagedItems()：它按 favKey 去重，评论没有 platform/title/artist，
+    // 所有缺 id 的评论会被合并成同一条。评论用自己的键：id 优先，退化为内容指纹。
+    const ckey = (c) => String(c?.id || "") || `${c?.nickName || ""}|${c?.createAt || 0}|${c?.comment || ""}`;
+    const seen = new Set(st.items.map(ckey));
+    const fresh = list.filter((c) => {
+      if (!c || typeof c !== "object" || !c.comment) return false;
+      const k = ckey(c);
+      if (seen.has(k)) return false;
+      seen.add(k);
+      return true;
+    });
+    st.items = st.items.concat(fresh);
+    // 空页也要终止：部分上游忽略 page 参数、每页都返回同一批评论，
+    // 不去重且不终止时「加载更多」会变成永远点不完的按钮。
+    st.isEnd = r.isEnd === true || fresh.length === 0;
     if (!st.items.length) {
       $("commentList").innerHTML = `<div class="comment-empty">${r.error ? esc(r.error) : "还没有评论"}</div>`;
       // 上游明确报错时给重试入口；纯空评论不给（点了也只是重复请求）

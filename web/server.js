@@ -557,6 +557,11 @@ function cachedList(ttl) {
         // 并发闸门：已在刷新的后台请求太多就跳过本次刷新。
         // 跳过后 listRefreshing 不加这个 key，下次用户请求会再尝试（数据会自然过期）。
         if (bgRefreshActive >= MAX_BG_REFRESH) {
+          // 这里返回的仍是「旧数据」，必须标记为 returningCache。
+          // 漏掉标记会让 res.json 拦截器把它当新结果写回并重置 ts ——
+          // 后台刷新名额长期被占满时，过期缓存的 TTL 会被每次请求无限续命，
+          // 用户永远拿不到新数据（stale-while-revalidate 彻底饿死）。
+          returningCache = true;
           return res.json(hit.data);
         }
         const bgToken = {};
@@ -1085,7 +1090,11 @@ app.post("/api/url-alt", async (req, res) => {
         if (judgeTrial(result.url, size, toSeconds(c.song.duration))) return null;
         return {
           platform: c.platform,
-          song: {
+          // 必须保留插件私有字段：B站换源靠 bvid/cid/aid 定位视频，
+          // 这里手工挑字段会把它们全丢掉 —— 换源结果能播一次，
+          // 但用户随后切音质时 /api/url 收到精简 song 就报「缺少视频 BV 号」。
+          // keepPluginFields 同时过滤 __proto__ 等危险键。
+          song: keepPluginFields(c.song, {
             id: c.song.id,
             // song 内必须带 platform：前端切音质时用 song.platform 请求 /api/url，
             // 缺失会传 platform=undefined → 后端返回「插件不支持播放」，换源后无法切音质。
@@ -1096,7 +1105,7 @@ app.post("/api/url-alt", async (req, res) => {
             artwork: c.song.artwork || "",
             duration: toSeconds(c.song.duration),
             _songId: c.song._songId,
-          },
+          }),
           url: result.url,
           headers: result.headers || {},
           fileSize: size || undefined,
@@ -1108,8 +1117,12 @@ app.post("/api/url-alt", async (req, res) => {
     }),
   );
   const data = checked.filter(Boolean).slice(0, 6);
-  if (cacheGeneration === altGen) cacheSet(altCache, key, { data, ts: Date.now() });
-  res.json({ data });
+  // 找到候选却全部取源失败 = 上游临时故障，不是「这首歌没有可用音源」。
+  // 缓存这种空结果会让用户在故障恢复后的 5 分钟内点「候选切换」仍然拿到空列表
+  // （对照 /api/search 的 _allFailed：全源失败一律不缓存）。
+  const allFailed = candidates.length > 0 && data.length === 0;
+  if (!allFailed && cacheGeneration === altGen) cacheSet(altCache, key, { data, ts: Date.now() });
+  res.json({ data, ...(allFailed ? { _allFailed: true } : {}) });
 });
 
 /** 获取歌词 */
@@ -1861,11 +1874,11 @@ app.get("/api/proxy", async (req, res) => {
   if (!isAllowedProxyHost(host)) return res.status(403).send("host not allowed");
   // 限制 Referer/UA 只能来自本服务生成的合法值，避免任意注入
   const referer = getParam("referer");
-  let safeReferer = "https://music.163.com/";
+  let requestedReferer = "https://music.163.com/";
   if (referer) {
     try {
       const ru = new URL(referer);
-      if (/^https?:$/.test(ru.protocol)) safeReferer = referer;
+      if (/^https?:$/.test(ru.protocol)) requestedReferer = referer;
     } catch { /* 用默认值 */ }
   }
   // 部分图床有防盗链策略，两种方向都踩过坑：
@@ -1878,24 +1891,31 @@ app.get("/api/proxy", async (req, res) => {
   };
   // 这些域名必须「不带 Referer」，否则上游直接 403
   const STRIP_REFERER_HOSTS = ["maoercdn.com"];
-  let stripReferer = false;
-  for (const domain of STRIP_REFERER_HOSTS) {
-    if (host === domain || host.endsWith("." + domain)) { stripReferer = true; break; }
-  }
-  for (const [domain, ref] of Object.entries(HOST_REFERER)) {
-    if (host === domain || host.endsWith("." + domain)) { safeReferer = ref; break; }
-  }
+  // 防盗链规则必须按「当前这一跳的 host」计算，不能在入口算一次就固定：
+  // Audius 封面从 audius.co 302 到 imagedelivery.net（必须带 udio.com 的 Referer），
+  // 猫耳 CDN 也可能是重定向目标（必须完全不带 Referer）。沿用入口 host 的规则
+  // 会把上一家的 Referer 带给下一家 → 上游 403，表现为「封面有时灰、有时正常」。
+  const refererFor = (hostname) => {
+    const h = String(hostname || "").toLowerCase();
+    for (const domain of STRIP_REFERER_HOSTS) {
+      if (h === domain || h.endsWith("." + domain)) return null;
+    }
+    for (const [domain, ref] of Object.entries(HOST_REFERER)) {
+      if (h === domain || h.endsWith("." + domain)) return ref;
+    }
+    return requestedReferer;
+  };
   try {
-    const headers = {
-      "User-Agent": getParam("ua") || "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120 Safari/537.36",
-    };
-    // 该图床带 Referer 会被 ACL 拒绝 → 完全不发 Referer 头
-    if (!stripReferer) headers.Referer = safeReferer;
-    if (req.headers.range) headers.Range = req.headers.range;
+    const ua = getParam("ua") || "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120 Safari/537.36";
     // 用原生 http/https，避免插件对 axios 全局实例的污染；重定向也要经过白名单校验
     const doRequest = (urlObj, redirects = 5) =>
       new Promise((resolve, reject) => {
         const mod = urlObj.protocol === "https:" ? https : http;
+        const headers = { "User-Agent": ua };
+        // 该图床带 Referer 会被 ACL 拒绝 → 完全不发 Referer 头
+        const ref = refererFor(urlObj.hostname);
+        if (ref) headers.Referer = ref;
+        if (req.headers.range) headers.Range = req.headers.range;
         const r = mod.get(urlObj, { headers, lookup: safeLookup }, (response) => {
           if (response.statusCode >= 300 && response.statusCode < 400 && response.headers.location && redirects > 0) {
             response.resume();

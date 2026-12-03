@@ -208,7 +208,14 @@ async function resetState(cdp) {
   await cdp.evaluate(`(() => {
     const keys = ${JSON.stringify(PREFERENCE_KEYS)};
     keys.forEach((k) => { try { localStorage.removeItem(k); } catch (e) {} });
-    try { localStorage.removeItem('mf_api_cache'); } catch (e) {}
+    // API 缓存键是动态生成的（mf_api_/api/xxx?...），不是单个 mf_api_cache。
+    // 只删一个固定键会让上一轮的搜索/歌词/播放地址缓存残留到下一轮，
+    // 于是「改了上游数据再验证」的断言读到旧值，制造假失败。
+    try {
+      Object.keys(localStorage)
+        .filter((k) => k.startsWith('mf_api_'))
+        .forEach((k) => localStorage.removeItem(k));
+    } catch (e) {}
   })()`);
   // 光删 localStorage 不够：页面内存里的偏好变量（playTriggerMode / clickMusicList 等）
   // 是在脚本加载时读进去的，不重载就还是旧值 —— 归零了却仍按旧行为跑。

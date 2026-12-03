@@ -36,9 +36,12 @@ function get(path, headers = {}) {
   ck.ok(String(stat.headers['cache-control'] || '').includes('no-store'), '静态资源不缓存');
 
   // 3) 限流后仍返回 JSON + 安全头，且不会污染其它接口
-  const burst = await Promise.all(Array.from({ length: 60 }, () => get('/api/version')));
+  // 60 个并发在机器高负载时会摊到两个 1 秒窗口，每窗都不到 RATE_MAX，
+  // 造成「限流失效」的假失败。用 120 个保证单窗必然越线（限流真失效时依然会失败）。
+  const BURST = 120;
+  const burst = await Promise.all(Array.from({ length: BURST }, () => get('/api/version')));
   const lim = burst.filter((r) => r.status === 429);
-  ck.ok(lim.length > 0, '高频请求触发限流', `${lim.length}/60`);
+  ck.ok(lim.length > 0, '高频请求触发限流', `${lim.length}/${BURST}`);
   ck.ok(lim.every((r) => { try { JSON.parse(r.text); return true; } catch { return false; } }), '限流响应是 JSON');
   ck.ok(lim.every((r) => r.headers['x-content-type-options'] === 'nosniff'), '限流响应带安全头');
 
