@@ -345,6 +345,45 @@ function sendError(res, e, fallback) {
   res.status(status).json({ error: message, status, ...(code ? { upstreamStatus: code } : {}) });
 }
 
+/**
+ * 源站参数校验：统一返回「语义正确的状态码 + 人话错误」。
+ *
+ * 之前这些情况一律返回 200 + { data: [] }，前端只能显示空态：
+ *  - 音源名不存在 → 用户以为「这个源没歌」，其实是自己传错了参数；
+ *  - 缺少必填 id → 同上。
+ * 状态码必须区分三种语义（记忆里的硬性规矩）：
+ *  400 = 请求本身不合法（缺参数 / 参数畸形）
+ *  404 = 资源不存在（音源不支持这个能力）
+ *  5xx = 临时故障（上游挂了）
+ */
+function requirePlatform(req, res) {
+  const platform = req.query.platform;
+  if (!platform || typeof platform !== "string" || !platform.trim()) {
+    res.status(400).json({ error: "缺少参数 platform（音源名称）", status: 400 });
+    return null;
+  }
+  const plugin = plugins.find((p) => p.name === platform);
+  if (!plugin) {
+    res.status(404).json({ error: `音源「${platform}」不存在`, status: 404 });
+    return null;
+  }
+  return plugin;
+}
+function requireCapability(res, plugin, method, label) {
+  if (typeof plugin.instance[method] !== "function") {
+    res.status(404).json({ error: `该音源不支持${label}`, status: 404 });
+    return false;
+  }
+  return true;
+}
+function requireParam(res, value, name) {
+  if (value === undefined || value === null || value === "") {
+    res.status(400).json({ error: `缺少参数 ${name}`, status: 400 });
+    return false;
+  }
+  return true;
+}
+
 // 列表类 GET 接口：CDN/浏览器可缓存；播放地址/换源等动态接口不缓存
 app.use((req, res, next) => {
   if (req.method === "GET" && /^\/api\/(plugins|search|recommend-tags|recommend-sheets|sheet|latest|toplists|toplist|all-toplists)$/.test(req.path)) {
@@ -920,9 +959,18 @@ function judgeTrial(url, size, durationSeconds) {
 /** 获取播放地址 */
 app.post("/api/url", async (req, res) => {
   const { platform, song, quality = "standard" } = req.body;
+  // 参数校验先于能力校验：缺参数是 400（请求不合法），
+  // 音源不存在/不支持才是 404（资源不存在）。
+  if (!platform || typeof platform !== "string" || !platform.trim()) {
+    return res.status(400).json({ error: "缺少参数 platform（音源名称）", status: 400 });
+  }
+  if (!song || typeof song !== "object" || Array.isArray(song)) {
+    return res.status(400).json({ error: "缺少参数 song（歌曲信息）", status: 400 });
+  }
   const plugin = plugins.find((p) => p.name === platform);
-  if (!plugin || typeof plugin.instance.getMediaSource !== "function") {
-    return res.status(404).json({ error: "插件不支持播放" });
+  if (!plugin) return res.status(404).json({ error: `音源「${platform}」不存在`, status: 404 });
+  if (typeof plugin.instance.getMediaSource !== "function") {
+    return res.status(404).json({ error: "该音源不支持播放", status: 404 });
   }
   try {
     let result = await withTimeout(plugin.instance.getMediaSource(song, quality));
@@ -968,7 +1016,9 @@ function titleScore(candidate, title, artist) {
 }
 app.post("/api/url-alt", async (req, res) => {
   const { title, artist, platform, quality = "standard" } = req.body;
-  if (!title) return res.json({ data: [] });
+  if (!title || typeof title !== "string" || !title.trim()) {
+    return res.status(400).json({ error: "缺少参数 title（歌名）", status: 400, data: [] });
+  }
   const key = `${title}::${artist || ""}::${platform || ""}::${quality}`;
   const altGen = cacheGeneration;
   const cached = altCache.get(key);
@@ -1037,8 +1087,15 @@ app.post("/api/url-alt", async (req, res) => {
 /** 获取歌词 */
 app.post("/api/lyric", async (req, res) => {
   const { platform, song } = req.body;
+  if (!platform || typeof platform !== "string" || !platform.trim()) {
+    return res.status(400).json({ error: "缺少参数 platform（音源名称）", status: 400, lyric: "" });
+  }
+  if (!song || typeof song !== "object" || Array.isArray(song)) {
+    return res.status(400).json({ error: "缺少参数 song（歌曲信息）", status: 400, lyric: "" });
+  }
   const plugin = plugins.find((p) => p.name === platform);
-  if (!plugin || typeof plugin.instance.getLyric !== "function") {
+  if (!plugin) return res.status(404).json({ error: `音源「${platform}」不存在`, status: 404, lyric: "" });
+  if (typeof plugin.instance.getLyric !== "function") {
     return res.json({ lyric: "" });
   }
   try {
@@ -1085,6 +1142,13 @@ function cacheSet(map, key, value, max = MAX_CACHE) {
 /** 推荐歌单分类标签（分组结构）*/
 app.get("/api/recommend-tags", cachedList(LIST_TTL["/api/recommend-tags"]), async (req, res) => {
   const { platform } = req.query;
+  if (platform) {
+    const p = plugins.find((x) => x.name === platform);
+    if (!p) return res.status(404).json({ error: `音源「${platform}」不存在`, status: 404 });
+    if (typeof p.instance.getRecommendSheetTags !== "function") {
+      return res.status(404).json({ error: "该音源不支持推荐分类", status: 404 });
+    }
+  }
   const targets = platform
     ? plugins.filter((p) => p.name === platform && typeof p.instance.getRecommendSheetTags === "function")
     : plugins.filter((p) => typeof p.instance.getRecommendSheetTags === "function");
@@ -1125,13 +1189,21 @@ app.get("/api/recommend-sheets", cachedList(LIST_TTL["/api/recommend-sheets"]), 
   const { platform, tag, page = "1" } = req.query;
   // tag 缺失/畸形都要挡住：畸形 → JSON.parse 抛错；缺失 → undefined 传给插件同样无效
   const tagItem = safeParseJsonParam(tag);
-  if (!tagItem) return res.json({ data: [], error: "tag 参数无效" });
+  if (!tagItem) {
+    return res.status(400).json({ error: "缺少参数 tag（推荐分类）", status: 400, data: [] });
+  }
   // tag 自带的 platform 才是这批分类真正所属的源；URL 的 platform 是调用方当前选着的源。
   // 两者不一致时用错插件查，必然返回空。tag 无 platform 时退回 URL 的。
   const ownerPlatform = tagItem.platform || platform;
+  if (!ownerPlatform) {
+    return res.status(400).json({ error: "缺少参数 platform（音源名称）", status: 400, data: [] });
+  }
   const ownerPlugin = plugins.find((p) => p.name === ownerPlatform);
-  if (!ownerPlugin || typeof ownerPlugin.instance.getRecommendSheetsByTag !== "function") {
-    return res.json({ data: [] });
+  if (!ownerPlugin) {
+    return res.status(404).json({ error: `音源「${ownerPlatform}」不存在`, status: 404, data: [] });
+  }
+  if (typeof ownerPlugin.instance.getRecommendSheetsByTag !== "function") {
+    return res.status(404).json({ error: "该音源不支持推荐歌单", status: 404, data: [] });
   }
   try {
     const sheetGen = cacheGeneration;
@@ -1173,51 +1245,104 @@ app.get("/api/recommend-sheets", cachedList(LIST_TTL["/api/recommend-sheets"]), 
 /** 榜单列表 */
 app.get("/api/toplists", cachedList(LIST_TTL["/api/toplists"]), async (req, res) => {
   const { platform } = req.query;
-  const plugin = plugins.find((p) => p.name === platform);
-  if (!plugin || typeof plugin.instance.getTopLists !== "function") {
-    return res.json({ data: [] });
+  if (platform) {
+    const plugin = plugins.find((p) => p.name === platform);
+    if (!plugin) return res.status(404).json({ error: `音源「${platform}」不存在`, status: 404 });
+    if (typeof plugin.instance.getTopLists !== "function") {
+      return res.status(404).json({ error: "该音源不支持榜单", status: 404 });
+    }
+    try {
+      const data = await withTimeout(plugin.instance.getTopLists());
+      const groups = safeItems(data);
+      res.json({
+        data: groups.map((g) => {
+          const sheets = Array.isArray(g?.musicSheets)
+            ? g.musicSheets
+            : Array.isArray(g?.data)
+              ? g.data
+              : [];
+          return {
+            title: g?.title || g?.name || "榜单",
+            data: sheets
+              .filter((s) => s && (s.id !== undefined || s._topId !== undefined))
+              .map((s) => ({
+                id: s.id,
+                title: s.title || s.name || "榜单",
+                description: s.description || "",
+                _topId: s._topId,
+              })),
+          };
+        }),
+      });
+    } catch (e) {
+      sendError(res, e, "加载榜单失败，请稍后再试");
+    }
+    return;
   }
-  try {
-    const data = await withTimeout(plugin.instance.getTopLists());
-    // 裁剪字段：与 /api/search 等接口保持一致，不把插件原始对象整体透传给前端。
-    // 各插件返回结构不一（musicSheets / data / list），统一拍平并只保留榜单必要字段。
-    const groups = safeItems(data);
-    res.json({
-      data: groups.map((g) => {
-        const sheets = Array.isArray(g?.musicSheets)
-          ? g.musicSheets
-          : Array.isArray(g?.data)
-            ? g.data
-            : [];
+  // 不指定音源时聚合所有支持榜单的音源（对齐桌面端「榜单广场」）
+  const capable = plugins.filter((p) => typeof p.instance.getTopLists === "function");
+  if (!capable.length) {
+    return res.json({ data: [], platforms: [] });
+  }
+  const perPlugin = await Promise.all(
+    capable.map(async (p) => {
+      try {
+        const data = await withTimeout(p.instance.getTopLists());
+        // 裁剪字段：与 /api/search 等接口保持一致，不把插件原始对象整体透传给前端。
+        // 各插件返回结构不一（musicSheets / data / list），统一拍平并只保留榜单必要字段。
+        const groups = safeItems(data);
         return {
-          title: g?.title || g?.name || "榜单",
-          data: sheets
-            .filter((s) => s && (s.id !== undefined || s._topId !== undefined))
-            .map((s) => ({
-              id: s.id,
-              title: s.title || s.name || "榜单",
-              description: s.description || "",
-              _topId: s._topId,
-            })),
+          platform: p.name,
+          groups: groups.map((g) => {
+            const sheets = Array.isArray(g?.musicSheets)
+              ? g.musicSheets
+              : Array.isArray(g?.data)
+                ? g.data
+                : [];
+            return {
+              title: g?.title || g?.name || "榜单",
+              data: sheets
+                .filter((s) => s && (s.id !== undefined || s._topId !== undefined))
+                .map((s) => ({
+                  id: s.id,
+                  title: s.title || s.name || "榜单",
+                  description: s.description || "",
+                  _topId: s._topId,
+                })),
+            };
+          }),
         };
-      }),
-    });
-  } catch (e) {
-    sendError(res, e, "加载榜单失败，请稍后再试");
+      } catch (e) {
+        // 单个音源失败不影响其它音源：聚合接口的语义是「有多少给多少」
+        const { message } = friendlyError(e, "该音源榜单暂不可用");
+        return { platform: p.name, groups: [], error: message };
+      }
+    }),
+  );
+  const ok = perPlugin.filter((x) => !x.error);
+  const failed = perPlugin.filter((x) => x.error);
+  // 全部失败时返回 502（临时故障），部分失败时正常返回并带上失败提示
+  if (!ok.length && failed.length) {
+    return res.status(502).json({ error: "所有音源的榜单都暂时不可用", status: 502, data: [], platforms: [] });
   }
+  res.json({
+    data: ok.flatMap((x) => x.groups.map((g) => ({ ...g, platform: x.platform }))),
+    platforms: ok.map((x) => x.platform),
+    ...(failed.length ? { failed: failed.map((x) => ({ platform: x.platform, error: x.error })) } : {}),
+  });
 });
 
 /** 榜单详情 */
 app.get("/api/toplist", cachedList(LIST_TTL["/api/toplist"]), async (req, res) => {
-  const { platform, id, page = "1" } = req.query;
-  const plugin = plugins.find((p) => p.name === platform);
-  if (!plugin || typeof plugin.instance.getTopListDetail !== "function") {
-    return res.json({ data: [] });
-  }
+  const { id, page = "1" } = req.query;
+  const plugin = requirePlatform(req, res);
+  if (!plugin) return;
+  if (!requireCapability(res, plugin, "getTopListDetail", "榜单详情")) return;
+  if (!requireParam(res, id, "id")) return;
   try {
     // id 缺失或畸形时不能 JSON.parse（会抛 → 500 + 内部错误信息），改回空结果
     const listItem = safeParseJsonParam(id);
-    if (!listItem) return res.json({ data: [] });
+    if (!listItem) return res.status(400).json({ error: "参数 id 格式不正确", status: 400 });
     const r = await withTimeout(plugin.instance.getTopListDetail(listItem, normalizePage(page)));
     // 不同插件返回字段不一：musicList / data / list
     // extractSongs 已统一处理 musicList/data/list 三种字段；safeItems 再挡住 null 元素
@@ -1386,8 +1511,14 @@ app.get("/api/sheet", cachedList(LIST_TTL["/api/sheet"]), async (req, res) => {
   const item = sheetItemFromQuery(req.query);
   const ownerPlatform = item.platform || platform;
   const plugin = plugins.find((p) => p.name === ownerPlatform);
-  if (!plugin || typeof plugin.instance.getMusicSheetInfo !== "function") {
-    return res.json({ data: [] });
+  if (!plugin) {
+    return res.status(404).json({ error: `音源「${ownerPlatform || "未知"}」不存在`, status: 404, data: [] });
+  }
+  // 歌单可能整个放在 sheet= 参数里（JSON 串），此时 id 可缺省
+  const hasItem = item && item.id !== undefined;
+  if (!hasItem && !requireParam(res, id, "id")) return;
+  if (typeof plugin.instance.getMusicSheetInfo !== "function") {
+    return res.status(404).json({ error: "该音源不支持歌单详情", status: 404, data: [] });
   }
   try {
     const r = await withTimeout(
@@ -1427,8 +1558,12 @@ app.get("/api/comment", cachedList(LIST_TTL["/api/comment"] || (LIST_TTL["/api/c
   const item = mediaItemFromQuery(req.query, "song");
   const ownerPlatform = item.platform || platform;
   const plugin = plugins.find((p) => p.name === ownerPlatform);
-  if (!plugin || typeof plugin.instance.getMusicComments !== "function") {
-    return res.json({ data: [], error: "该音源不支持评论", isEnd: true });
+  if (!plugin) {
+    return res.status(404).json({ error: `音源「${ownerPlatform || "未知"}」不存在`, status: 404, isEnd: true });
+  }
+  if (item.id === undefined && !requireParam(res, id, "id")) return;
+  if (typeof plugin.instance.getMusicComments !== "function") {
+    return res.status(404).json({ error: "该音源不支持评论", status: 404, isEnd: true });
   }
   try {
     const r = await withTimeout(plugin.instance.getMusicComments(item, normalizePage(page)));
@@ -1452,8 +1587,14 @@ app.get("/api/album", cachedList(LIST_TTL["/api/album"]), async (req, res) => {
   const item = mediaItemFromQuery(req.query, "album");
   const ownerPlatform = item.platform || platform;
   const plugin = plugins.find((p) => p.name === ownerPlatform);
-  if (!plugin || typeof plugin.instance.getAlbumInfo !== "function") {
-    return res.json({ data: [], album: null, error: "该音源不支持专辑详情" });
+  if (!plugin) {
+    return res.status(404).json({ error: `音源「${ownerPlatform || "未知"}」不存在`, status: 404, album: null });
+  }
+  // 专辑条目可能整个放在 album= 参数里（JSON 串），此时 id 可缺省
+  const hasItem = item && (item.id !== undefined || item.album !== undefined);
+  if (!hasItem && !requireParam(res, id, "id")) return;
+  if (typeof plugin.instance.getAlbumInfo !== "function") {
+    return res.status(404).json({ error: "该音源不支持专辑详情", status: 404, album: null });
   }
   try {
     const r = await withTimeout(plugin.instance.getAlbumInfo(item, normalizePage(page)));
@@ -1472,8 +1613,13 @@ app.get("/api/artist", cachedList(LIST_TTL["/api/artist"]), async (req, res) => 
   const item = mediaItemFromQuery(req.query, "artist");
   const ownerPlatform = item.platform || platform;
   const plugin = plugins.find((p) => p.name === ownerPlatform);
-  if (!plugin || typeof plugin.instance.getArtistWorks !== "function") {
-    return res.json({ data: [], error: "该音源不支持歌手详情" });
+  if (!plugin) {
+    return res.status(404).json({ error: `音源「${ownerPlatform || "未知"}」不存在`, status: 404 });
+  }
+  const hasItem = item && (item.id !== undefined || item.artist !== undefined);
+  if (!hasItem && !requireParam(res, id, "id")) return;
+  if (typeof plugin.instance.getArtistWorks !== "function") {
+    return res.status(404).json({ error: "该音源不支持歌手详情", status: 404 });
   }
   try {
     const r = await withTimeout(plugin.instance.getArtistWorks(item, normalizePage(page), type));
