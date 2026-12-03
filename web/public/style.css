@@ -1000,6 +1000,10 @@ body { background: linear-gradient(180deg, #fdfdfd 0%, #f7f7f9 100%); }
   /* 移出屏幕的侧边栏必须 visibility:hidden：只靠 transform 的话，
      里面的导航项/音源开关仍能被 Tab 聚焦，键盘用户会「掉进」看不见的面板。 */
   .sidebar.open { transform: translateX(0); visibility: visible; }
+  /* 抽屉打开时禁止背景滚动：遮罩上滑动不应把背后的列表滚走 */
+  body.nav-open { overflow: hidden; }
+/* 详情/歌词关联弹窗打开时同样锁住背景滚动 */
+body.dialog-open { overflow: hidden; }
   .nav-item { justify-content: flex-start; }
   .section-title span, .source-name, .sidebar-footer { display: inline; }
   .source-item { justify-content: flex-start; }
@@ -1667,7 +1671,8 @@ body { background: linear-gradient(180deg, #fdfdfd 0%, #f7f7f9 100%); }
 
 @media (max-width: 800px) {
   .queue-panel { width: 100%; }
-  .icon-text-btn { padding: 5px 6px; }
+  /* 窄屏下图标按钮默认只有 24px 高，鼠标窗口里也偏难点；统一给到 32px */
+  .icon-text-btn { padding: 5px 6px; min-height: 32px; }
 }
 @media (max-width: 460px) {
   .icon-text-btn .btn-full { display: none; }

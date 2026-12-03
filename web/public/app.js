@@ -316,6 +316,16 @@ function reorderQueue(from, to) {
   else if (from < playingIndex && insert >= playingIndex) currentIndex--;
   else if (from > playingIndex && insert <= playingIndex) currentIndex++;
   playlist.splice(insert, 0, moved);
+  // 多选是「按索引」存的，重排后必须跟着迁移到新位置，否则选中的是别的歌，
+  // 批量删除/加入歌单会作用到错误对象；Shift 连选的锚点同理。
+  const mapIndex = (i) => {
+    if (i === from) return insert;
+    if (from < i && i <= insert) return i - 1;
+    if (from > i && i >= insert) return i + 1;
+    return i;
+  };
+  queueSelection = new Set([...queueSelection].map(mapIndex));
+  if (lastQueueSelected >= 0) lastQueueSelected = mapIndex(lastQueueSelected);
   window.__songs = playlist;
   renderQueue();
   return true;
@@ -819,6 +829,45 @@ function hideModal() {
   showModal._prevFocus = null;
   if (prev && prev.isConnected) prev.focus();
 }
+
+/**
+ * 自定义弹窗（歌曲详情 / 歌词关联）共用的焦点与滚动管理。
+ * 这两个弹窗是手写 display:flex，之前绕过了 showModal 的焦点约定：
+ * 焦点进去后 Tab 会跑到被遮罩盖住的页面，关闭后也回不到原来的按钮。
+ */
+const CUSTOM_DIALOGS = ["detailBackdrop", "lyricLinkBackdrop"];
+let dialogPrevFocus = null;
+function openDialog(backdrop, focusEl) {
+  if (!backdrop) return;
+  if (backdrop.style.display === "none") {
+    dialogPrevFocus = document.activeElement && document.activeElement !== document.body ? document.activeElement : null;
+  }
+  backdrop.style.display = "flex";
+  document.body.classList.add("dialog-open");
+  if (focusEl) focusEl.focus({ preventScroll: true });
+}
+function closeDialog(backdrop) {
+  if (!backdrop || backdrop.style.display === "none") return;
+  backdrop.style.display = "none";
+  // 两个弹窗理论上互斥，但只要还有一个开着就不能解滚动锁/抢焦点。
+  if (CUSTOM_DIALOGS.some((id) => { const el = $(id); return el && el.style.display !== "none"; })) return;
+  document.body.classList.remove("dialog-open");
+  const prev = dialogPrevFocus;
+  dialogPrevFocus = null;
+  if (prev && prev.isConnected && prev.offsetParent !== null) prev.focus({ preventScroll: true });
+}
+document.addEventListener("keydown", (e) => {
+  if (e.key !== "Tab") return;
+  const open = CUSTOM_DIALOGS.map((id) => $(id)).find((el) => el && el.style.display !== "none");
+  if (!open) return;
+  const f = [...open.querySelectorAll('button, input, select, a[href], [tabindex="0"]')]
+    .filter((el) => !el.disabled && el.offsetParent !== null);
+  if (!f.length) return;
+  const first = f[0], last = f[f.length - 1];
+  if (e.shiftKey && document.activeElement === first) { e.preventDefault(); last.focus(); }
+  else if (!e.shiftKey && document.activeElement === last) { e.preventDefault(); first.focus(); }
+  else if (!open.contains(document.activeElement)) { e.preventDefault(); first.focus(); }
+});
 
 function esc(s) {
   return String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
@@ -1658,8 +1707,10 @@ function bindSourceDrag() {
     const i = list.indexOf(el);
     const rect = el.getBoundingClientRect();
     const after = e.clientY > rect.top + rect.height / 2;
-    // 拖到下半区 = 插到该元素之后 = 目标是下一个元素的下标
-    sourceDropIndex = after ? Math.min(i + 1, list.length - 1) : i;
+    // 拖到下半区 = 插到该元素之后 = 目标是下一个元素的下标。
+    // 最后一项的下半区目标是 list.length（= 追加到末尾）；clamp 到 length-1
+    // 会让它变回原下标，用户永远无法把音源拖到末尾。
+    sourceDropIndex = after ? Math.min(i + 1, list.length) : i;
     el.classList.add(after ? "drop-after" : "drop-before");
   });
   box.addEventListener("drop", (e) => {
@@ -1989,6 +2040,9 @@ $("clearSearch").onclick = () => {
 function openSidebar() {
   const sb = $("sidebar");
   sb.classList.add("open");
+  // 抽屉式侧栏（窄屏）打开时锁住背景滚动：否则在遮罩上滑动会连带滚动背后的列表，
+  // 关掉侧栏后用户已经不在原来的阅读位置。CSS 只在窄屏断点里真正生效。
+  document.body.classList.add("nav-open");
   const scrim = $("sidebarScrim");
   if (scrim) scrim.classList.add("show");
   // 打开后焦点必须进到面板里：否则键盘用户还停在被遮住的页面上，
@@ -2003,6 +2057,7 @@ function closeSidebar() {
   const sb = $("sidebar");
   const wasOpen = sb.classList.contains("open");
   sb.classList.remove("open");
+  document.body.classList.remove("nav-open");
   const scrim = $("sidebarScrim");
   if (scrim) scrim.classList.remove("show");
   // 关闭时把焦点还给打开它的按钮，否则焦点会停在已被隐藏的侧栏里。
@@ -2018,6 +2073,20 @@ function toggleSidebar() {
 }
 const sidebarScrim = $("sidebarScrim");
 if (sidebarScrim) sidebarScrim.onclick = closeSidebar;
+// 抽屉打开时 Tab 只能在侧栏内循环：否则焦点会跑到遮罩背后看不见的按钮上，
+// 用户按 Enter 会误触发被盖住的操作。与 showModal 的焦点圈约定一致。
+document.addEventListener("keydown", (e) => {
+  if (e.key !== "Tab") return;
+  const sb = $("sidebar");
+  if (!sb || !sb.classList.contains("open")) return;
+  const f = [...sb.querySelectorAll('button, input, select, a[href], [tabindex="0"]')]
+    .filter((el) => !el.disabled && el.offsetParent !== null);
+  if (!f.length) return;
+  const first = f[0], last = f[f.length - 1];
+  if (e.shiftKey && document.activeElement === first) { e.preventDefault(); last.focus(); }
+  else if (!e.shiftKey && document.activeElement === last) { e.preventDefault(); first.focus(); }
+  else if (!sb.contains(document.activeElement)) { e.preventDefault(); first.focus(); }
+});
 
 function switchView(view, opt = {}) {
   document.querySelectorAll(".nav-item").forEach((b) => b.classList.toggle("active", b.dataset.view === view));
@@ -2179,6 +2248,9 @@ $("searchTabs").addEventListener("keydown", (e) => {
   else if (e.key === "End") next = tabs.length - 1;
   else return;
   e.preventDefault();
+  // 不冒泡：document 上的全局方向键是「上一首/下一首」，
+  // 之前在分类 Tab 上按 → 会一边切分类一边跳歌。
+  e.stopPropagation();
   selectSearchType(tabs[next].dataset.type, tabs[next]);
 });
 /** 给一组 tab 绑定方向键导航（roving tabindex） */
@@ -2197,6 +2269,8 @@ function bindTablistKeys(tablist, onSelect) {
     else if (e.key === "End") next = tabs.length - 1;
     else return;
     e.preventDefault();
+    // 与搜索分类 Tab 同理：方向键属于 tablist，不能冒泡成全局切歌。
+    e.stopPropagation();
     tabs[next].focus({ preventScroll: true });
     if (onSelect) onSelect(tabs[next]);
   });
@@ -2612,6 +2686,12 @@ let ctxSong = null;
 let ctxSongs = [];
 let ctxExtra = [];
 function placeContextMenu(menu, x, y) {
+  // 记住是谁触发的菜单：关闭后要把焦点还回去，否则键盘用户按 Esc 会掉到 body，
+  // 下次 Tab 从页面顶部重新开始（与 showModal/侧栏抽屉的焦点约定保持一致）。
+  // 菜单已打开时不覆盖——那时 activeElement 可能已经在菜单项上。
+  if (menu.style.display === "none" && document.activeElement && document.activeElement !== document.body) {
+    menu._prevFocus = document.activeElement;
+  }
   menu.style.display = "flex";
   // 贴边时向内收，避免菜单超出视口被裁切
   const rect = menu.getBoundingClientRect();
@@ -2712,7 +2792,13 @@ function showSimpleContextMenu(x, y, title, items) {
 }
 function hideContextMenu() {
   const menu = $("ctxMenu");
-  if (menu) menu.style.display = "none";
+  if (menu && menu.style.display !== "none") {
+    menu.style.display = "none";
+    // 归还焦点：触发元素可能已被重绘移除，必须先检查 isConnected。
+    const prev = menu._prevFocus;
+    menu._prevFocus = null;
+    if (prev && prev.isConnected && prev.offsetParent !== null) prev.focus({ preventScroll: true });
+  }
   ctxHideSubMenu();
   ctxSong = null;
   ctxSongs = [];
@@ -2988,10 +3074,9 @@ function showSongDetail(song) {
   const fav = favorites.some((f) => favKey(f) === favKey(song));
   $("detailFav").textContent = fav ? "♥ 已收藏" : "♡ 收藏";
   $("detailDownload").style.display = song._local ? "none" : "";
-  $("detailBackdrop").style.display = "flex";
-  $("detailClose").focus();
+  openDialog($("detailBackdrop"), $("detailClose"));
 }
-function closeSongDetail() { $("detailBackdrop").style.display = "none"; detailSong = null; }
+function closeSongDetail() { closeDialog($("detailBackdrop")); detailSong = null; }
 
 // ── 表格视图与列排序（对齐桌面端 MusicList 的 6 列可排序表头）────────
 const SORT_LABELS = { title: "标题", artist: "歌手", album: "专辑", duration: "时长", platform: "音源" };
@@ -3585,7 +3670,13 @@ function importBackupFile(file) {
     let parsed;
     try {
       parsed = JSON.parse(String(reader.result));
-      if (!parsed.data || typeof parsed.data !== "object") throw new Error("文件里没有备份数据");
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new Error("备份数据格式不正确");
+      if (!parsed.data || typeof parsed.data !== "object" || Array.isArray(parsed.data)) throw new Error("备份数据格式不正确");
+      // 别把别的工具导出的 JSON（恰好有 data 字段）当成备份覆盖用户数据。
+      // 老版本备份没有 app 字段，保持兼容：只在明确写了别的来源时才拒绝。
+      if (typeof parsed.app === "string" && parsed.app !== "MusicFree Web") {
+        throw new Error("这不是 MusicFree Web 的备份文件");
+      }
     } catch (e) { return toast("备份文件无效：" + e.message, "error"); }
     // 必须与导出的 BACKUP_KEYS 用同一份白名单：只按 mf_ 前缀过滤会让备份文件
     // 写入 mf_api_* 缓存、mf_ver_checked 等非用户数据键（旧缓存被恢复后可能长期过期）。
@@ -3596,11 +3687,19 @@ function importBackupFile(file) {
       hint: "建议先导出一份当前数据再恢复。",
       buttons: [{ label: "取消" }, { label: "确认恢复", primary: true, onClick: () => {
         let ok = 0;
+        const failed = [];
         entries.forEach(([k, v]) => {
-          try { localStorage.setItem(k, typeof v === "string" ? v : JSON.stringify(v)); ok++; } catch {}
+          try { localStorage.setItem(k, typeof v === "string" ? v : JSON.stringify(v)); ok++; }
+          catch { failed.push(k); }
         });
-        toast(`已恢复 ${ok} 项，正在刷新页面`);
-        setTimeout(() => location.reload(), 900);
+        // 存储配额不足时可能只成功一部分。旧代码报「已恢复 N 项」会让用户
+        // 以为全部生效；必须点名失败键，才能知道哪部分设置没恢复。
+        if (failed.length) {
+          toast(`已恢复 ${ok} 项，${failed.length} 项写入失败：${failed.slice(0, 3).join("、")}`, "error");
+        } else {
+          toast(`已恢复 ${ok} 项，正在刷新页面`);
+        }
+        if (ok) setTimeout(() => location.reload(), 900);
       } }] });
   };
   reader.onerror = () => toast("备份文件读取失败", "error");
@@ -4656,6 +4755,23 @@ async function loadAlbumDetail(item) {
   }
 }
 
+/**
+ * 分页追加的通用收尾：按 favKey 去重，避免上游重复返回同一批歌曲；
+ * 空页（没有新内容）即使上游仍报 isEnd:false 也判为结束，
+ * 否则「加载更多」会变成一个永远点不完、每次都零新增的按钮。
+ */
+function freshPagedItems(base, incoming) {
+  const seen = new Set((base || []).map((s) => favKey(s)));
+  return (Array.isArray(incoming) ? incoming : []).filter((s) => {
+    if (!s || typeof s !== "object") return false;
+    const k = favKey(s);
+    if (seen.has(k)) return false;
+    seen.add(k);
+    return true;
+  });
+}
+function pagedEnd(r, freshCount) { return r.isEnd === true || freshCount === 0; }
+
 /** 专辑详情渲染（含底部加载状态与「加载更多」） */
 let albumPaging = null;
 function renderAlbumDetail(album, songs, paging) {
@@ -4690,10 +4806,10 @@ async function loadMoreAlbum() {
   try {
     const r = await api(`/api/album?platform=${encodeURIComponent(paging.item.platform)}&id=${encodeURIComponent(paging.item.id)}&album=${encodeURIComponent(JSON.stringify(paging.item))}&page=${paging.page + 1}`, undefined, { fresh: true });
     if (isViewStale(vt) || albumPaging !== paging) return;
-    const more = Array.isArray(r.data) ? r.data : [];
+    const more = freshPagedItems(paging.songs, r.data);
     paging.songs = paging.songs.concat(more);
     paging.page += 1;
-    paging.isEnd = r.isEnd !== false;
+    paging.isEnd = pagedEnd(r, more.length);
     setCurrentList(paging.songs);
     renderAlbumDetail(r.album || paging.item, paging.songs, paging);
   } catch (e) {
@@ -4801,10 +4917,11 @@ async function loadMoreArtistAlbums() {
   try {
     const r = await api(`/api/artist?platform=${encodeURIComponent(st.item.platform)}&id=${encodeURIComponent(st.item.id)}&artist=${encodeURIComponent(JSON.stringify(st.item))}&page=${st.page + 1}&type=album`, undefined, { fresh: true });
     if (isViewStale(vt) || artistAlbumPaging !== st) return;
-    const more = Array.isArray(r.data) ? r.data : [];
-    st.items = st.items.concat(more.map((x) => ({ ...x, platform: x.platform || st.item.platform })));
+    const more = freshPagedItems(st.items, r.data)
+      .map((x) => ({ ...x, platform: x.platform || st.item.platform }));
+    st.items = st.items.concat(more);
     st.page += 1;
-    st.isEnd = r.isEnd !== false;
+    st.isEnd = pagedEnd(r, more.length);
     renderArtistAlbumGrid(st.item, st.item.name || st.item.title || "未知歌手", st);
   } catch (e) {
     if (isViewStale(vt) || artistAlbumPaging !== st) return;
@@ -5332,10 +5449,10 @@ async function loadMoreToplist() {
   try {
     const r = await api(`/api/toplist?platform=${encodeURIComponent(paging.platform)}&id=${encodeURIComponent(JSON.stringify(paging.list))}&page=${paging.page + 1}`, undefined, { fresh: true });
     if (isViewStale(vt) || toplistPaging !== paging) return;
-    const more = Array.isArray(r.data) ? r.data : [];
+    const more = freshPagedItems(paging.songs, r.data);
     paging.songs = paging.songs.concat(more);
     paging.page += 1;
-    paging.isEnd = r.isEnd !== false;
+    paging.isEnd = pagedEnd(r, more.length);
     setCurrentList(paging.songs);
     renderToplistDetail(paging.list, paging.platform, paging.songs, paging);
   } catch (e) {
@@ -5931,10 +6048,14 @@ $("queueBatchRemove").onclick = () => {
   const idx = [...queueSelection].filter((i) => i >= 0 && i < playlist.length).sort((a, b) => b - a);
   if (!idx.length) return;
   // 从后往前删，否则删前面的会让后面的索引整体前移，删错行
+  const currentRemoved = queueSelection.has(currentIndex);
+  const removedBefore = idx.filter((i) => i < currentIndex).length;
   idx.forEach((i) => playlist.splice(i, 1));
   window.__songs = playlist;
-  // 当前播放项被删掉时把索引指到相邻项，避免 currentIndex 指向错位
-  if (currentIndex >= playlist.length) currentIndex = playlist.length - 1;
+  // 与单条移除保持一致：当前播歌被删掉时不打断播放，也不把高亮挪到相邻的歌上。
+  // 之前只在 currentIndex 越界时才修正，删中间的当前歌会让高亮静默跳到下一首。
+  if (currentRemoved || !playlist.length) currentIndex = -1;
+  else currentIndex -= removedBefore;
   clearQueueSelection();
   renderQueue();
   toast(`已移出 ${idx.length} 首`);
@@ -6055,6 +6176,12 @@ $("ctxMenu").addEventListener("keydown", (e) => {
     if (el && el.classList.contains("ctx-item-parent")) {
       e.preventDefault();
       const sub = $("ctxSubMenu");
+      // 子菜单原本只在 hover 时展开，纯键盘用户聚焦父项后按 → 什么都不会发生。
+      // 键盘路径下主动展开一次，再聚焦首项。
+      if (sub && sub.style.display === "none") {
+        ctxShowSubMenu(el, window.__ctxSheetItems || []);
+        el.setAttribute("aria-expanded", "true");
+      }
       if (sub && sub.style.display !== "none") {
         const first = sub.querySelector(".ctx-item");
         if (first) first.focus();
@@ -6199,10 +6326,9 @@ function openLyricLink(song) {
   $("lyricLinkUnlinkWrap").style.display = linked ? "flex" : "none";
   $("lyricLinkInput").value = "";
   $("lyricLinkList").innerHTML = "";
-  $("lyricLinkBackdrop").style.display = "flex";
-  $("lyricLinkInput").focus();
+  openDialog($("lyricLinkBackdrop"), $("lyricLinkInput"));
 }
-function closeLyricLink() { $("lyricLinkBackdrop").style.display = "none"; lyricLinkSong = null; }
+function closeLyricLink() { closeDialog($("lyricLinkBackdrop")); lyricLinkSong = null; }
 async function searchLyricSource() {
   const kw = $("lyricLinkInput").value.trim();
   if (!kw) return toast("请输入歌名或歌手");
@@ -6694,6 +6820,11 @@ if (dlChannel) {
     } else if (msg.type === "config") {
       // 歌词窗口改了字号/颜色，同源 localStorage 直接共享；写回是为了让设置页能读到
       saveJSON("mf_dl_config", msg.cfg || {});
+    } else if (msg.type === "bye") {
+      // 歌词窗自行关闭（beforeunload 广播）时同步清掉主窗引用与待推送的定时器，
+      // 否则主窗仍以为弹窗活着，后续每次歌词行变化都会做一次无效推送。
+      dlWindow = null;
+      if (dlTimer) { clearTimeout(dlTimer); dlTimer = 0; }
     }
   };
 }
@@ -6860,9 +6991,19 @@ if (miniChannel) {
       else if (msg.action === "toggle") $("playBtn").click();
       else if (msg.action === "close") { miniWindow = null; toast("迷你播放器已关闭"); }
       else if (msg.action === "focus") window.focus();
-    } else if (msg.type === "bye") { miniWindow = null; }
+    } else if (msg.type === "bye") {
+      miniWindow = null;
+      if (miniTimer) { clearTimeout(miniTimer); miniTimer = 0; }
+    }
   };
 }
+// 主窗口刷新/关闭时让两个弹窗一起退出。弹窗侧收到 bye 会自行 close；
+// 少了这一步，F5 后屏幕上会留下显示旧歌词/旧封面的孤儿窗口，
+// 它发出的控制命令还会因归属标识不匹配而被新页面忽略（按钮点了没反应）。
+window.addEventListener("beforeunload", () => {
+  if (dlChannel) { try { dlChannel.postMessage({ type: "bye", from: MINI_TAB_ID }); } catch {} }
+  if (miniChannel) { try { miniChannel.postMessage({ type: "bye", from: MINI_TAB_ID }); } catch {} }
+});
 const openMiniBtn = $("openMini");
 if (openMiniBtn) openMiniBtn.onclick = openMiniWindow;
 
@@ -7221,6 +7362,7 @@ document.addEventListener("keydown", (e) => {
     hideModal();
     hideContextMenu();
     closeSongDetail();
+    closeLyricLink();
     closePicker();
     // 必须走 closeLyric()/closeSidebar()，不能直接 classList.remove("open")：
     // 那样只会隐藏面板，遮罩会留在屏幕上挡住整个界面。
