@@ -2015,25 +2015,10 @@ body.dialog-open { overflow: hidden; }
 .song-list.table-mode .row-fav { opacity: .85; }
 .song-list.table-mode .play-hint { text-align: center; }
 
-@media (max-width: 720px) {
-  /* 窄屏表格放不下 6 列，隐藏专辑与音源列（排序按钮仍在设置里可达） */
-  .song-table-head, .song-list.table-mode .song-row {
-    grid-template-columns: 26px minmax(90px, 1.4fr) minmax(60px, 1fr) 52px 30px 24px;
-  }
-  .song-table-head .th[data-sort="album"], .song-table-head .th[data-sort="platform"],
-  .song-list.table-mode .cell-album, .song-list.table-mode .cell-platform,
-  .song-list.table-mode .song-art { display: none; }
-  /* 窄屏已经隐藏音源列；这里只需再处理用户额外隐藏时长的组合 */
-  .song-table-head.hide-duration,
-  .song-list.table-mode.hide-duration .song-row,
-  .song-table-head.hide-duration.hide-platform,
-  .song-list.table-mode.hide-duration.hide-platform .song-row {
-    grid-template-columns: 26px minmax(90px, 1.4fr) minmax(60px, 1fr) 30px 24px;
-  }
-}
-/* 类选择器的 display:grid 会盖掉 [hidden] 的 UA 样式，必须显式声明 */
 /* 隐藏列（对齐桌面端 musicListColumnsShown）：只收 grid 轨道，DOM 节点保留，
-   否则排序重排与 data-i 索引会因为单元格数量不一致而错位。 */
+   否则排序重排与 data-i 索引会因为单元格数量不一致而错位。
+   ⚠ 必须放在窄屏媒体查询之前：这些选择器与窄屏的 .song-table-head 同特异性，
+   写在其后会覆盖窄屏的轨道定义 —— 实测窄屏下表头 7 格、行 6 格，最后一列错位。 */
 .song-table-head.hide-duration,
 .song-list.table-mode.hide-duration .song-row {
   grid-template-columns: 30px 34px minmax(120px, 1.6fr) minmax(80px, 1fr) minmax(80px, 1fr) 84px 30px 28px;
@@ -2050,4 +2035,30 @@ body.dialog-open { overflow: hidden; }
 .song-list.hide-duration .song-duration,
 .song-table-head.hide-platform .th[data-sort="platform"],
 .song-list.hide-platform .cell-platform { display: none; }
+
+@media (max-width: 720px) {
+  /* 窄屏表格放不下 6 列，隐藏专辑与音源列（排序按钮仍在设置里可达） */
+  .song-table-head, .song-list.table-mode .song-row {
+    grid-template-columns: 26px minmax(90px, 1.4fr) minmax(60px, 1fr) 52px 30px 24px;
+  }
+  .song-table-head .th[data-sort="album"], .song-table-head .th[data-sort="platform"],
+  .song-list.table-mode .cell-album, .song-list.table-mode .cell-platform,
+  .song-list.table-mode .song-art { display: none; }
+  /* 窄屏已经隐藏音源列；这里只需再处理用户额外隐藏时长的组合。
+     这条必须排在上面的隐藏列规则之后（同特异性，后者生效），否则会退回 9 轨道宽屏定义。 */
+  .song-table-head.hide-duration,
+  .song-list.table-mode.hide-duration .song-row,
+  .song-table-head.hide-duration.hide-platform,
+  .song-list.table-mode.hide-duration.hide-platform .song-row {
+    grid-template-columns: 26px minmax(90px, 1.4fr) minmax(60px, 1fr) 30px 24px;
+  }
+  /* ⚠ 隐藏「音源」这一列时，窄屏本来就已隐藏该列，轨道数必须保持窄屏的 6 条。
+     上面 hide-platform 的宽屏规则（8 轨道）同特异性且写在媒体查询之外，
+     会覆盖窄屏定义 —— 实测窄屏下表头 7 格、行 6 格，最后一列错位。 */
+  .song-table-head.hide-platform,
+  .song-list.table-mode.hide-platform .song-row {
+    grid-template-columns: 26px minmax(90px, 1.4fr) minmax(60px, 1fr) 52px 30px 24px;
+  }
+}
+/* 类选择器的 display:grid 会盖掉 [hidden] 的 UA 样式，必须显式声明 */
 .song-table-head[hidden] { display: none; }

@@ -1564,6 +1564,9 @@ async function init() {
     fillRecommendSources();
     renderSearchHistory();
     renderSheetTree(); // 侧栏歌单树（本地歌单 + 收藏歌单），不依赖网络
+    // 首屏播放条要处于「无歌」状态：播放/上一首/下一首都禁用，
+    // 否则按钮看起来可点，点了只弹一句「请先选择歌曲」，像应用卡住了。
+    resetPlayerUI();
     // 不再弹 toast（首屏气泡会干扰视觉），信息已在左侧音源列表体现
   } catch (e) {
     // 插件加载失败不能只弹 toast：toast 2.6 秒就消失，
@@ -2669,7 +2672,10 @@ function updateRowSelection(i, evt) {
     // macOS 上 Command 与 Windows 的 Ctrl 等价，别让 Mac 用户没法多选。
     if (selectedRows.has(i)) selectedRows.delete(i);
     else selectedRows.add(i);
-    lastSelectedRow = i;
+    // 桌面端（MusicList/index.tsx）Ctrl 分支不更新 lastActiveIndexRef：
+    // 锚点只在「无修饰键点击」时移动。Ctrl 点选后再 Shift 连选，
+    // 区间是从最后一次普通点击的那行算起，而不是最后 Ctrl 选中的行。
+    // 之前这里更新了锚点，与桌面端不一致，Shift 连选范围会差一截。
   } else {
     selectedRows = new Set([i]);
     lastSelectedRow = i;
@@ -3239,6 +3245,21 @@ function rerenderCurrentList() {
   if (currentView === "sheet" && navSheetId) { renderSheetView(navSheetId); return; }
   if (currentView === "local") { renderLocalMusic(); return; }
   if (currentView === "download") { renderDownloads(); return; }
+  // 详情页同样是歌曲列表：切视图必须重建，否则表格专用列不出现、表头也不注入。
+  // 之前漏了这三个分支，用户在专辑页点「表格」看起来像按钮坏了。
+  if (currentView === "album" && albumPaging) {
+    renderAlbumDetail(albumPaging.item, albumPaging.songs, albumPaging);
+    return;
+  }
+  if (currentView === "artist") {
+    // 歌手页可能是专辑网格（媒体卡片不是歌曲行），只有歌曲 Tab 才需要重建
+    if (window.__mediaType !== "album") applyListView();
+    return;
+  }
+  if (currentView === "toplists" && toplistPaging) {
+    renderToplistDetail(toplistPaging.list, toplistPaging.platform, toplistPaging.songs, toplistPaging);
+    return;
+  }
   applyListView();
 }
 const listViewBtn = $("listViewBtn");
@@ -3319,11 +3340,14 @@ function bindSongRows() {
       updateRowSelection(i, e);
       return;
     }
-    clearRowSelection();
+    // 普通点击：选中该行并建立 Shift 连选锚点（对齐桌面端 MusicList 的 onClick
+    // —— lastActiveIndexRef.current = rowIndex）。之前这里直接清空选择，
+    // 锚点永远是 -1，用户 Ctrl 点选几行后按 Shift 连选，范围只有最后一行。
+    selectedRows = new Set([i]);
+    lastSelectedRow = i;
     applyRowSelection();
     if (playTriggerMode === "double") {
       // 双击模式：单击只选中，双击才播放（对齐桌面端）
-      row.classList.add("selected");
       return;
     }
     playSongFromRow(i);
@@ -5068,9 +5092,9 @@ function renderDownloads() {
   $("content").innerHTML = `
     <div class="download-tabs" role="tablist" aria-label="下载状态">
       <button class="download-tab${downloadTab === "done" ? " active" : ""}" data-dtab="done" role="tab"
-        aria-selected="${downloadTab === "done"}">已下载 <span class="tab-count">${done}</span></button>
+        aria-selected="${downloadTab === "done"}" tabindex="${downloadTab === "done" ? 0 : -1}">已下载 <span class="tab-count">${done}</span></button>
       <button class="download-tab${downloadTab === "pending" ? " active" : ""}" data-dtab="pending" role="tab"
-        aria-selected="${downloadTab === "pending"}">下载中 <span class="tab-count">${pending + fail}</span></button>
+        aria-selected="${downloadTab === "pending"}" tabindex="${downloadTab === "pending" ? 0 : -1}">下载中 <span class="tab-count">${pending + fail}</span></button>
     </div>
     <div class="info-bar">共 <b>${downloads.length}</b> 条记录 · 成功 ${done} · 进行中 ${pending} · 失败 ${fail}<span class="muted-note">文件保存在浏览器默认下载目录</span></div>
     <div class="sheet-toolbar"><button class="text-btn" id="clearDownloads">清空记录</button></div>
@@ -5087,13 +5111,21 @@ function renderDownloads() {
         ? "还没有已下载的记录 · 在歌曲右键菜单点「下载」"
         : "没有进行中的下载任务")}</div>`;
   bindSongRows();
+  // 下载页 Tab 也要方向键导航 + roving tabindex（对齐桌面端 download-view 的 Tab.List）：
+  // 两个 Tab 都留在 Tab 序列里的话，键盘用户要按两次 Tab 才能到第二个。
+  const applyDownloadTab = (dtab) => {
+    if (!dtab || downloadTab === dtab) return;
+    downloadTab = dtab;
+    renderDownloads();
+    // renderDownloads 会重建整个 #content，旧 Tab 节点被销毁，焦点随之丢失。
+    // 重新聚焦新渲染出来的那个，否则键盘用户按一次方向键后就「掉」回 body。
+    const next = document.querySelector(`.download-tab[data-dtab="${dtab}"]`);
+    if (next) next.focus({ preventScroll: true });
+  };
   $("content").querySelectorAll(".download-tab").forEach((tab) => {
-    tab.onclick = () => {
-      if (downloadTab === tab.dataset.dtab) return;
-      downloadTab = tab.dataset.dtab;
-      renderDownloads();
-    };
+    tab.onclick = () => applyDownloadTab(tab.dataset.dtab);
   });
+  bindTablistKeys($("content").querySelector(".download-tabs"), (next) => applyDownloadTab(next.dataset.dtab));
   $("clearDownloads").onclick = () => {
     showModal({ title: "清空下载记录", message: "只删除记录，不会删除已下载的文件。", priority: true,
       buttons: [{ label: "取消" }, { label: "清空", primary: true, onClick: () => {
@@ -5263,17 +5295,45 @@ async function renderLocalMusic() {
     $("localList").innerHTML = renderGrouped(list);
     bindSongRows();
     // 分组项点击切换右侧列表（键盘也支持）
-    $("content").querySelectorAll(".local-group-item").forEach((item) => {
+    const groupItems = [...$("content").querySelectorAll(".local-group-item")];
+    groupItems.forEach((item) => {
       const pick = () => {
         localGroupKey = item.dataset.gkey;
         draw(list);
       };
       item.onclick = pick;
       item.onkeydown = (e) => {
-        if (e.key !== "Enter" && e.code !== "Space") return;
+        if (e.key === "Enter" || e.code === "Space") {
+          e.preventDefault();
+          e.stopPropagation();
+          pick();
+          return;
+        }
+        // 上下键在分组列表内移动（listbox 的标准键盘行为）：
+        // 只用鼠标的话，键盘用户根本到不了别的分组。
+        if (e.key !== "ArrowDown" && e.key !== "ArrowUp" && e.key !== "Home" && e.key !== "End") return;
         e.preventDefault();
+        // 方向键属于本列表，不能冒泡成全局的上一首/下一首
         e.stopPropagation();
-        pick();
+        const idx = groupItems.indexOf(item);
+        let next = idx;
+        if (e.key === "ArrowDown") next = (idx + 1) % groupItems.length;
+        else if (e.key === "ArrowUp") next = (idx - 1 + groupItems.length) % groupItems.length;
+        else if (e.key === "Home") next = 0;
+        else if (e.key === "End") next = groupItems.length - 1;
+        const target = groupItems[next];
+        if (!target) return;
+        // 移动即选中：与桌面端 listbox 的「焦点跟随选择」一致
+        if (target.dataset.gkey !== localGroupKey) {
+          localGroupKey = target.dataset.gkey;
+          draw(list);
+          // draw() 会重建整个 #localList，旧节点被销毁，焦点随之掉回 body。
+          // 必须在重绘后重新聚焦到同一个分组项，否则按一次方向键焦点就丢了。
+          const again = $("content").querySelector(`.local-group-item[data-gkey="${CSS.escape(localGroupKey)}"]`);
+          if (again) again.focus({ preventScroll: true });
+        } else {
+          target.focus({ preventScroll: true });
+        }
       };
     });
   };
@@ -5499,6 +5559,11 @@ async function playIndex(i, opt = {}) {
     plat.style.display = song.platform ? "inline-block" : "none";
   }
   syncTrackDetailPanel(song);
+  // 有歌可播时恢复播放条按钮（resetPlayerUI 在无歌时禁用过）
+  ["playBtn", "prevBtn", "nextBtn"].forEach((id) => {
+    const b = $(id);
+    if (b) { b.disabled = false; b.setAttribute("aria-disabled", "false"); }
+  });
   // 有歌可展开时才启用展开按钮
   const tdToggle = $("trackDetailToggle");
   if (tdToggle) tdToggle.disabled = !song;
@@ -5694,6 +5759,12 @@ function resetPlayerUI() {
   syncTrackDetailPanel(null);
   const tdToggle = $("trackDetailToggle");
   if (tdToggle) tdToggle.disabled = true;
+  // 没有歌时播放/上一首/下一首必须真的禁用：按钮看起来可点、点了只弹一句
+  // 「请先选择歌曲」，用户会以为是应用卡了。禁用态比弹提示更诚实。
+  ["playBtn", "prevBtn", "nextBtn"].forEach((id) => {
+    const b = $(id);
+    if (b) { b.disabled = true; b.setAttribute("aria-disabled", "true"); }
+  });
   // 没有当前歌时封面/歌名不可点（点了没反应会让人以为是坏的）
   ["trackArtBtn", "trackTitleBtn"].forEach((id) => {
     const b = $(id);
@@ -6388,9 +6459,30 @@ for (const [boxId, handler] of [["sheetList", openSheetItem], ["starredList", op
     if (item) handler(item);
   });
   box.addEventListener("keydown", (e) => {
-    if (e.key !== "Enter" && e.key !== " ") return;
     const item = e.target.closest(".tree-item");
-    if (item) { e.preventDefault(); handler(item); }
+    if (!item) return;
+    if (e.key === "Enter" || e.code === "Space") {
+      e.preventDefault();
+      // 不冒泡：全局的空格是播放/暂停，树上按空格会「打开歌单 + 开始播放」
+      e.stopPropagation();
+      handler(item);
+      return;
+    }
+    // 上下键在树内移动：树项是 role=button 的 div，
+    // 键盘用户只能靠一个个 Tab 走，歌单多了根本到不了后面的。
+    if (e.key !== "ArrowDown" && e.key !== "ArrowUp" && e.key !== "Home" && e.key !== "End") return;
+    e.preventDefault();
+    e.stopPropagation();
+    const items = [...box.querySelectorAll(".tree-item")];
+    const idx = items.indexOf(item);
+    if (idx < 0 || !items.length) return;
+    let next = idx;
+    if (e.key === "ArrowDown") next = (idx + 1) % items.length;
+    else if (e.key === "ArrowUp") next = (idx - 1 + items.length) % items.length;
+    else if (e.key === "Home") next = 0;
+    else if (e.key === "End") next = items.length - 1;
+    const target = items[next];
+    if (target) target.focus({ preventScroll: true });
   });
 }
 $("sheetCreateBtn").onclick = promptNewSheet;
