@@ -2342,7 +2342,9 @@ async function doSearch(fresh = false) {
     }
     renderSources();
     if (!groups.length) { searchMoreState = null; return emptyResult("😔", "没有找到结果", "试试其他关键词，或检查左侧音源筛选"); }
-    searchMoreState = { kw, page: 1, groups, sources, type: searchType };
+    // allEnd 来自服务端顶层信号：空结果的分组被服务端过滤后，
+    // 它们携带的 isEnd:true 只能靠这个字段传过来。
+    searchMoreState = { kw, page: 1, groups, sources, type: searchType, allEnd: r.allEnd === true };
     renderSearchResult(searchMoreState);
   } catch (e) {
     if (seq !== searchSeq) return;
@@ -2468,7 +2470,7 @@ function renderSearchResult(st) {
       setCurrentList([]);
       return;
     }
-    const hasMore = groups.some((g) => g.isEnd === false);
+    const hasMore = st.allEnd !== true && groups.some((g) => g.isEnd === false);
     $("content").innerHTML = `<div class="info-bar">搜索「<b>${esc(kw)}</b>」· ${window.__mediaItems.length} 个${label}结果</div>${cards}` +
       bottomLoadingState(st, hasMore, window.__mediaItems.length, "个结果");
     bindMediaCards();
@@ -2481,7 +2483,7 @@ function renderSearchResult(st) {
   // 让用户能只展开关心的音源，而不是被迫一路滚到底。
   // 折叠状态按音源名记忆（localStorage），下次搜同一个词还保持原样。
   const collapsed = new Set(loadArrJSON("mf_collapsed_groups"));
-  const hasMore = groups.some((g) => g.isEnd === false);
+  const hasMore = st.allEnd !== true && groups.some((g) => g.isEnd === false);
   $("content").innerHTML = `<div class="info-bar">搜索「<b>${esc(kw)}</b>」· ${groups.reduce((n, g) => n + g.data.length, 0)} 首结果${failCount ? ` · <span class="muted-note">${failCount} 个音源暂不可用</span>` : ""}</div>` +
     groups.map((g, gi) => {
       if (g.error && !g.data.length) return `<div class="source-group source-group-failed"><div class="source-group-header"><span>${esc(g.platform)} <span class="source-state-badge">暂不可用</span></span><span class="source-error">${esc(g.error)}</span></div></div>`;
@@ -2521,22 +2523,26 @@ async function loadMoreSearch() {
     // 新搜索已发起 或 状态对象已被换掉（视图切换等）：丢弃这次过期结果，
     // 绝不能重绘——否则旧词的结果会盖掉用户正在看的新词结果。
     if (seq !== searchSeq || searchMoreState !== st) return;
+    let freshCount = 0;
     (r.data || []).forEach((g) => {
       const old = st.groups.find((x) => x.platform === g.platform);
-      if (!old) { st.groups.push(g); return; }
+      if (!old) { st.groups.push(g); freshCount += (g.data || []).length; return; }
       // 去重：部分插件不同页会重复返回同一首歌
       const seen = new Set(old.data.map(favKey));
       // 追加时同步写入 seen：上游可能在同一页里重复返回同一首歌，
       // 只用原始集合过滤会让页内重复整批通过（跨页去重有效、页内失效）。
-      old.data.push(...(g.data || []).filter((s) => {
+      const fresh = (g.data || []).filter((s) => {
         const k = favKey(s);
         if (seen.has(k)) return false;
         seen.add(k);
         return true;
-      }));
+      });
+      old.data.push(...fresh);
+      freshCount += fresh.length;
       if (g.isEnd !== undefined) old.isEnd = g.isEnd;
     });
     st.page = next;
+    st.allEnd = r.allEnd === true || freshCount === 0;
     st.loading = false;
     renderSearchResult(st);
     toast(`已加载第 ${next} 页`);
@@ -4639,29 +4645,69 @@ async function loadRecommendSheets(tag) {
     if (isViewStale(vt)) return;
     const sheets = r.data || [];
     if (!sheets.length) return emptyResult("📭", "暂无歌单", r.error || "换个分类试试");
-    // 分类栏常驻：切分类只换下面的列表，栏与面板仍在（对齐桌面端 Body 布局）
-    const groups = window.__tagGroups || [];
-    const bar = groups.length ? recommendTagBarHtml(groups, tag.title) : "";
-    $("content").innerHTML = bar +
-      `<div class="back-bar"><button class="text-btn" onclick="loadRecommendTags()">← 返回分类</button></div>
-      <div class="sheet-grid">${sheets.map((s, i) => `<div class="sheet-card" data-i="${i}" tabindex="0" role="button" aria-label="打开歌单：${esc(s.title)}">
-        ${s.artwork ? `<img class="sheet-cover" src="${escUrl(proxy(s.artwork))}" alt="" loading="lazy" data-art="sheet-cover">` : `<div class="sheet-cover sheet-cover-ph">♪</div>`}
-        <div class="sheet-title">${esc(s.title)}</div>
-        ${s.songCount ? `<div class="sheet-count">${s.songCount} 首</div>` : ""}
-      </div>`).join("")}</div>`;
-    if (groups.length) bindRecommendTagBar(groups, (t) => loadRecommendSheets(t));
-    window.__recommendSheets = sheets;
-    $("content").querySelectorAll(".sheet-card").forEach((card) => {
-      card.onclick = () => loadSheetSongs(sheets[+card.dataset.i]);
-      card.onkeydown = (e) => {
-        if (e.key !== "Enter" && e.code !== "Space") return;
-        e.preventDefault();
-        e.stopPropagation();
-        card.click();
-      };
-    });
+    // 服务端支持 page/isEnd，但前端以前硬编码 page=1 —— 用户永远拿不到第二页。
+    window.__sheetMore = { tag, platform, page: 1, items: sheets.slice(), isEnd: r.isEnd === true, loading: false, vt };
+    renderRecommendSheetsPage(window.__sheetMore);
   } catch (e) {
     if (!isViewStale(vt)) toast("加载歌单失败：" + e.message, "error");
+  }
+}
+function renderRecommendSheetsPage(st) {
+  // 分类栏常驻：切分类只换下面的列表，栏与面板仍在（对齐桌面端 Body 布局）
+  const groups = window.__tagGroups || [];
+  const bar = groups.length ? recommendTagBarHtml(groups, st.tag.title) : "";
+  const more = st.loading
+    ? `<div class="load-more-wrap"><div class="bottom-loading-state">正在加载第 ${st.page + 1} 页...</div></div>`
+    : st.isEnd
+      ? `<div class="load-more-wrap"><div class="bottom-loading-state reached-end">已到底 · 共 ${st.items.length} 个歌单</div></div>`
+      : `<div class="load-more-wrap"><button class="load-more-btn" id="sheetMoreBtn">加载更多 · 第 ${st.page + 1} 页</button></div>`;
+  $("content").innerHTML = bar +
+    `<div class="back-bar"><button class="text-btn" onclick="loadRecommendTags()">← 返回分类</button></div>
+    <div class="sheet-grid">${st.items.map((s, i) => `<div class="sheet-card" data-i="${i}" tabindex="0" role="button" aria-label="打开歌单：${esc(s.title)}">
+      ${s.artwork ? `<img class="sheet-cover" src="${escUrl(proxy(s.artwork))}" alt="" loading="lazy" data-art="sheet-cover">` : `<div class="sheet-cover sheet-cover-ph">♪</div>`}
+      <div class="sheet-title">${esc(s.title)}</div>
+      ${s.songCount ? `<div class="sheet-count">${s.songCount} 首</div>` : ""}
+    </div>`).join("")}</div>` + more;
+  if (groups.length) bindRecommendTagBar(groups, (t) => loadRecommendSheets(t));
+  window.__recommendSheets = st.items;
+  $("content").querySelectorAll(".sheet-card").forEach((card) => {
+    card.onclick = () => loadSheetSongs(st.items[+card.dataset.i]);
+    card.onkeydown = (e) => {
+      if (e.key !== "Enter" && e.code !== "Space") return;
+      e.preventDefault();
+      e.stopPropagation();
+      card.click();
+    };
+  });
+  const btn = $("sheetMoreBtn");
+  if (btn && !st.loading) btn.onclick = () => loadMoreRecommendSheets(st);
+}
+async function loadMoreRecommendSheets(st) {
+  if (!st || st.loading || st.isEnd || isViewStale(st.vt) || window.__sheetMore !== st) return;
+  st.loading = true;
+  renderRecommendSheetsPage(st);
+  const next = st.page + 1;
+  try {
+    const r = await api(`/api/recommend-sheets?platform=${encodeURIComponent(st.platform)}&tag=${encodeURIComponent(JSON.stringify(st.tag))}&page=${next}`, undefined, { fresh: true });
+    if (isViewStale(st.vt) || window.__sheetMore !== st) return;
+    const key = (s) => `${s.platform || st.platform}::${s.id}`;
+    const seen = new Set(st.items.map(key));
+    const fresh = (r.data || []).filter((s) => {
+      const k = key(s);
+      if (seen.has(k)) return false;
+      seen.add(k);
+      return true;
+    });
+    st.items.push(...fresh);
+    st.page = next;
+    // 空页兜底：部分插件不返回 isEnd，不能让「加载更多」永远点不完
+    st.isEnd = r.isEnd === true || fresh.length === 0;
+    st.loading = false;
+    renderRecommendSheetsPage(st);
+  } catch (e) {
+    st.loading = false;
+    renderRecommendSheetsPage(st); // 保留按钮，用户可重试
+    toast("加载更多歌单失败：" + e.message, "error");
   }
 }
 
@@ -4682,28 +4728,10 @@ async function loadSheetSongs(sheet) {
     if (isViewStale(vt)) return;
     const songs = r.data || [];
     if (!songs.length) return emptyResult("📭", "歌单暂无歌曲", "换个歌单试试");
+    // /api/sheet 现在返回 isEnd，前端必须消费：否则只拿得到第一页。
+    window.__sheetDetail = { sheet, platform, page: 1, songs: songs.slice(), isEnd: r.isEnd === true, loading: false, vt };
     setCurrentList(songs);
-    const starKey = `${platform}::${sheet.id}`;
-    const starCheck = () => starredSheets.some((s) => `${s.platform}::${s.id}` === starKey);
-    $("content").innerHTML = `<div class="back-bar"><button class="text-btn" onclick="loadRecommendTags()">← 返回推荐</button><button class="text-btn" id="starSheetBtn">${starCheck() ? "★ 已收藏" : "☆ 收藏歌单"}</button></div>
-      ${mediaHeaderHtml({
-        title: sheet.title || "歌单",
-        platform,
-        artwork: sheet.artwork || sheet.coverImgUrl,
-        description: sheet.description,
-        artist: sheet.artist,
-        playCount: sheet.playCount,
-        createAt: sheet.createAt,
-        count: songs.length, countLabel: "曲目",
-      })}
-      <div class="song-list">${songs.map((s, i) => songRow(s, i)).join("")}</div>`;
-    bindSongRows();
-    bindMediaHeaderDesc();
-    $("starSheetBtn").onclick = () => {
-      if (starCheck()) unstarSheet(platform, sheet.id);
-      else starOnlineSheet(sheet);
-      $("starSheetBtn").textContent = starCheck() ? "★ 已收藏" : "☆ 收藏歌单";
-    };
+    renderSheetDetailPage(window.__sheetDetail);
   } catch (e) {
     if (isViewStale(vt)) return;
     // 歌单失效（404）时给一个常驻的说明页，而不是一闪而过的 toast ——
@@ -4712,6 +4740,64 @@ async function loadSheetSongs(sheet) {
       return emptyResult("📭", "歌单已失效或不存在", "可能是音源接口变了，换个歌单或换个音源试试");
     }
     toast("加载失败：" + e.message, "error");
+  }
+}
+function renderSheetDetailPage(st) {
+  const { sheet, platform, songs } = st;
+  const starKey = `${platform}::${sheet.id}`;
+  const starCheck = () => starredSheets.some((s) => `${s.platform}::${s.id}` === starKey);
+  const more = st.loading
+    ? `<div class="load-more-wrap"><div class="bottom-loading-state">正在加载第 ${st.page + 1} 页...</div></div>`
+    : st.isEnd
+      ? `<div class="load-more-wrap"><div class="bottom-loading-state reached-end">已到底 · 共 ${songs.length} 首</div></div>`
+      : `<div class="load-more-wrap"><button class="load-more-btn" id="sheetSongMoreBtn">加载更多 · 第 ${st.page + 1} 页</button></div>`;
+  $("content").innerHTML = `<div class="back-bar"><button class="text-btn" onclick="loadRecommendTags()">← 返回推荐</button><button class="text-btn" id="starSheetBtn">${starCheck() ? "★ 已收藏" : "☆ 收藏歌单"}</button></div>
+    ${mediaHeaderHtml({
+      title: sheet.title || "歌单",
+      platform,
+      artwork: sheet.artwork || sheet.coverImgUrl,
+      description: sheet.description,
+      artist: sheet.artist,
+      playCount: sheet.playCount,
+      createAt: sheet.createAt,
+      count: songs.length, countLabel: "曲目",
+    })}
+    <div class="song-list">${songs.map((s, i) => songRow(s, i)).join("")}</div>` + more;
+  bindSongRows();
+  bindMediaHeaderDesc();
+  $("starSheetBtn").onclick = () => {
+    if (starCheck()) unstarSheet(platform, sheet.id);
+    else starOnlineSheet(sheet);
+    $("starSheetBtn").textContent = starCheck() ? "★ 已收藏" : "☆ 收藏歌单";
+  };
+  const btn = $("sheetSongMoreBtn");
+  if (btn && !st.loading) btn.onclick = () => loadMoreSheetSongs(st);
+}
+async function loadMoreSheetSongs(st) {
+  if (!st || st.loading || st.isEnd || isViewStale(st.vt) || window.__sheetDetail !== st) return;
+  st.loading = true;
+  renderSheetDetailPage(st);
+  const next = st.page + 1;
+  try {
+    const r = await api(`/api/sheet?platform=${encodeURIComponent(st.platform)}&id=${encodeURIComponent(st.sheet.id)}&sheet=${encodeURIComponent(JSON.stringify(st.sheet))}&page=${next}`, undefined, { fresh: true });
+    if (isViewStale(st.vt) || window.__sheetDetail !== st) return;
+    const seen = new Set(st.songs.map(favKey));
+    const fresh = (r.data || []).filter((s) => {
+      const k = favKey(s);
+      if (seen.has(k)) return false;
+      seen.add(k);
+      return true;
+    });
+    st.songs.push(...fresh);
+    st.page = next;
+    st.isEnd = r.isEnd === true || fresh.length === 0;
+    st.loading = false;
+    setCurrentList(st.songs); // 播放队列必须跟着分页扩展，否则「下一首」还是第一页的歌
+    renderSheetDetailPage(st);
+  } catch (e) {
+    st.loading = false;
+    renderSheetDetailPage(st);
+    toast("加载更多歌曲失败：" + e.message, "error");
   }
 }
 

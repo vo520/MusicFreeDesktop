@@ -786,8 +786,13 @@ app.get("/api/search", cachedList(LIST_TTL["/api/search"]), async (req, res) => 
     }),
   );
   const visible = results.filter((r) => r.data.length || r.error);
+  // 顶层分页信号：空结果的分组会被上面的 visible 过滤掉，
+  // 但它们携带的 isEnd:true 是「该源没有下一页」的唯一证据。丢掉它以后
+  // 前端 groups 里旧分组仍是 isEnd:false，「加载更多」永远点不完。
+  // 失败的源不计入判断（它们没机会给出分页信号），否则一个失效源就能让按钮永不消失。
+  const allEnd = results.every((r) => r.error || r.isEnd !== false);
   // 全源失败时打标记：cachedList 不缓存这种结果，避免短暂网络故障被缓存成 10 分钟"无结果"
-  res.json({ data: visible, _allFailed: visible.length > 0 && visible.every((r) => r.error) });
+  res.json({ data: visible, _allFailed: visible.length > 0 && visible.every((r) => r.error), allEnd });
 });
 
 /**
@@ -1258,7 +1263,9 @@ app.get("/api/recommend-sheets", cachedList(LIST_TTL["/api/recommend-sheets"]), 
           : [];
     const data = safeItems(rawData);
     res.json({
-      isEnd: r?.isEnd ?? true,
+      // 多个插件的 getRecommendSheetsByTag 不返回 isEnd；保守当成「还有下一页」，
+      // 让前端去请求、由空页终止机制收敛。默认 true 会让这些源只剩第一页。
+      isEnd: r?.isEnd ?? false,
       data: data.map((item) => {
         // 缓存完整对象，供 /api/sheet 取回（含 musicList 等插件特有字段）
         // 缓存键必须用 ownerPlatform：写入时与 /api/sheet 取回时的平台要一致，否则永远未命中
@@ -1578,6 +1585,8 @@ app.get("/api/sheet", cachedList(LIST_TTL["/api/sheet"]), async (req, res) => {
         duration: toSeconds(item.duration),
         _songId: item._songId,
       })),
+      // 与 /api/toplist /api/album 一致：缺省视为还有下一页，由前端空页终止兜底。
+      isEnd: r?.isEnd ?? false,
     });
   } catch (e) {
     sendError(res, e, "加载歌单歌曲失败，请稍后再试");
@@ -1618,7 +1627,9 @@ app.get("/api/comment", cachedList(LIST_TTL["/api/comment"] || (LIST_TTL["/api/c
       createAt: Number(c?.createAt ?? c?.createTime ?? c?.time ?? 0) || 0,
       like: c?.like ?? c?.likeCount ?? c?.likes ?? null,
     })).filter((c) => c.comment);
-    res.json({ data: comments, isEnd: r?.isEnd ?? true });
+    // 缺省与 /api/toplist 保持一致：保守当作还有下一页，
+    // 由前端「空页即终止」兜底。默认 true 会让不返回 isEnd 的源失去第二页。
+    res.json({ data: comments, isEnd: r?.isEnd ?? false });
   } catch (e) {
     sendError(res, e, "加载评论失败，请稍后再试");
   }
