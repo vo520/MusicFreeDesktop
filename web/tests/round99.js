@@ -52,7 +52,7 @@ const DLJS = fs.readFileSync(path.join(__dirname, '..', 'public', 'desktop-lyric
     await sleep(300);
     const after = await cdp.evaluate(`JSON.parse(localStorage.getItem('mf_lyric_font'))`);
     ck.ok(after === before + 1, '字号 +1 生效', `${before} → ${after}`);
-    ck.ok(await cdp.evaluate(`document.querySelector('#setLyricSizeVal').textContent`) === (after + 'px'), '字号数值显示同步');
+    ck.ok(String(await cdp.evaluate(`document.querySelector('#setLyricSizeInput').value`)) === String(after), '字号输入框同步显示');
 
     // 5. 坏颜色值被拒绝（不污染存储）
     await cdp.evaluate(`(() => { setLyricColor('color','javascript:alert(1)'); })()`);

@@ -255,6 +255,17 @@ body {
 .history-item:hover, .history-item:focus-visible { background: var(--hover); outline: none; }
 .history-item.active { background: var(--primary-soft); color: var(--primary); font-weight: 600; }
 .history-item:focus-visible { outline: 2px solid var(--primary); outline-offset: -2px; }
+/* 搜索历史单条删除：对齐桌面端 removeSearchHistory —— 悬停/聚焦才显示 ✕ */
+.history-item { display: flex; align-items: center; gap: 8px; }
+.history-text { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.history-del {
+  border: none; background: transparent; color: var(--muted-strong); cursor: pointer;
+  font-size: 12px; padding: 2px 5px; border-radius: 4px; line-height: 1;
+  opacity: 0; transition: opacity .12s; flex: 0 0 auto;
+}
+.history-item:hover .history-del, .history-del:focus-visible { opacity: 1; }
+.history-del:hover { color: #d64545; background: rgba(214,69,69,.1); }
+.history-del:focus-visible { outline: 2px solid var(--primary); outline-offset: 1px; opacity: 1; }
 /* 原生 type=search 的清除按钮与自定义 ✕ 叠在一起会显示成"橙色药丸里的叉"，
    两者都在同一位置（实测命中的是自定义键，但原生键仍画在底下）。 */
 .search-input-wrap input[type="search"]::-webkit-search-cancel-button,
@@ -323,6 +334,23 @@ body {
   background: var(--primary); border: 2px solid var(--panel); box-shadow: 0 1px 4px rgba(0,0,0,.25);
 }
 .track-art-wrap { position: relative; }
+/* 封面/歌名是可点按钮（对齐桌面端 role=button + title 提示） */
+button.track-art-wrap {
+  border: none; background: transparent; padding: 0; cursor: pointer; line-height: 0;
+  border-radius: 7px; flex: 0 0 auto;
+}
+button.track-art-wrap:hover:not(:disabled) .track-art { box-shadow: 0 0 0 2px var(--primary); }
+button.track-art-wrap:focus-visible { outline: 2px solid var(--primary); outline-offset: 2px; }
+button.track-art-wrap:disabled { cursor: default; }
+.track-title-btn {
+  border: none; background: transparent; color: inherit; font: inherit; font-weight: inherit;
+  padding: 0; cursor: pointer; text-align: left; max-width: 100%;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap; vertical-align: middle;
+  display: inline-block;
+}
+.track-title-btn:hover:not(:disabled) { color: var(--primary); text-decoration: underline; }
+.track-title-btn:focus-visible { outline: 2px solid var(--primary); outline-offset: 1px; border-radius: 3px; }
+.track-title-btn:disabled { cursor: default; }
 
 /* 搜索结果分组 */
 .source-group { margin-bottom: 28px; }
@@ -476,7 +504,14 @@ body {
 .plugin-info { flex: 1; min-width: 0; }
 .plugin-name { font-weight: 600; }
 .plugin-meta { font-size: 12px; color: var(--muted-strong); margin-top: 4px; }
-.plugin-methods { font-size: 11px; color: var(--primary); background: var(--primary-soft); padding: 3px 9px; border-radius: 20px; flex-shrink: 0; max-width: 34%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.plugin-methods { font-size: 11px; color: var(--primary); display: flex; flex-wrap: wrap; gap: 4px; flex-shrink: 1; max-width: 34%; min-width: 0; }
+/* 能力标签：中文说明，完整列出不截断（对齐桌面端 plugin-table 的能力列） */
+.method-chip {
+  font-size: 10px; line-height: 1.6; color: var(--primary-ink);
+  background: var(--primary-soft); border: 1px solid transparent;
+  border-radius: 20px; padding: 1px 8px; white-space: nowrap;
+}
+.pt-methods .method-chip { white-space: nowrap; }
 /* 实测状态徽章 */
 .plugin-badges { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 7px; }
 .plugin-badge {
@@ -521,7 +556,18 @@ body {
   background: var(--panel); border-top: 1px solid var(--border); z-index: 30;
   box-shadow: 0 -2px 12px rgba(0,0,0,.04);
 }
-.player-progress { height: 3px; background: #e8e8ec; cursor: pointer; }
+.player-progress { height: 3px; background: #e8e8ec; cursor: pointer; position: relative; }
+/* 拖拽/悬停时的时间气泡（对齐桌面端 Slider 的实时预览反馈） */
+.progress-tip {
+  position: absolute; bottom: 12px; transform: translateX(-50%);
+  background: var(--panel); color: var(--text); border: 1px solid var(--border);
+  border-radius: 6px; padding: 3px 8px; font-size: 11px; white-space: nowrap;
+  font-variant-numeric: tabular-nums; pointer-events: none; z-index: 3;
+  box-shadow: var(--shadow-md);
+}
+.progress-tip[hidden] { display: none; }
+.progress-tip.tip-left { transform: translateX(0); }
+.progress-tip.tip-right { transform: translateX(-100%); }
 .player-progress-fill { height: 100%; width: 0; background: var(--primary); transition: width .2s linear; }
 .player-body { height: 73px; display: flex; align-items: center; padding: 0 26px; gap: 24px; }
 .track-info { display: flex; align-items: center; gap: 11px; width: 280px; min-width: 0; }
@@ -529,10 +575,55 @@ body {
 .track-art[src=""], .track-art:not([src]) { background: var(--primary-soft) url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='%23ff6b35'%3E%3Cpath d='M12 3v10.55A4 4 0 1 0 14 17V7h4V3h-6z'/%3E%3C/svg%3E") center/20px no-repeat; }
 .track-text { min-width: 0; }
 .track-title { font-weight: 600; font-size: 14px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+/* 平台标签：对齐桌面端 MusicInfo 的 <Tag fill>{platform}</Tag> */
+.track-platform {
+  display: inline-block; background: var(--primary-soft); color: var(--primary-ink);
+  border: 1px solid var(--primary-soft); border-radius: 4px;
+  font-size: 10px; font-weight: 600; padding: 1px 5px; margin-left: 4px; vertical-align: middle;
+}
 .trial-badge { display: inline-block; background: #fff1e6; color: #c2410c; border: 1px solid #fed7aa; border-radius: 4px; font-size: 10px; font-weight: 500; padding: 1px 5px; margin-left: 4px; vertical-align: middle; }
 .alt-btn { border: 1px solid #fed7aa; background: #fff7ed; color: #c2410c; border-radius: 6px; padding: 4px 8px; font-size: 11px; cursor: pointer; white-space: nowrap; }
 .alt-btn:hover { background: #ffedd5; }
 .track-artist { font-size: 12px; color: var(--muted-strong); margin-top: 3px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+/* 展开/收起歌曲详情（对齐桌面端 MusicInfo 的 chevron 按钮） */
+.track-detail-toggle {
+  border: none; background: transparent; color: var(--muted-strong); cursor: pointer;
+  font-size: 13px; padding: 3px 5px; border-radius: 5px; line-height: 1; flex: 0 0 auto;
+}
+.track-detail-toggle:hover:not(:disabled) { background: var(--hover); color: var(--text); }
+.track-detail-toggle:focus-visible { outline: 2px solid var(--primary); outline-offset: 1px; }
+.track-detail-toggle:disabled { opacity: .3; cursor: default; }
+/* 展开态详情面板：大封面 + 信息 + 操作 */
+.track-detail-panel {
+  display: flex; align-items: center; gap: 16px; padding: 12px 26px;
+  border-top: 1px solid var(--border); background: var(--bg); flex: 0 0 auto;
+}
+.track-detail-panel[hidden] { display: none; }
+.track-detail-art { flex: 0 0 auto; }
+.track-detail-art-img {
+  width: 74px; height: 74px; border-radius: 10px; object-fit: cover; display: block;
+  background: var(--primary-soft);
+}
+.track-detail-art-img[src=""], .track-detail-art-img:not([src]) {
+  background: var(--primary-soft) url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='%23ff6b35'%3E%3Cpath d='M12 3v10.55A4 4 0 1 0 14 17V7h4V3h-6z'/%3E%3C/svg%3E") center/26px no-repeat;
+}
+.track-detail-info { min-width: 0; flex: 1; }
+.track-detail-title {
+  font-size: 15px; font-weight: 700; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.track-detail-sub { font-size: 12px; color: var(--muted-strong); margin-top: 4px; }
+.track-detail-meta { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 6px; }
+.track-detail-meta span {
+  font-size: 10px; color: var(--muted-strong); background: var(--panel);
+  border: 1px solid var(--border); border-radius: 4px; padding: 1px 6px;
+}
+.track-detail-ops { display: flex; gap: 6px; margin-top: 9px; flex-wrap: wrap; }
+.track-detail-ops .mini-btn {
+  background: var(--panel); color: var(--text); border: 1px solid var(--border);
+  padding: 4px 10px; font-size: 12px; border-radius: 6px; cursor: pointer; min-height: 28px;
+}
+.track-detail-ops .mini-btn:hover:not(:disabled) { border-color: var(--primary); color: var(--primary-ink); }
+.track-detail-ops .mini-btn:disabled { opacity: .45; cursor: default; }
 .player-controls { display: flex; align-items: center; gap: 14px; }
 .player-controls button {
   border: none; background: transparent; font-size: 19px; cursor: pointer; color: #444;
@@ -1527,6 +1618,53 @@ body { background: linear-gradient(180deg, #fdfdfd 0%, #f7f7f9 100%); }
 .queue-row .q-remove:hover { color: #d64545; background: rgba(214,69,69,.1); }
 .queue-empty { text-align: center; color: var(--muted); font-size: 13px; padding: 48px 12px; }
 
+/* 评论面板：对齐桌面端 Panel/MusicComment */
+.comment-scrim {
+  position: fixed; inset: 0; bottom: var(--player-total); z-index: 26;
+  background: rgba(15,15,20,.18); opacity: 0; pointer-events: none; transition: opacity .25s ease;
+}
+.comment-scrim.show { opacity: 1; pointer-events: auto; }
+.comment-panel {
+  position: fixed; right: 0; top: 0; bottom: var(--player-total); width: 460px;
+  background: var(--panel); border-left: 1px solid var(--border); z-index: 27;
+  transform: translateX(100%); visibility: hidden;
+  transition: transform .25s ease; display: flex; flex-direction: column;
+  box-shadow: -4px 0 24px rgba(0,0,0,.08); backdrop-filter: blur(8px);
+}
+.comment-panel.open { transform: translateX(0); visibility: visible; }
+.comment-header {
+  height: 56px; flex: 0 0 auto; display: flex; align-items: center; justify-content: space-between;
+  padding: 0 18px; border-bottom: 1px solid var(--border); gap: 10px;
+}
+.comment-title { font-weight: 700; font-size: 14px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.comment-list { flex: 1; overflow-y: auto; padding: 6px 14px 12px; }
+.comment-item { padding: 12px 2px; border-bottom: 1px solid var(--border); }
+.comment-item:last-child { border-bottom: none; }
+.comment-head { display: flex; align-items: center; gap: 8px; }
+.comment-avatar {
+  width: 26px; height: 26px; border-radius: 50%; object-fit: cover; flex: 0 0 auto;
+  background: var(--primary-soft);
+}
+.comment-avatar-ph {
+  display: inline-flex; align-items: center; justify-content: center; font-size: 12px;
+}
+.comment-nick { font-size: 12px; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.comment-date { font-size: 11px; color: var(--muted-strong); margin-left: auto; flex: 0 0 auto; }
+.comment-body { font-size: 13px; line-height: 1.65; margin-top: 7px; overflow-wrap: anywhere; }
+.comment-like { font-size: 11px; color: var(--muted-strong); margin-top: 6px; }
+.comment-empty, .comment-loading, .comment-end {
+  text-align: center; color: var(--muted-strong); font-size: 12px; padding: 28px 12px;
+}
+.comment-footer { flex: 0 0 auto; padding: 0 14px 14px; }
+.comment-more {
+  width: 100%; border: 1px solid var(--border); background: var(--bg); color: var(--text);
+  border-radius: 8px; padding: 9px 12px; font-size: 12px; cursor: pointer; min-height: 36px;
+}
+.comment-more:hover { border-color: var(--primary); color: var(--primary-ink); }
+@media (max-width: 800px) {
+  .comment-panel { width: 100%; }
+}
+
 @media (max-width: 800px) {
   .queue-panel { width: 100%; }
   .icon-text-btn { padding: 5px 6px; }
@@ -1735,6 +1873,15 @@ body { background: linear-gradient(180deg, #fdfdfd 0%, #f7f7f9 100%); }
 .local-view-tab:hover { color: var(--primary); border-color: var(--primary); }
 .local-view-tab.active { background: var(--primary-soft); border-color: var(--primary); color: var(--primary); font-weight: 600; }
 .local-view-tab:focus-visible { outline: 2px solid var(--primary); outline-offset: 1px; }
+/* 歌手详情 Tab：对齐桌面端 artist-view Body 的 Tab.Group */
+.artist-tabs { display: flex; gap: 6px; margin: 4px 0 12px; }
+.artist-tab {
+  border: none; background: transparent; color: var(--muted-strong);
+  border-bottom: 2px solid transparent; padding: 7px 14px; font-size: 13px; cursor: pointer;
+}
+.artist-tab:hover { color: var(--primary); }
+.artist-tab.active { color: var(--primary); border-bottom-color: var(--primary); font-weight: 600; }
+.artist-tab:focus-visible { outline: 2px solid var(--primary); outline-offset: -2px; }
 .local-group { border: 1px solid var(--border); border-radius: 8px; margin-bottom: 10px; overflow: hidden; }
 .local-group-title {
   padding: 10px 14px; background: var(--panel); font-size: 13px; font-weight: 600;

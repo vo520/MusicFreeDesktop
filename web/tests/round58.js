@@ -77,14 +77,19 @@ async function viewport(cdp, width, height, mobile) {
 
     // 6. 手机端歌词面板与队列面板不溢出
     await cdp.evaluate(`document.querySelector('#lyricBtn').click()`);
-    await sleep(300);
+    // 同样等过渡动画结束再测量
+    await waitFor(cdp, `(() => { const p=document.querySelector('#lyricPanel');
+      const r=p.getBoundingClientRect(); return p.classList.contains('open') && Math.abs(r.right - window.innerWidth) < 2; })()`, 4000);
     const lyric = await cdp.evaluate(`(() => { const p=document.querySelector('#lyricPanel'); const r=p.getBoundingClientRect(); return JSON.stringify({left:Math.round(r.left),right:Math.round(r.right),w:window.innerWidth,open:p.classList.contains('open')}); })()`);
     const l = JSON.parse(lyric);
     ck.ok(l.open && l.left >= -2 && l.right <= l.w + 2, '手机歌词面板不溢出', lyric);
     await cdp.evaluate(`document.querySelector('#lyricClose').click()`);
     await sleep(200);
     await cdp.evaluate(`document.querySelector('#queueBtn').click()`);
-    await sleep(300);
+    // 面板有 transform 过渡（.25s）：固定 sleep 在负载高时不够，
+    // 会在动画中途测量位置，得到一个「既不是打开也不是关闭」的坐标。
+    await waitFor(cdp, `(() => { const p=document.querySelector('#queuePanel');
+      const r=p.getBoundingClientRect(); return p.classList.contains('open') && Math.abs(r.left) < 2; })()`, 4000);
     const queue = await cdp.evaluate(`(() => { const p=document.querySelector('#queuePanel'); const r=p.getBoundingClientRect(); return JSON.stringify({left:Math.round(r.left),right:Math.round(r.right),w:window.innerWidth,open:p.classList.contains('open')}); })()`);
     const q = JSON.parse(queue);
     ck.ok(q.open && q.left >= -2 && q.right <= q.w + 2, '手机队列面板不溢出', queue);

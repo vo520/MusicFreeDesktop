@@ -218,4 +218,21 @@ async function resetState(cdp) {
   await cdp.waitReady(400).catch(() => {});
 }
 
-module.exports = { CDP, BASE, sleep, listTargets, newTarget, closeTarget, attach, openPage, waitFor, collectErrors, Checks, resetState };
+/**
+ * 取页面里某个元素的文本。
+ *
+ * 为什么不直接 `(await cdp.evaluate(...)).includes(...)`：
+ * await 的优先级低于成员访问 —— `await cdp.evaluate(x).includes(y)` 会先求值
+ * `cdp.evaluate(x).includes(y)`（在 Promise 上调 includes → undefined），
+ * 再 await 整个结果，运行时直接抛 "cdp.evaluate(...).includes is not a function"。
+ * 这个坑在几十个脚本里反复出现，所以统一用这个辅助函数。
+ */
+async function text(cdp, selector) {
+  return String(await cdp.evaluate(`(document.querySelector(${JSON.stringify(selector)})||{}).textContent||''`));
+}
+/** 判断页面里某元素的文本是否包含子串 */
+async function textHas(cdp, selector, needle) {
+  return (await text(cdp, selector)).includes(needle);
+}
+
+module.exports = { CDP, BASE, sleep, listTargets, newTarget, closeTarget, attach, openPage, waitFor, collectErrors, Checks, resetState, text, textHas };

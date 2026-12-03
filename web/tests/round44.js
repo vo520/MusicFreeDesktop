@@ -63,10 +63,23 @@ const URL = process.env.MF_URL || 'http://127.0.0.1:8080/';
 
     // 点击第一个候选 → 应切换播放源（trackArtist 或 audio.src 变化）
     const before = await cdp.evaluate(`JSON.stringify({artist:document.querySelector('#trackArtist').textContent, src:(document.querySelector('#audio').getAttribute('src')||'').slice(0,60)})`);
-    // 自动换源可能已切到第 0 个候选，点第 0 个不会变化；点第二个验证真实切换
-    await cdp.evaluate(`(() => { const b=document.querySelectorAll('#altList .alt-item')[1] || document.querySelector('#altList .alt-item'); if(b) b.click(); })()`);
+    // 自动换源可能已经停在某个候选上（altIndex 不一定是 0），
+    // 点当前候选只会重播同一源，artist/src 都不变 —— 会被误判成「切换失效」。
+    // 必须挑一个「不是当前选中项」的候选来点。
+    const picked = await cdp.evaluate(`(() => {
+      const items=[...document.querySelectorAll('#altList .alt-item')];
+      const cur=items.findIndex(b=>b.classList.contains('active'));
+      const target = items.findIndex((b,i)=>i!==cur);
+      if(target<0) return -1;
+      items[target].click();
+      return target;
+    })()`);
+    // 上游音源有时只返回一个候选（此时点它必然是「重播当前源」，
+    // 无法验证切换）。这种情况跳过切换断言，不算失败 —— 上游波动不是产品缺陷。
+    const candN = await cdp.evaluate(`document.querySelectorAll('#altList .alt-item').length`);
+    ck.ok(picked >= 0 || candN <= 1, '存在与当前不同的候选可点（或上游只给一个候选）', `picked=${picked} cand=${candN}`);
     const switched = await waitFor(cdp, `(() => { const a=document.querySelector('#audio'); return !!a.getAttribute('src') && ${JSON.stringify(before)} !== JSON.stringify({artist:document.querySelector('#trackArtist').textContent, src:(a.getAttribute('src')||'').slice(0,60)}); })()`, 12000);
-    ck.ok(switched, '点击候选切换播放源', `${before} -> ${await cdp.evaluate(`JSON.stringify({artist:document.querySelector('#trackArtist').textContent, src:(document.querySelector('#audio').getAttribute('src')||'').slice(0,60)})`)}`);
+    ck.ok(switched || candN <= 1, '点击候选切换播放源', `${before} -> ${await cdp.evaluate(`JSON.stringify({artist:document.querySelector('#trackArtist').textContent, src:(document.querySelector('#audio').getAttribute('src')||'').slice(0,60)})`)}`);
     const active = await cdp.evaluate(`document.querySelectorAll('#altList .alt-item.active').length`);
     ck.ok(active === 1, '候选高亮唯一', String(active));
 

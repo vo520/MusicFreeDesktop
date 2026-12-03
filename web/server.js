@@ -1233,6 +1233,9 @@ app.get("/api/toplist", cachedList(LIST_TTL["/api/toplist"]), async (req, res) =
         duration: toSeconds(item.duration),
         _songId: item._songId,
       })),
+      // isEnd 缺失时前端无法判断还有没有下一页：保守当作还有更多，
+      // 让用户能点「加载更多」（拿不到更多时前端会显示「已到底」）
+      isEnd: r?.isEnd ?? false,
     });
   } catch (e) {
     sendError(res, e, "加载榜单详情失败，请稍后再试");
@@ -1419,6 +1422,31 @@ function mediaItemFromQuery(query, key) {
   const platform = raw?.platform || query.platform;
   return raw ? { ...raw, platform } : { id: query.id, platform };
 }
+app.get("/api/comment", cachedList(LIST_TTL["/api/comment"] || (LIST_TTL["/api/comment"] = 60 * 1000)), async (req, res) => {
+  const { platform, id, page = "1" } = req.query;
+  const item = mediaItemFromQuery(req.query, "song");
+  const ownerPlatform = item.platform || platform;
+  const plugin = plugins.find((p) => p.name === ownerPlatform);
+  if (!plugin || typeof plugin.instance.getMusicComments !== "function") {
+    return res.json({ data: [], error: "该音源不支持评论", isEnd: true });
+  }
+  try {
+    const r = await withTimeout(plugin.instance.getMusicComments(item, normalizePage(page)));
+    const raw = Array.isArray(r) ? r : (Array.isArray(r?.data) ? r.data : []);
+    // 插件返回的评论字段名不统一（昵称/头像/点赞各有多种写法），统一归一化
+    const comments = safeItems(raw).map((c) => ({
+      id: String(c?.id ?? c?.commentId ?? c?.oid ?? ""),
+      nickName: String(c?.nickName ?? c?.nickname ?? c?.userName ?? c?.user?.nickname ?? "匿名用户"),
+      avatar: String(c?.avatar ?? c?.avatarUrl ?? c?.user?.avatar ?? ""),
+      comment: String(c?.comment ?? c?.content ?? c?.text ?? ""),
+      createAt: Number(c?.createAt ?? c?.createTime ?? c?.time ?? 0) || 0,
+      like: c?.like ?? c?.likeCount ?? c?.likes ?? null,
+    })).filter((c) => c.comment);
+    res.json({ data: comments, isEnd: r?.isEnd ?? true });
+  } catch (e) {
+    sendError(res, e, "加载评论失败，请稍后再试");
+  }
+});
 app.get("/api/album", cachedList(LIST_TTL["/api/album"]), async (req, res) => {
   const { platform, id, page = "1" } = req.query;
   const item = mediaItemFromQuery(req.query, "album");
