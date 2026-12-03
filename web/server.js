@@ -219,17 +219,30 @@ app.disable("x-powered-by");
 app.set("trust proxy", false);
 app.use(express.json({ limit: "256kb" }));
 
+// 基础安全响应头：不影响同源功能（前端用 window.open 弹窗，不用 iframe），
+// 但能挡住 MIME 嗅探、把referrer 泄露限制到同源、禁止第三方站点嵌套本站。
+app.use((req, res, next) => {
+  res.setHeader("X-Content-Type-Options", "nosniff");
+  res.setHeader("Referrer-Policy", "strict-origin-when-cross-origin");
+  res.setHeader("X-Frame-Options", "SAMEORIGIN");
+  res.setHeader("Permissions-Policy", "camera=(), microphone=(), geolocation=()");
+  next();
+});
+
 // CORS：只允许同源访问（前端与 API 同域部署），可用 CORS_ORIGIN 显式放行单个来源
 const CORS_ORIGIN = process.env.CORS_ORIGIN || "";
 app.use((req, res, next) => {
   const origin = req.headers.origin;
-  if (origin && (CORS_ORIGIN ? origin === CORS_ORIGIN : origin === `${req.protocol}://${req.headers.host}`)) {
+  const allowed = origin && (CORS_ORIGIN ? origin === CORS_ORIGIN : origin === `${req.protocol}://${req.headers.host}`);
+  if (allowed) {
     res.header("Access-Control-Allow-Origin", origin);
     res.header("Vary", "Origin");
     res.header("Access-Control-Allow-Headers", "Content-Type");
     res.header("Access-Control-Allow-Methods", "GET,POST,OPTIONS");
   }
-  if (req.method === "OPTIONS") return res.sendStatus(origin ? 204 : 403);
+  // 只有真正放行的来源才回 204；之前只要带 Origin 就 204，
+  // 虽然没下发 CORS 头浏览器仍会拦截，但语义上等于「预检通过」，误导调试。
+  if (req.method === "OPTIONS") return res.sendStatus(allowed ? 204 : 403);
   next();
 });
 
@@ -244,6 +257,21 @@ let clearCacheWindow = { start: Date.now(), count: 0 };
 // 但这个标记必须不可伪造——否则任何客户端带上同名头即可让限流完全失效。
 // 每次进程启动随机生成，仅在本进程内使用，不出现在任何响应里。
 const BG_TOKEN = crypto.randomBytes(24).toString("hex");
+// 限流键：转发头只有在「可信代理」路径上才采纳。
+// 本站的公网入口是本机 cloudflared（CF Tunnel）→ 127.0.0.1:8080，
+// Cloudflare 会覆盖 CF-Connecting-IP / X-Forwarded-For，因此回环来源的这两个头可信；
+// 但局域网直连 8080 的用户完全控制自己的请求头，若照单全收，
+// 只需换个 X-Forwarded-For 就能换一个新桶，限流形同虚设（实测可绕过）。
+function rateLimitIp(req) {
+  const remote = req.socket?.remoteAddress || req.ip || "";
+  const loopback = remote === "127.0.0.1" || remote === "::1" || remote.startsWith("::ffff:127.");
+  if (loopback) {
+    const cf = req.headers["cf-connecting-ip"];
+    const xff = req.headers["x-forwarded-for"]?.split(",")[0]?.trim();
+    if (cf || xff) return cf || xff;
+  }
+  return remote;
+}
 app.use((req, res, next) => {
   const bg = req.headers["x-mf-bg"];
   if (bg) {
@@ -255,7 +283,7 @@ app.use((req, res, next) => {
     const b = Buffer.from(BG_TOKEN);
     if (a.length === b.length && crypto.timingSafeEqual(a, b)) return next();
   }
-  const ip = req.headers["cf-connecting-ip"] || req.headers["x-forwarded-for"]?.split(",")[0] || req.ip;
+  const ip = rateLimitIp(req);
   const now = Date.now();
   let bucket = rateLimit.get(ip);
   if (!bucket || now - bucket.start > RATE_WINDOW) {

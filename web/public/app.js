@@ -2434,7 +2434,7 @@ function renderSearchResult(st) {
     window.__mediaItems = [];
     window.__mediaType = st.type;
     const cards = groups.map((g) => {
-      if (g.error && !g.data.length) return `<div class="media-group-title">${esc(g.platform)} <span class="source-state-badge">暂不可用</span></div>`;
+      if (g.error && !g.data.length) return `<div class="media-group-title">${esc(g.platform)} <span class="source-state-badge">暂不可用</span>${g.error ? ` <span class="source-error">${esc(g.error)}</span>` : ""}</div>`;
       return `<div class="media-group"><div class="media-group-title">${esc(g.platform)} · ${g.data.length} 个${label}</div>
         <div class="media-grid">${g.data.map((item) => {
           const i = window.__mediaItems.push({ ...item, platform: g.platform }) - 1;
@@ -2520,7 +2520,14 @@ async function loadMoreSearch() {
       if (!old) { st.groups.push(g); return; }
       // 去重：部分插件不同页会重复返回同一首歌
       const seen = new Set(old.data.map(favKey));
-      old.data.push(...(g.data || []).filter((s) => !seen.has(favKey(s))));
+      // 追加时同步写入 seen：上游可能在同一页里重复返回同一首歌，
+      // 只用原始集合过滤会让页内重复整批通过（跨页去重有效、页内失效）。
+      old.data.push(...(g.data || []).filter((s) => {
+        const k = favKey(s);
+        if (seen.has(k)) return false;
+        seen.add(k);
+        return true;
+      }));
       if (g.isEnd !== undefined) old.isEnd = g.isEnd;
     });
     st.page = next;
