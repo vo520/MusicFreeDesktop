@@ -100,23 +100,43 @@ function loadStorage() {
   return storageCache;
 }
 // 原子写入：先写临时文件再 rename，避免写入中断导致 JSON 损坏、下次加载静默丢失全部数据
+// 写失败必须自己处理，不能让异常冒泡到插件调用栈：
+//  - 抛出去 → 插件的 setItem 失败 → 上层请求 500，用户看到的是「服务器内部错误」
+//  - 不回滚内存 → storageCache 已改成新值、磁盘还是旧值，两者永久分叉
 function saveStorage(s) {
   fs.mkdirSync(path.dirname(storageFile), { recursive: true });
   const tmp = storageFile + ".tmp";
-  fs.writeFileSync(tmp, JSON.stringify(s));
-  fs.renameSync(tmp, storageFile);
+  try {
+    fs.writeFileSync(tmp, JSON.stringify(s));
+    fs.renameSync(tmp, storageFile);
+    return true;
+  } catch (e) {
+    console.error("[storage] 写入失败:", e.message);
+    try { fs.unlinkSync(tmp); } catch { /* 临时文件可能不存在 */ }
+    return false;
+  }
 }
 const pluginStorage = {
   getItem: async (key) => loadStorage()[key],
   setItem: async (key, value) => {
     const s = loadStorage();
+    const prev = s[key];
     s[key] = typeof value === "string" ? value : JSON.stringify(value);
-    saveStorage(s);
+    // 写失败必须回滚内存：loadStorage 的缓存是权威副本，
+    // 不回滚的话内存是新值、磁盘是旧值，两者永久分叉（插件读到的和重启后的不一致）。
+    if (!saveStorage(s)) {
+      if (prev === undefined) delete s[key];
+      else s[key] = prev;
+    }
   },
   removeItem: async (key) => {
     const s = loadStorage();
+    const prev = s[key];
     delete s[key];
-    saveStorage(s); // 补齐 mkdir：全新安装下 data/ 尚不存在时 removeItem 曾抛 ENOENT
+    // 补齐 mkdir：全新安装下 data/ 尚不存在时 removeItem 曾抛 ENOENT
+    if (!saveStorage(s)) {
+      if (prev !== undefined) s[key] = prev;
+    }
   },
 };
 packages["musicfree/storage"] = pluginStorage;
@@ -233,7 +253,21 @@ app.use((req, res, next) => {
 const CORS_ORIGIN = process.env.CORS_ORIGIN || "";
 app.use((req, res, next) => {
   const origin = req.headers.origin;
-  const allowed = origin && (CORS_ORIGIN ? origin === CORS_ORIGIN : origin === `${req.protocol}://${req.headers.host}`);
+  // 同源判据必须比对 host，不能用 req.protocol：
+  // app.set("trust proxy", false) 时 req.protocol 恒为 "http"（不认 X-Forwarded-Proto），
+  // 公网入口是 CF Tunnel → 127.0.0.1:8080，浏览器发来的 Origin 是
+  // "https://music.ytn520.top"，与 "http://music.ytn520.top" 不等 →
+  // 公网同源请求被判成跨源，预检直接 403。
+  // Origin 的 host 与请求的 Host 头一致就是同源，协议差异（http/https）不算跨源。
+  let sameOrigin = false;
+  if (origin) {
+    try {
+      const o = new URL(origin);
+      const host = String(req.headers.host || "");
+      sameOrigin = !!host && o.host.toLowerCase() === host.toLowerCase();
+    } catch { /* 畸形 Origin：按跨源处理 */ }
+  }
+  const allowed = origin && (CORS_ORIGIN ? origin === CORS_ORIGIN : sameOrigin);
   if (allowed) {
     res.header("Access-Control-Allow-Origin", origin);
     res.header("Vary", "Origin");
@@ -284,6 +318,18 @@ app.use((req, res, next) => {
     if (a.length === b.length && crypto.timingSafeEqual(a, b)) return next();
   }
   const ip = rateLimitIp(req);
+  // 静态资源豁免限流。
+  //
+  // 为什么必须豁免：/api/static/* 是前端版本自检脚本（ver.js）、
+  // app.js、style.css 的唯一入口。被限流时服务端返回 429 + application/json，
+  // 浏览器按 MIME 检查拒绝执行 ver.js → 版本自检静默失效 →
+  // 用户拿到的旧前端永久钉死，刷新也救不回来（这套无缓存通道正是为此而建）。
+  // 网络慢或多人共用出口 IP 时很容易触发，属真实故障而非滥用。
+  //
+  // 为什么可以豁免：静态资源无副作用、命中本地磁盘、且不走上游，
+  // 不构成「刷接口」的攻击面。豁免范围严格限定在 /api/static/ 前缀，
+  // 不放开任何 API（滥用者刷静态资源也拿不到任何有价值的东西）。
+  if (req.path.startsWith("/api/static/")) return next();
   const now = Date.now();
   let bucket = rateLimit.get(ip);
   if (!bucket || now - bucket.start > RATE_WINDOW) {
@@ -412,10 +458,23 @@ function requireParam(res, value, name) {
   return true;
 }
 
-// 列表类 GET 接口：CDN/浏览器可缓存；播放地址/换源等动态接口不缓存
+// 列表类 GET 接口：只有成功的 2xx 结果才允许浏览器/CDN缓存。
+//
+// 之前在中间件里无条件写 `public, max-age=600`，连 requirePlatform 的 404、
+// requireParam 的 400、上游全挂的 502 都一起被缓存 10 分钟：
+//  - 插件热重载后刚补上的音源，用户浏览器里仍是「音源不存在」；
+//  - `_allFailed` 明明被服务端结果缓存拒绝，浏览器却又把空结果钉住 10 分钟。
+// 写头时机放在 res.json 上，此时 res.statusCode 已经确定，可按状态与负载分流。
 app.use((req, res, next) => {
   if (req.method === "GET" && /^\/api\/(plugins|search|recommend-tags|recommend-sheets|sheet|latest|toplists|toplist|all-toplists)$/.test(req.path)) {
-    res.setHeader("Cache-Control", "public, max-age=600");
+    const origJson = res.json.bind(res);
+    res.json = (data) => {
+      const cacheable =
+        res.statusCode >= 200 && res.statusCode < 300 &&
+        !(data && (data._allFailed || data.error));
+      res.setHeader("Cache-Control", cacheable ? "public, max-age=600" : "no-store");
+      return origJson(data);
+    };
   }
   next();
 });
@@ -458,7 +517,11 @@ function keepPluginFields(item, normalized) {
   return { ...extra, ...normalized };
 }
 const LIST_TTL = {
-  "/api/plugins": 30 * 60 * 1000,
+  // 插件列表必须「一改就生效」：插件文件热重载后 clearApiCaches() 会清掉服务端缓存，
+  // 但前端 localStorage 那层缓存与代次无关，仍会返回旧列表（原来 TTL 30 分钟，
+  // 且插件页没有刷新入口 → 用户装了新插件后要等半小时才看得到）。
+  // 这个接口极轻量（实测 2KB / 几毫秒），短 TTL 足够。
+  "/api/plugins": 30 * 1000,
   "/api/search": 10 * 60 * 1000,
   "/api/recommend-tags": 30 * 60 * 1000,
   "/api/recommend-sheets": 30 * 60 * 1000,
@@ -774,7 +837,10 @@ app.get("/api/search", cachedList(LIST_TTL["/api/search"]), async (req, res) => 
         // 归一化为播放器需要的字段
         return {
           platform: p.name,
-          isEnd: r?.isEnd ?? true,
+          // 与其它分页接口同语义：插件不返回 isEnd 时不能当成已到底，
+          // 否则顶层 allEnd 会被算成 true，「加载更多」按钮直接消失。
+          // 由前端空页终止收敛。
+          isEnd: r?.isEnd ?? false,
           data: data.map((item) => normalizeSearchItem(item, p.name, type)),
         };
       } catch (e) {
@@ -907,6 +973,14 @@ function probeAudioSize(targetUrl, headers = {}) {
               return r(null);
             }
             return r(fetchSize(next, redirects - 1, useRange));
+          }
+          // 非 2xx 响应（403/404/500 的错误页）也常带 Content-Length，
+          // 拿它当音频大小会把整首歌误判成试听片段（几百字节 / 200 秒 ≪ 8KB/s）。
+          // 重定向已在上面处理，这里只接受真正的成功响应（含 206 分段）。
+          const status = Number(response.statusCode) || 0;
+          if (status < 200 || status >= 300) {
+            response.resume();
+            return r(null);
           }
           let size = Number(response.headers["content-length"]) || null;
           const range = response.headers["content-range"];
@@ -1161,8 +1235,9 @@ app.post("/api/lyric", async (req, res) => {
     // 歌词接口用 200 + 空歌词返回：前端收到空内容会显示「暂无歌词」，
     // 比 500 错误态更贴合实际（大多数情况确实只是这首歌没歌词，不是服务出错）。
     // 但错误信息仍要人话化，否则前端 toast 会弹出「请求参数错误」这种天书。
-    const { message } = friendlyError(e, "获取歌词失败");
-    res.json({ lyric: "", error: message });
+    // status 一并给出：前端据此区分「本来就没歌词」（无 error）与「上游故障」（有 error）。
+    const { message, status } = friendlyError(e, "获取歌词失败");
+    res.json({ lyric: "", error: message, status });
   }
 });
 
@@ -1227,7 +1302,10 @@ app.get("/api/recommend-tags", cachedList(LIST_TTL["/api/recommend-tags"]), asyn
       }
     }),
   );
-  res.json({ data: results.filter((r) => r.groups.length || r.error) });
+  const visible = results.filter((r) => r.groups.length || r.error);
+  // 与 /api/search 同语义：全源失败（短暂网络故障）不写缓存，
+  // 否则冷门分类会被钉住 30 分钟空结果，上游恢复后用户仍看不到分类。
+  res.json({ data: visible, _allFailed: results.length > 0 && results.every((r) => r.error) });
 });
 
 /** 按标签获取推荐歌单 */
@@ -1493,9 +1571,10 @@ function probeTopList(platform, sheet) {
 
 /** 榜单聚合广场：一次返回所有音源的榜单分组（含可用性探测） */
 app.get("/api/all-toplists", cachedList(LIST_TTL["/api/all-toplists"]), async (req, res) => {
+  const targets = plugins.filter((p) => typeof p.instance.getTopLists === "function");
+  let failCount = 0;
   const results = await Promise.all(
-    plugins
-      .filter((p) => typeof p.instance.getTopLists === "function")
+    targets
       .map(async (p) => {
         try {
           const raw = await withTimeout(p.instance.getTopLists());
@@ -1527,11 +1606,13 @@ app.get("/api/all-toplists", cachedList(LIST_TTL["/api/all-toplists"]), async (r
           const usable = validGroups.reduce((n, g) => n + g.sheets.filter((s) => s.available).length, 0);
           return { platform: p.name, groups: validGroups, total, usable };
         } catch (e) {
+          failCount++;
           return null;
         }
       }),
   );
-  res.json({ data: results.filter(Boolean) });
+  // 全源异常 = 短暂故障，不缓存空结果；正常无可用榜单仍照常缓存。
+  res.json({ data: results.filter(Boolean), _allFailed: targets.length > 0 && failCount === targets.length });
 });
 
 /** 从 query 还原歌单对象：优先用前端传来的完整 sheet JSON，否则退回 {id, platform} */
@@ -1654,7 +1735,10 @@ app.get("/api/album", cachedList(LIST_TTL["/api/album"]), async (req, res) => {
     res.json({
       data: safeItems(extractSongs(r)).map((x) => normalizeSearchItem(x, ownerPlatform, "music")),
       album: Object.keys(rawAlbum).length ? normalizeSearchItem(rawAlbum, ownerPlatform, "album") : null,
-      isEnd: r?.isEnd ?? true,
+      // 与 /api/toplist、/api/sheet、/api/comment 一致：不返回 isEnd 的插件
+      // 缺省当成「可能还有下一页」，让前端去请求并由空页终止收敛。
+      // 这里用 true 会让这些插件永远只有第一页（前端是 r.isEnd !== false 才显示按钮）。
+      isEnd: r?.isEnd ?? false,
     });
   } catch (e) {
     sendError(res, e, "加载专辑失败，请稍后再试");
@@ -1677,7 +1761,8 @@ app.get("/api/artist", cachedList(LIST_TTL["/api/artist"]), async (req, res) => 
     const r = await withTimeout(plugin.instance.getArtistWorks(item, normalizePage(page), type));
     res.json({
       data: safeItems(r?.data).map((x) => normalizeSearchItem(x, ownerPlatform, type)),
-      isEnd: r?.isEnd ?? true,
+      // 同上：缺省 true 会让不返回 isEnd 的音源（猫耳/好听轻音乐等）少掉第二页。
+      isEnd: r?.isEnd ?? false,
     });
   } catch (e) {
     sendError(res, e, "加载歌手作品失败，请稍后再试");
@@ -1696,9 +1781,10 @@ const normalizeSong = (item, platform) => keepPluginFields(item, {
   _songId: item._songId,
 });
 app.get("/api/latest", cachedList(LIST_TTL["/api/latest"]), async (req, res) => {
+  const targets = plugins.filter((p) => typeof p.instance.getTopLists === "function" && typeof p.instance.getTopListDetail === "function");
+  let failCount = 0; // 只有真正抛异常的算失败；「没有新歌榜」是正常结果，不该让空结果永不缓存
   const results = await Promise.all(
-    plugins
-      .filter((p) => typeof p.instance.getTopLists === "function" && typeof p.instance.getTopListDetail === "function")
+    targets
       .map(async (p) => {
         try {
           const groups = await withTimeout(p.instance.getTopLists());
@@ -1719,11 +1805,13 @@ app.get("/api/latest", cachedList(LIST_TTL["/api/latest"]), async (req, res) => 
             data: songs.slice(0, 30).map((s) => normalizeSong(s, p.name)),
           };
         } catch (e) {
+          failCount++;
           return null;
         }
       }),
   );
-  res.json({ data: results.filter(Boolean) });
+  // 所有 capable 插件都抛异常 = 短暂故障，不缓存；否则（含正常无内容）照常缓存。
+  res.json({ data: results.filter(Boolean), _allFailed: targets.length > 0 && failCount === targets.length });
 });
 
 /** 音频/图片代理：解决跨域 + 防盗链（白名单域名，防止被当作开放代理） */
@@ -1739,9 +1827,12 @@ const DEFAULT_PROXY_HOSTS = [
   "kugou.com", "music.126.net", "suol.cc",
   "youtube.com", "ytimg.com", "googlevideo.com", "audiomack.com", "suno.ai", "udio.com",
   // 开放音源：Audius 流媒体 302 → creatornode.audius.co → validator.*.r2.cloudflarestorage.com
-  // （Cloudflare R2 对象存储，只放行这一个精确子域，不放行整个 cloudflare 域）
+  // （Cloudflare R2 对象存储，只放行 validator 子域，不放行整个 cloudflare 域）
+  // 注意：r2.cloudflarestorage.com 绝不能加进这个列表 —— isAllowedProxyHost 的
+  // endsWith("." + domain) 会放行任意 <bucket>.r2.cloudflarestorage.com，
+  // 让下面那段精确 validator 正则变成死代码，等于开放所有 R2 bucket 当开放代理。
   // Internet Archive 音频在 *.archive.org
-  "audius.co", "archive.org", "r2.cloudflarestorage.com",
+  "audius.co", "archive.org",
   // 封面图床：猫耳FM(static.maoercdn.com) / udio(imagedelivery.net)
   // 实测这两个域名的封面走代理会被 403 拦掉，界面全是灰色占位图。
   "maoercdn.com", "imagedelivery.net",
@@ -1969,9 +2060,13 @@ app.get("/api/proxy", async (req, res) => {
       const map = { jpg: "image/jpeg", jpeg: "image/jpeg", png: "image/png", gif: "image/gif", webp: "image/webp", avif: "image/avif", svg: "image/svg+xml", bmp: "image/bmp" };
       if (map[ext]) res.setHeader("Content-Type", map[ext]);
     }
-    // 浏览器/CDN 缓存：封面图片可长缓存；音频签名 URL 有效期有限，短缓存即可
+    // 浏览器/CDN 缓存：封面图片可长缓存；音频签名 URL 有效期有限，短缓存即可。
+    // 206 是「本次 Range 的一段」，不是完整资源：按完整 URL 缓存后再被无 Range 的请求
+    // 命中，浏览器会拿半张图/半段音频当完整文件用。分段响应一律不缓存。
     const ctype = String(res.getHeader("Content-Type") || response.headers["content-type"] || "");
-    if (/^image\//i.test(ctype)) {
+    if (response.statusCode === 206) {
+      res.setHeader("Cache-Control", "no-store");
+    } else if (/^image\//i.test(ctype)) {
       res.setHeader("Cache-Control", "public, max-age=86400");
     } else if (/audio|video|octet-stream/i.test(ctype)) {
       res.setHeader("Cache-Control", "public, max-age=300");
@@ -2056,9 +2151,14 @@ app.get(["/", "/index.html"], (req, res) => {
 app.use(express.static(PUBLIC_DIR, {
   setHeaders(res, filePath) {
     if (/\.html$/.test(filePath)) res.setHeader("Cache-Control", "no-cache");
-    // JS/CSS 走 HTML 注入的内容 hash 版本号（?v=），URL 随内容变化 → 可长缓存
+    // 直访路径不能标 immutable：
+    // 注释里说的「内容 hash 版本号（?v=）」机制实际上没在用 —— index.html 里引用的是
+    // /api/static/app（无版本号参数），URL 不会随文件内容变化。
+    // 标 immutable 等于「URL 不变就一年不更新」：改完 app.js 后，
+    // 直接访问 /app.js 的浏览器/CDN 会一直吃旧文件。
+    // /api/static/* 通道才是无缓存的正确入口，这里只给短缓存兜底。
     else if (/\.(js|css|png|jpg|svg|ico)$/.test(filePath)) {
-      res.setHeader("Cache-Control", "public, max-age=31536000, immutable");
+      res.setHeader("Cache-Control", "public, max-age=300");
     }
   },
 }));

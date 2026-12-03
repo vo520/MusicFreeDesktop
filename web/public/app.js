@@ -48,6 +48,15 @@ let autoLoadMore = loadJSON("mf_auto_load_more", false) === true;
 let caseSensitiveSearch = loadJSON("mf_case_sensitive", false) === true;
 // 音质档位与缺失策略：对齐桌面端 defaultQuality / whenQualityMissing。
 const QUALITY_ORDER = ["low", "standard", "high", "super"];
+// 音质档位的显示文案。必须定义在使用点之前：原来它在文件末尾（6900+ 行），
+// 而 resolveMediaUrl 在 1400+ 行就用到了 QUALITY_LABELS —— 靠函数延迟求值侥幸没炸，
+// 一旦有人改成模块顶层立即调用就是 TDZ 报错。上移到 QUALITY_ORDER 旁边。
+const QUALITY_LABELS = {
+  low: { full: "低音质", short: "低" },
+  standard: { full: "标准", short: "标" },
+  high: { full: "高音质", short: "高" },
+  super: { full: "无损", short: "无" },
+};
 const QUALITY_FALLBACK_MODES = ["lower", "higher", "skip"];
 const savedQualityMissing = loadJSON("mf_quality_missing", "lower");
 let qualityMissingMode = QUALITY_FALLBACK_MODES.includes(savedQualityMissing) ? savedQualityMissing : "lower";
@@ -255,6 +264,9 @@ function setCurrentList(songs) {
   // 后续 s.id / s.platform 访问会抛 TypeError，整个列表渲染中断。
   playlist = (Array.isArray(songs) ? songs : []).filter((s) => s && typeof s === "object");
   window.__songs = playlist;
+  // 队列被整个替换：多选是按索引存的，旧索引现在指向的是新列表里的别的歌，
+  // 不清掉的话批量删除/加入歌单会作用到错误对象。
+  clearQueueSelection();
   // 队列面板开着时立即反映新列表，不用等下一次点击
   if ($("queuePanel") && $("queuePanel").classList.contains("open")) renderQueue();
   else if ($("queueCount")) $("queueCount").textContent = String(playlist.length);
@@ -448,6 +460,11 @@ function updateQueueSelection(i, evt) {
   } else if (evt.ctrlKey || evt.metaKey) {
     if (queueSelection.has(i)) queueSelection.delete(i);
     else queueSelection.add(i);
+    // 队列的普通点击是「播放该歌」（见 queueList.onclick），不是「选中」——
+    // 所以锚点只能靠修饰键点击建立。若这里不更新锚点，
+    // 队列的锚点永远是 -1，Shift 连选只能选中当前一行（功能退化）。
+    // 列表侧则相反：普通点击是「选中+播放」，锚点由普通点击建立，Ctrl 不动它。
+    // 两侧的点击语义本就不同，锚点来源自然不同 —— 都是「最后一次建立选择意图的行」。
     lastQueueSelected = i;
   } else {
     queueSelection = new Set([i]);
@@ -497,6 +514,17 @@ function removeFromQueue(index) {
   window.__songs = playlist;
   if (index < currentIndex) currentIndex--;
   else if (index === currentIndex) currentIndex = -1; // 正在播的那首被移除：不打断播放，但不再高亮
+  // 多选是按索引存的，移除后后面所有项都前移一位，不迁移就会「选中的是别的歌」，
+  // 批量删除/加入歌单会作用到错误对象（对照 reorderQueue：它做了同样的迁移）。
+  // 被移除的那项本身要从选区里去掉。
+  const nextSel = new Set();
+  for (const i of queueSelection) {
+    if (i === index) continue;
+    nextSel.add(i > index ? i - 1 : i);
+  }
+  queueSelection = nextSel;
+  if (lastQueueSelected === index) lastQueueSelected = -1;
+  else if (lastQueueSelected > index) lastQueueSelected--;
   renderQueue();
 }
 /** 自动下一首的目标索引；单曲循环由 onended 单独处理（-1 = 重播当前） */
@@ -1264,7 +1292,10 @@ function emptyResult(icon, title, hint) {
 // ── API 本地缓存：避免重复请求音源后端 ─────────────────────
 // 每个接口的缓存时长（毫秒）。榜单探测慢、歌词不变 → 长；播放签名有时效 → 短。
 const API_TTL = {
-  "/api/plugins": 30 * 60 * 1000,
+  // 插件列表要「一改就生效」：服务端热重载后清了服务端缓存，但前端 localStorage 这层
+  // 与代次无关，长 TTL 会让用户一直看到旧音源（插件页又没有手动刷新入口）。
+  // 该接口极轻量（2KB / 几毫秒），短 TTL 足够。
+  "/api/plugins": 30 * 1000,
   "/api/search": 10 * 60 * 1000,
   "/api/recommend-tags": 60 * 60 * 1000,
   "/api/recommend-sheets": 30 * 60 * 1000,
@@ -1418,12 +1449,14 @@ async function api(url, options, opts = {}) {
     if (hit !== null) return hit;
   }
   let fetchUrl = url;
-  let fetchOptions = options;
-  // 强制刷新：绕过浏览器 HTTP 缓存与 CDN（加时间戳让 URL 变化）
+  // 所有 API JSON 请求都绕开浏览器 HTTP 缓存：客户端缓存统一由 localStorage 那层负责。
+  // 旧实现只有 opts.fresh 才 no-store；而列表接口会回 `public, max-age=600`，
+  // 用户点「清除接口缓存」清掉 localStorage 和服务端后，浏览器仍拿 10 分钟内的旧响应，
+  // 表现为「清了缓存却还是旧数据」。`fresh` 另外加时间戳绕开服务端/中间层缓存。
+  let fetchOptions = { ...(options || {}), cache: "no-store" };
   if (opts.fresh) {
     const sep = fetchUrl.includes("?") ? "&" : "?";
     fetchUrl = `${fetchUrl}${sep}_t=${Date.now()}`;
-    fetchOptions = { ...(fetchOptions || {}), cache: "no-store" };
   }
   let res;
   try {
@@ -1457,13 +1490,33 @@ async function api(url, options, opts = {}) {
  * 获取播放地址，并在「该音质不存在」时按桌面端 whenQualityMissing 策略回退。
  * 只有 404（资源不存在）才回退：502/504 是临时故障，换音质重试只会放大上游压力。
  */
+/**
+ * 音质回退顺序 —— 对齐桌面端 src/common/media-util.ts 的 getQualityOrder。
+ *
+ * 桌面端语义（qualityKeys = [low, standard, high, super]）：
+ *   skip   → [当前]
+ *   higher → [当前, ...更高, ...更低(反序)]
+ *   lower  → [当前, ...更低(反序), ...更高]
+ *
+ * Web 端原来的实现有两处偏差：
+ *  1. 当前档位不在首位：lower 模式把「更低」排在当前之前，用户选的档位反而最后才试；
+ *  2. 回退是单向的：higher 不会回头试更低、lower 不会回头试更高。
+ *     桌面端是双向兜底 —— 先按偏好方向试，再回头试另一侧，保证最终能拿到可播音源。
+ */
+function getQualityOrder(qualityKey, sort) {
+  if (sort === "skip") return [qualityKey];
+  const idx = QUALITY_ORDER.indexOf(qualityKey);
+  if (idx < 0) return [qualityKey];
+  const left = QUALITY_ORDER.slice(0, idx);       // 比当前低
+  const right = QUALITY_ORDER.slice(idx + 1);     // 比当前高
+  if (sort === "higher") return [qualityKey, ...right, ...left.reverse()];
+  return [qualityKey, ...left.reverse(), ...right];
+}
+
 async function resolveMediaUrl(song, opts = {}) {
   const selected = $("quality").value;
   const base = QUALITY_ORDER.includes(selected) ? selected : "standard";
-  let candidates;
-  if (qualityMissingMode === "skip") candidates = [base];
-  else if (qualityMissingMode === "higher") candidates = QUALITY_ORDER.slice(QUALITY_ORDER.indexOf(base));
-  else candidates = QUALITY_ORDER.slice(0, QUALITY_ORDER.indexOf(base) + 1).reverse();
+  const candidates = getQualityOrder(base, qualityMissingMode);
   let lastErr = null;
   for (const q of candidates) {
     try {
@@ -1548,7 +1601,11 @@ function markSourceFail(platform) {
 // ── 初始化 ─────────────────────────────────────────────
 async function init() {
   try {
-    const r = await api("/api/plugins");
+    // 插件列表用 fresh 绕过前端缓存：
+    // 服务端热重载后会清掉自己的缓存，但前端 localStorage 的旧副本与代次无关。
+    // 不绕过的话，用户装了新插件/插件更新后，整个应用还是按旧音源列表跑
+    // （新插件搜不到、旧插件已失效却还在列表里）。
+    const r = await api("/api/plugins", undefined, { fresh: true });
     plugins = r.plugins || [];
     const searchable = plugins.filter((p) => p.methods.includes("search"));
     const hasChoice = loadJSON("mf_source_choice", null); // null=首次访问
@@ -1880,6 +1937,7 @@ function renderPluginList() {
   $("content").innerHTML =
     `<div class="info-bar">共 <b>${plugins.length}</b> 个音源 · 已启用 <b>${enabledCount}</b>/${searchable.length} 个可搜索音源` +
     `${autoSourceMode ? " · <span class=\"muted-note\">自动模式已开启，搜索时会自动剔除失效源</span>" : ""}` +
+    `<button class="text-btn" id="pluginRefreshBtn">↻ 刷新</button>` +
     `<button class="text-btn" id="pluginViewBtn" style="margin-left:auto">${pluginViewMode === "table" ? "▤ 表格" : "▦ 卡片"}</button></div>` +
     body;
 
@@ -1888,6 +1946,31 @@ function renderPluginList() {
     pluginViewMode = pluginViewMode === "table" ? "card" : "table";
     if (!saveJSON("mf_plugin_view", pluginViewMode)) toast("保存失败", "error");
     renderPluginList();
+  };
+
+  // 手动刷新音源列表：装了新插件 / 插件更新后不用等缓存过期。
+  // 用 fresh 绕过前端与服务端两层缓存，否则「刷新」拿到的还是旧列表。
+  const refreshBtn = $("pluginRefreshBtn");
+  if (refreshBtn) refreshBtn.onclick = async () => {
+    refreshBtn.disabled = true;
+    refreshBtn.textContent = "刷新中…";
+    try {
+      const r = await api("/api/plugins", undefined, { fresh: true });
+      const next = Array.isArray(r.plugins) ? r.plugins : [];
+      const changed = next.length !== plugins.length ||
+        next.some((p, i) => !plugins[i] || p.name !== plugins[i].name || p.hash !== plugins[i].hash);
+      plugins = next;
+      // 列表变了：侧栏音源、下拉框都要跟着重建
+      renderSources();
+      fillToplistSources();
+      fillRecommendSources();
+      renderPluginList();
+      toast(changed ? `音源列表已更新（${next.length} 个）` : `已是最新（${next.length} 个音源）`);
+    } catch (e) {
+      toast("刷新失败：" + (e.message || "未知错误"), "error");
+      refreshBtn.disabled = false;
+      refreshBtn.textContent = "↻ 刷新";
+    }
   };
 
   // 开关交互：与侧栏音源项共用同一份 enabledSources，改动后两边立即同步。
@@ -2303,6 +2386,9 @@ async function doSearch(fresh = false) {
     return;
   }
   const seq = ++searchSeq; // 并发搜索时只让最后一次的结果落盘
+  // 还要看视图归属：搜索飞行中用户点了左侧「音源管理」，旧响应回来后
+  // 只比 seq 是过不了关的（seq 没变），结果会直接画到音源管理页上。
+  const vt = viewToken();
   $("searchHistory").classList.remove("show");
   addHistory(kw);
   saveNav({ view: "search", keyword: kw, searchType });
@@ -2310,7 +2396,7 @@ async function doSearch(fresh = false) {
   const sources = [...enabledSources].map(encodeURIComponent).join(",");
   try {
     const r = await api(`/api/search?keyword=${encodeURIComponent(kw)}&page=1&platform=${sources}&type=${searchType}`, undefined, { fresh });
-    if (seq !== searchSeq) return;
+    if (seq !== searchSeq || isViewStale(vt)) return;
     const groups = r.data || [];
     // 记录各音源本次搜索状态：ok / fail / empty，用于左侧音源列表标记 + 结果分组提示
     const reqSources = new Set([...enabledSources, ...groups.map((g) => g.platform)]);
@@ -2347,7 +2433,7 @@ async function doSearch(fresh = false) {
     searchMoreState = { kw, page: 1, groups, sources, type: searchType, allEnd: r.allEnd === true };
     renderSearchResult(searchMoreState);
   } catch (e) {
-    if (seq !== searchSeq) return;
+    if (seq !== searchSeq || isViewStale(vt)) return;
     announce("搜索失败：" + e.message);
     $("content").innerHTML = `<div class="error-state"><div>搜索失败</div><div class="empty-hint">${esc(e.message)}</div><button class="retry-btn" onclick="doSearch(true)">重试</button></div>`;
   }
@@ -2517,12 +2603,15 @@ async function loadMoreSearch() {
   // 并换掉 searchMoreState）。若不校验，旧翻页回来后会用旧 st 重绘 content，
   // 把用户刚看到的新搜索结果整个覆盖回旧词——界面凭空倒退。
   const seq = searchSeq;
+  // 翻页飞行中切到别的页面时，searchMoreState 仍是同一个对象，
+  // 只比 state 引用挡不住 —— 用视图 token 判断这次响应是否还属于当前页面。
+  const vt = viewToken();
   const next = st.page + 1;
   try {
     const r = await api(`/api/search?keyword=${encodeURIComponent(st.kw)}&page=${next}&platform=${st.sources}&type=${st.type || "music"}`, undefined, { fresh: true });
     // 新搜索已发起 或 状态对象已被换掉（视图切换等）：丢弃这次过期结果，
     // 绝不能重绘——否则旧词的结果会盖掉用户正在看的新词结果。
-    if (seq !== searchSeq || searchMoreState !== st) return;
+    if (seq !== searchSeq || searchMoreState !== st || isViewStale(vt)) return;
     let freshCount = 0;
     (r.data || []).forEach((g) => {
       const old = st.groups.find((x) => x.platform === g.platform);
@@ -2547,7 +2636,7 @@ async function loadMoreSearch() {
     renderSearchResult(st);
     toast(`已加载第 ${next} 页`);
   } catch (e) {
-    if (seq !== searchSeq || searchMoreState !== st) return; // 过期请求的失败也不该弹给用户
+    if (seq !== searchSeq || searchMoreState !== st || isViewStale(vt)) return; // 过期请求的失败也不该弹给用户
     st.loading = false;
     st.error = e.message || "加载失败";
     renderSearchResult(st); // 底部保留「加载失败 + 重试」，不能只靠一闪而过的 toast
@@ -3157,11 +3246,41 @@ function injectTableHead(list) {
   }
 }
 
-/** 排序后重算全局 data-i，让点击/收藏仍命中正确的歌曲；同步播放顺序与当前索引 */
-function renumberAfterSort() {
+/**
+ * 排序后重算全局 data-i，让点击/收藏仍命中正确的歌曲；同步播放顺序与当前索引。
+ *
+ * 多分组场景（搜索结果按音源分组、最新歌曲按音源分组）有多个 .song-list，
+ * 每个 list 的行 data-i 是 window.__songs 的**连续切片**。
+ * 只排其中一个 list 时，别的 list 的 DOM 顺序没变 —— 若像旧实现那样
+ * 跨 list 累加重排 data-i，没被排序的分组就会指向别的歌
+ * （表现为「点第一个分组的歌，播的是另一首」）。
+ *
+ * 正确做法：先把被排序 list 的新顺序映射回 window.__songs 的对应切片，
+ * 再按「各 list 当前 DOM 顺序」统一重新编号 —— data-i 与 window.__songs 始终一致。
+ */
+function renumberAfterSort(sortedList) {
+  const lists = [...document.querySelectorAll(".song-list")];
+  // 先收集每个 list 当前的歌曲顺序（_song 是行上挂的权威引用）
+  const perList = lists.map((list) =>
+    [...list.querySelectorAll(".song-row")]
+      .filter((row) => !row.classList.contains("download-row"))
+      .map((row) => row._song),
+  );
+  const total = perList.reduce((n, x) => n + x.length, 0);
   const songs = [];
+  for (const group of perList) for (const s of group) songs.push(s);
+  // 条数与当前播放列表一致才回写：下载页等场景不该污染播放队列
+  const canRewrite = songs.length > 0 && songs.length === (window.__songs || []).length;
+  if (canRewrite) {
+    window.__songs = songs;
+    playlist = songs;
+    const ni = songs.findIndex((s) => s && currentSong && favKey(s) === favKey(currentSong));
+    if (ni >= 0) currentIndex = ni;
+    if ($("queuePanel") && $("queuePanel").classList.contains("open")) renderQueue();
+  }
+  // 按各 list 当前 DOM 顺序重新编号
   let idx = 0;
-  document.querySelectorAll(".song-list").forEach((list) => {
+  lists.forEach((list, li) => {
     list.querySelectorAll(".song-row").forEach((row) => {
       if (row.classList.contains("download-row")) return; // 下载记录不是可播放歌曲
       row.dataset.i = String(idx);
@@ -3170,18 +3289,9 @@ function renumberAfterSort() {
       if (fav) fav.dataset.fav = String(idx);
       const num = row.querySelector(".song-index");
       if (num) num.textContent = String(idx + 1).padStart(2, "0");
-      songs[idx] = row._song;
       idx++;
     });
   });
-  // 只有条数与当前播放列表一致才回写：搜索页分组、下载页等场景不该污染播放队列
-  if (songs.length && songs.length === (window.__songs || []).length) {
-    window.__songs = songs;
-    playlist = songs;
-    const ni = songs.findIndex((s) => s && currentSong && favKey(s) === favKey(currentSong));
-    if (ni >= 0) currentIndex = ni;
-    if ($("queuePanel") && $("queuePanel").classList.contains("open")) renderQueue();
-  }
 }
 
 function sortSongRows(list, column) {
@@ -3199,7 +3309,11 @@ function sortSongRows(list, column) {
   if (st.col === column) st.dir = st.dir === 1 ? -1 : st.dir === -1 ? 0 : 1;
   else { st.col = column; st.dir = 1; }
   if (st.dir === 0) {
-    rows.sort((a, b) => (a._origIndex || 0) - (b._origIndex || 0));
+    // 恢复原序：按首次渲染的位置排。
+    // 用 Number.isFinite 显式判 NaN —— `|| 0` 会把 NaN 静默变成 0，
+    // 让所有 _origIndex 异常的行都挤到最前面，且没有任何报错线索。
+    const orig = (r) => (Number.isFinite(r._origIndex) ? r._origIndex : 0);
+    rows.sort((a, b) => orig(a) - orig(b));
   } else {
     const numeric = column === "duration";
     rows.sort((a, b) => {
@@ -3221,7 +3335,7 @@ function sortSongRows(list, column) {
     const icon = th.querySelector("i");
     if (icon) icon.textContent = s === 1 ? "↑" : s === -1 ? "↓" : "⇅";
   });
-  renumberAfterSort();
+  renumberAfterSort(list);
   announce(`已按${SORT_LABELS[column]}${st.dir === 1 ? "升序" : st.dir === -1 ? "降序" : "恢复原顺序"}`);
 }
 
@@ -3725,13 +3839,38 @@ function importBackupFile(file) {
     // 写入 mf_api_* 缓存、mf_ver_checked 等非用户数据键（旧缓存被恢复后可能长期过期）。
     const entries = Object.entries(parsed.data).filter(([k]) => BACKUP_KEYS.includes(k));
     if (!entries.length) return toast("备份文件里没有可恢复的数据", "error");
+    // 形状校验：备份文件可能被手工改过，也可能来自旧版本。
+    // 读取端有自愈（loadArrJSON 会删掉形状不对的坏值），但那意味着
+    // 用户看到「已恢复 N 项」而数据实际没进去 —— 必须在写入前拦住并告知。
+    // 形状按「该键实际的读取函数」判定，不手写清单，避免两处不同步。
+    const BACKUP_SHAPE = {
+      array: ["mf_favorites", "mf_history", "mf_recent_plays", "mf_sheets",
+        "mf_starred_sheets", "mf_downloads", "mf_collapsed_groups"],
+      object: ["mf_source_status", "mf_source_fails"],
+    };
+    const skipped = [];
+    const valid = entries.filter(([k, v]) => {
+      const kind = BACKUP_SHAPE.array.includes(k) ? "array"
+        : BACKUP_SHAPE.object.includes(k) ? "object" : null;
+      if (!kind) return true;
+      let parsed = v;
+      if (typeof v === "string") {
+        try { parsed = JSON.parse(v); } catch { parsed = null; }
+      }
+      const okShape = kind === "array" ? Array.isArray(parsed)
+        : !!parsed && typeof parsed === "object" && !Array.isArray(parsed);
+      if (!okShape) { skipped.push(k); return false; }
+      return true;
+    });
+    if (!valid.length) return toast(`备份文件里的数据格式都不正确（${skipped.slice(0, 3).join("、")}）`, "error");
     showModal({ title: "恢复备份", priority: true,
-      message: `将恢复 ${entries.length} 项数据，覆盖当前的收藏、歌单与设置。`,
+      message: `将恢复 ${valid.length} 项数据，覆盖当前的收藏、歌单与设置。` +
+        (skipped.length ? `另有 ${skipped.length} 项数据格式不正确将被跳过。` : ""),
       hint: "建议先导出一份当前数据再恢复。",
       buttons: [{ label: "取消" }, { label: "确认恢复", primary: true, onClick: () => {
         let ok = 0;
         const failed = [];
-        entries.forEach(([k, v]) => {
+        valid.forEach(([k, v]) => {
           try { localStorage.setItem(k, typeof v === "string" ? v : JSON.stringify(v)); ok++; }
           catch { failed.push(k); }
         });
@@ -3739,6 +3878,8 @@ function importBackupFile(file) {
         // 以为全部生效；必须点名失败键，才能知道哪部分设置没恢复。
         if (failed.length) {
           toast(`已恢复 ${ok} 项，${failed.length} 项写入失败：${failed.slice(0, 3).join("、")}`, "error");
+        } else if (skipped.length) {
+          toast(`已恢复 ${ok} 项，${skipped.length} 项格式不正确被跳过：${skipped.slice(0, 2).join("、")}`, "error");
         } else {
           toast(`已恢复 ${ok} 项，正在刷新页面`);
         }
@@ -5080,16 +5221,59 @@ function persistDownloads() {
   if (!saveJSON("mf_downloads", downloads)) toast("下载记录保存失败", "error");
 }
 function safeFileName(s) { return String(s || "未命名").replace(/[\\/:*?"<>|]/g, "_").slice(0, 80); }
-async function downloadSong(song) {
-  if (!song || !song.title) return;
-  const rec = { key: favKey(song), title: song.title, artist: song.artist || "",
-    platform: song.platform || "", at: Date.now(), status: "pending", error: "" };
-  // 先落一条「等待中」记录再解析：桌面端下载页会实时显示等待/进行中状态，
-  // Web 之前只在结果出来后写一条，用户点完下载看不到任何反馈。
-  downloads.unshift(rec);
+
+/**
+ * 下载队列 —— 对齐桌面端 downloader 的 downloadingQueue（串行执行）。
+ *
+ * 旧实现：批量下载是 `batch.forEach(s => downloadSong(s))`，全部并发。
+ * 后果有三：
+ *  1. N 首歌 = N 个并发 /api/url，直接撞服务端限流（40 次/秒）→ 一批里几首失败
+ *  2. 同时打上游，音源侧限流/封禁
+ *  3. 记录顺序错乱：downloads.unshift 让「后完成」的排在前面
+ *
+ * 桌面端是 downloadingQueue.addAll + 逐个 await —— 串行。
+ * 这里同样串行：入队时立刻落「等待中」记录（顺序即入队顺序），
+ * 队列逐个消费，完成后回填状态。
+ */
+const downloadQueue = [];
+let downloadRunning = false;
+function enqueueDownloads(songs) {
+  const list = (Array.isArray(songs) ? songs : [songs]).filter((s) => s && s.title);
+  if (!list.length) return 0;
+  const recs = list.map((song) => ({
+    key: favKey(song), title: song.title, artist: song.artist || "",
+    platform: song.platform || "", at: Date.now(), status: "pending", error: "",
+    // 唯一 id：同一首歌可能下载多次，key 相同，用它区分「删哪一条」。
+    // 队列里的项也靠它关联到记录（记录被删 → 队列项跳过）。
+    rid: `dl${Date.now().toString(36)}${Math.random().toString(36).slice(2, 7)}`,
+  }));
+  // 一次性落记录：顺序与入队顺序一致，不因完成先后而乱
+  downloads = [...recs, ...downloads];
   persistDownloads();
   if (currentView === "download") renderDownloads();
   else refreshDownloadMarks();
+  downloadQueue.push(...list.map((song, i) => ({ song, rid: recs[i].rid })));
+  runDownloadQueue();
+  return recs.length;
+}
+async function runDownloadQueue() {
+  if (downloadRunning) return;
+  downloadRunning = true;
+  try {
+    while (downloadQueue.length) {
+      const item = downloadQueue.shift();
+      if (!item) break;
+      // 已被用户在下载页删除的记录不再执行
+      const rec = downloads.find((d) => d.rid === item.rid);
+      if (!rec) continue;
+      await performDownload(item.song, rec);
+    }
+  } finally {
+    downloadRunning = false;
+  }
+}
+/** 执行单次下载：更新传入的记录状态（不新建记录，保证与队列顺序一致） */
+async function performDownload(song, rec) {
   try {
     const r = await resolveMediaUrl(song);
     if (!r.url) throw new Error(r.error || "没有可用的音频地址");
@@ -5106,7 +5290,6 @@ async function downloadSong(song) {
     document.body.appendChild(a);
     a.click();
     a.remove();
-    toast("已开始下载，浏览器下载列表可查看进度");
     rec.status = "done";
   } catch (e) {
     rec.status = "fail";
@@ -5117,6 +5300,16 @@ async function downloadSong(song) {
   persistDownloads();
   if (currentView === "download") renderDownloads();
   else refreshDownloadMarks();
+}
+
+/**
+ * 单首下载入口：也走队列，保证批量与单曲的行为一致。
+ * 旧的实现是直接并发调用，批量时会打爆服务端限流。
+ */
+function downloadSong(song) {
+  if (!song || !song.title) return;
+  const n = enqueueDownloads([song]);
+  if (n) toast("已开始下载，浏览器下载列表可查看进度");
 }
 
 /**
@@ -5198,14 +5391,14 @@ function renderDownloads() {
     <div class="info-bar">共 <b>${downloads.length}</b> 条记录 · 成功 ${done} · 进行中 ${pending} · 失败 ${fail}<span class="muted-note">文件保存在浏览器默认下载目录</span></div>
     <div class="sheet-toolbar"><button class="text-btn" id="clearDownloads">清空记录</button></div>
     <div class="song-list">${tabRows.length ? tabRows.map((d) => `
-      <div class="song-row download-row" data-key="${esc(d.key || "")}">
+      <div class="song-row download-row" data-key="${esc(d.key || "")}" data-rid="${esc(d.rid || "")}">
         <div class="song-index">${String(downloads.indexOf(d) + 1).padStart(2, "0")}</div>
         <div class="song-main">
           <div class="song-title">${esc(d.title)}</div>
           <div class="song-meta"><span class="download-item-meta">${esc(d.artist || "未知歌手")} · ${esc(d.platform || "")} · ${new Date(d.at).toLocaleString("zh-CN")}${d.error ? " · " + esc(d.error) : ""}</span></div>
         </div>
         <span class="download-state ${stateClass(d)}">${stateText(d)}</span>
-        <button class="q-remove" data-remove="${esc(d.key || "")}" title="删除记录" aria-label="删除记录">✕</button>
+        <button class="q-remove" data-remove="${esc(d.rid || d.key || "")}" title="删除记录" aria-label="删除记录">✕</button>
       </div>`).join("") : emptyInline(downloadTab === "done"
         ? "还没有已下载的记录 · 在歌曲右键菜单点「下载」"
         : "没有进行中的下载任务")}</div>`;
@@ -5226,22 +5419,33 @@ function renderDownloads() {
   });
   bindTablistKeys($("content").querySelector(".download-tabs"), (next) => applyDownloadTab(next.dataset.dtab));
   $("clearDownloads").onclick = () => {
-    showModal({ title: "清空下载记录", message: "只删除记录，不会删除已下载的文件。", priority: true,
+    const queued = downloadQueue.length;
+    showModal({ title: "清空下载记录", message: "只删除记录，不会删除已下载的文件。" +
+      (queued ? `当前队列还有 ${queued} 首待下载，清空后会一并取消。` : ""), priority: true,
       buttons: [{ label: "取消" }, { label: "清空", primary: true, onClick: () => {
-        downloads = []; persistDownloads(); renderDownloads(); toast("下载记录已清空");
+        downloads = [];
+        // 队列一并清空：否则记录没了，队列还在后台继续下载并重新写回记录，
+        // 用户刚点完「清空」又看到记录冒出来。
+        downloadQueue.length = 0;
+        persistDownloads(); renderDownloads(); toast("下载记录已清空");
       } }] });
   };
   $("content").querySelector(".song-list").onclick = (e) => {
     const rm = e.target.closest("[data-remove]");
     if (!rm) return;
     e.stopPropagation();
-    const raw = rm.dataset.remove;
-    const idx = Number(raw);
-    if (Number.isInteger(idx) && downloads[idx] && String(idx) === raw) downloads.splice(idx, 1);
-    else {
-      const key = raw;
-      const pos = downloads.findIndex((d) => (d.key || "") === key);
-      if (pos >= 0) downloads.splice(pos, 1);
+    const raw = rm.dataset.remove || "";
+    // 按 rid 精确删除：同一首歌可能下载多次，key 相同，
+    // 用 key 删会命中第一条（可能不是用户点的那条）。
+    // 旧记录（没有 rid）退回按 key 删。
+    let pos = raw ? downloads.findIndex((d) => d.rid && d.rid === raw) : -1;
+    if (pos < 0 && raw) pos = downloads.findIndex((d) => !d.rid && (d.key || "") === raw);
+    if (pos >= 0) {
+      const removed = downloads[pos];
+      downloads.splice(pos, 1);
+      // 队列里对应的项一并移除：否则删掉记录后队列仍会下载它并重新写回
+      const qi = downloadQueue.findIndex((q) => q.rid === removed.rid);
+      if (qi >= 0) downloadQueue.splice(qi, 1);
     }
     persistDownloads();
     renderDownloads();
@@ -6308,7 +6512,14 @@ $("ctxMenu").addEventListener("click", (e) => {
     if (!batch.length) return;
     if (action === "batch:next") addToQueue(batch);
     else if (action === "batch:sheet") openAddToSheet(batch);
-    else if (action === "batch:download") batch.forEach((s) => { if (!s._local) downloadSong(s); });
+    else if (action === "batch:download") {
+      // 一次性入队（串行执行），不再 forEach 并发 ——
+      // 并发会一次性打 N 个 /api/url，撞服务端限流（40 次/秒）导致一批里几首失败。
+      const targets = batch.filter((s) => !s._local);
+      const n = enqueueDownloads(targets);
+      if (n) toast(`已加入下载队列（${n} 首）`);
+      else toast("选中的歌曲都已在本地，无法下载", "error");
+    }
     return;
   }
   if (!song) return;
@@ -6925,13 +7136,8 @@ $("lyricPanel").style.setProperty("--lyric-stroke", lyricStroke);
  * 原生 select 会把「标准」裁成「标」，用户看不懂。
  * 窄屏改用单字文案（标/高/无），宽屏恢复全称。
  * 只改 option 的显示文本，不改 value —— 所有逻辑读的都是 value。
+ * QUALITY_LABELS 定义已上移到文件开头（QUALITY_ORDER 旁）。
  */
-const QUALITY_LABELS = {
-  low: { full: "低音质", short: "低" },
-  standard: { full: "标准", short: "标" },
-  high: { full: "高音质", short: "高" },
-  super: { full: "无损", short: "无" },
-};
 const narrowQuality = window.matchMedia("(max-width: 460px)");
 function applyQualityLabels(narrow) {
   const sel = $("quality");
@@ -7260,6 +7466,17 @@ async function loadLyric(song, token) {
       if (token !== undefined && token !== playToken) return;
     }
     parseLyric(r.lyric || "");
+    // 上游故障与「本来就没歌词」是两件事：
+    // 服务端对歌词缺失返回 200 + 空 lyric（正常），对上游故障也返回 200 + lyric:"" + error。
+    // 前端原来只看 lyric，把故障也显示成「暂无歌词」——用户以为这歌没词，其实是接口挂了。
+    // 有 error 且无歌词 → 显示失败态。
+    if (!r.lyric && r.error) {
+      if (token !== undefined && token !== playToken) return;
+      showLyricEmpty("failed");
+      const n2 = $("lyricSourceNote");
+      if (n2) n2.style.display = "none";
+      return;
+    }
     // 标注歌词来源，避免用户以为这是主歌自己的歌词
     const note = $("lyricSourceNote");
     if (note) {

@@ -27,7 +27,9 @@ const APP = fs.readFileSync(path.join(__dirname, '..', 'public', 'app.js'), 'utf
     })()`);
     await sleep(150);
 
-    // Ctrl 点选第 3、4 行（索引 2、3）
+    // 队列的普通点击是「播放该歌」，不是「选中」——
+    // 所以队列的 Shift 连选锚点只能靠 Ctrl 点选建立（列表侧则由普通点击建立）。
+    // Ctrl 点第 3、4 行 → 选中 2,3，锚点在最后一次 Ctrl 的行（index 3）。
     await cdp.evaluate(`(() => {
       const rows = document.querySelectorAll('#queueList .queue-row');
       rows[2].dispatchEvent(new MouseEvent('click', { ctrlKey:true, bubbles:true }));
@@ -35,6 +37,7 @@ const APP = fs.readFileSync(path.join(__dirname, '..', 'public', 'app.js'), 'utf
     })()`);
     await sleep(80);
     ck.ok(await cdp.evaluate(`[...queueSelection].sort((a,b)=>a-b).join(',')`) === '2,3', 'Ctrl 多选第 3、4 行');
+    ck.ok(await cdp.evaluate(`lastQueueSelected`) === 3, 'Ctrl 点选建立连选锚点');
 
     // 把第 1 首拖到末尾：C/D 的索引应从 2/3 变成 1/2，选中项仍是那两首
     await cdp.evaluate(`reorderQueue(0, 5)`);

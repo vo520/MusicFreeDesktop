@@ -8,7 +8,8 @@ const APP = fs.readFileSync(path.join(__dirname, '..', 'public', 'app.js'), 'utf
 
 (async () => {
   const ck = new Checks('第133轮 备份导入边界');
-  const block = APP.slice(APP.indexOf('function importBackupFile('), APP.indexOf('function importBackupFile(') + 1900);
+  // 窗口要够长：第24批给导入加了形状校验代码，failed.push 已后移到偏移 ~2500
+  const block = APP.slice(APP.indexOf('function importBackupFile('), APP.indexOf('function importBackupFile(') + 3200);
   ck.ok(/Array\.isArray\(parsed\.data\)/.test(block), '拒绝数组型 data');
   ck.ok(/parsed\.app/.test(block), '校验备份来源标识');
   ck.ok(/failed\.push/.test(block), '收集写入失败的键');
