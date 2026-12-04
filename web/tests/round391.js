@@ -17,6 +17,14 @@ const URL = process.env.MF_URL || 'http://127.0.0.1:8080/';
   ck.ok(/if \(nav\.searchType && nav\.searchType !== searchType\)/.test(albumBranch),
     '恢复专辑/歌手时恢复搜索分类');
   ck.ok(/loadAlbumDetail : loadArtistDetail/.test(albumBranch), '仍加载对应详情');
+  ck.ok(!/switchView\("search", \{ restore: true, skipLoad: true \}\)/.test(albumBranch),
+    'album/artist 恢复不调 switchView（会改 hash，破坏刷新恢复）');
+  ck.ok(/currentView = view;/.test(albumBranch), '手工设置 currentView');
+  // init() 里 hash 与 nav 的宿主视图比较
+  const initSeg = app.slice(app.indexOf('init().then(() => {'), app.indexOf('init().then(() => {') + 1600);
+  ck.ok(/const hostView = \(v\) => \(v === "album" \|\| v === "artist"\) \? "search" : v;/.test(initSeg),
+    'album/artist 的宿主视图归一为 search');
+  ck.ok(/hostView\(nav\.view\) === hashView/.test(initSeg), '按宿主视图比较 hash 与 nav');
 
   // 静态：backToSearch 在结果不在内存时补搜
   const bts = app.slice(app.indexOf('function backToSearch('), app.indexOf('function backToSearch(') + 700);
@@ -84,7 +92,8 @@ const URL = process.env.MF_URL || 'http://127.0.0.1:8080/';
       hasEmpty: !!document.querySelector('#content .empty-state'),
       hasErr: !!document.querySelector('#content .error-state'),
       loading: !!document.querySelector('#content .loading-state'),
-      back: document.querySelector('#content .back-bar .text-btn')?.textContent || ''
+      back: document.querySelector('#content .back-bar .text-btn')?.textContent || '',
+      nav: localStorage.getItem('mf_nav_state')
     })`);
     ck.ok(after.kw === '周杰伦', '刷新后搜索词恢复', after.kw);
     ck.ok(after.tab === 'album', '刷新后搜索分类恢复', after.tab);
@@ -93,6 +102,47 @@ const URL = process.env.MF_URL || 'http://127.0.0.1:8080/';
     ck.ok(after.hasHeader || after.hasEmpty || after.hasErr, '刷新后有明确终态', JSON.stringify(after));
     ck.ok(!after.loading, '刷新后不留 loading 框', JSON.stringify(after));
     ck.ok(after.back.includes('返回搜索'), '返回按钮是「返回搜索」', after.back);
+
+    // ── 带 hash 的场景：用户在搜索页点开专辑，hash 仍是 #search ──
+    // 刷新后必须回到专辑详情，不能被 hash 深链劫持到搜索页。
+    await cdp.evaluate(`(() => {
+      localStorage.setItem('mf_nav_state', JSON.stringify({
+        view: 'album', keyword: '周杰伦', searchType: 'album',
+        sub: { type: 'album', item: { id:'al-test', platform:'Z·网易云', title:'测试专辑' } }
+      }));
+    })()`);
+    // 用 addScriptToEvaluateOnNewDocument 注入：只对**后续导航**生效，
+    // 导航后再注入就晚了 —— init() → restoreNav → loadAlbumDetail 的首个请求
+    // 已经打到真实接口（404），页面停在失效空态。
+    await cdp.send('Page.addScriptToEvaluateOnNewDocument', { source: `
+      (() => {
+        const orig = window.fetch;
+        window.fetch = function(u, o) {
+          const url = String(typeof u === 'string' ? u : (u && u.url) || '');
+          if (/\\/api\\/album(\\?|&|$)/.test(url)) {
+            return Promise.resolve(new Response(JSON.stringify({
+              data: [{ id:'al-test', title:'测试专辑', artist:'甲', platform:'Z·网易云' }],
+              album: { id:'al-test', title:'测试专辑', artist:'甲', platform:'Z·网易云' },
+              isEnd: true
+            }), { status:200, headers:{'Content-Type':'application/json'} }));
+          }
+          return orig.call(window, u, o);
+        };
+      })();
+    ` });
+    await cdp.navigate(URL + '?r=' + Date.now() + '#search'); await cdp.waitReady(800);
+    await waitFor(cdp, `typeof currentView === 'string'`, 12000);
+    await sleep(2500);
+    const withHash = await cdp.evaluate(`({
+      view: typeof currentView === 'string' ? currentView : '',
+      hash: location.hash,
+      title: document.querySelector('#content .media-header-title')?.textContent || 'NONE', h: !!document.querySelector('#content .media-header'), rows: document.querySelectorAll('#content .song-row').length,
+      back: document.querySelector('#content .back-bar .text-btn')?.textContent || '',
+      nav: localStorage.getItem('mf_nav_state')
+    })`);
+    ck.ok(withHash.view === 'album', '带 hash 时仍回到专辑详情（不被深链劫持）', JSON.stringify(withHash));
+    ck.ok(withHash.title.includes('测试专辑'), '带 hash 时专辑标题正确', withHash.title);
+    ck.ok(withHash.back.includes('返回搜索'), '带 hash 时返回按钮正确', withHash.back);
 
     const jsErrs = errs.filter((e) => /exception/.test(e));
     ck.ok(jsErrs.length === 0, '无页面 JS 异常', jsErrs.slice(0, 3).join(' | '));

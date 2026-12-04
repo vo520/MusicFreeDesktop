@@ -2319,8 +2319,11 @@ function switchView(view, opt = {}) {
   // 用户点导航切页后按浏览器"后退"会直接离开本站，而不是退回上一个视图 ——
   // 注释里写的"可后退"必须真的成立。
   // opt.restore / 首次进入时不写历史（避免刷新一次就多一条记录）。
+  // opt.noHash：详情类视图（album/artist）没有对应的侧边栏入口，不是可分享的顶层视图，
+  // 改 hash 会破坏「刷新回到详情页」——刷新后 hash 与 nav.view 不一致，
+  // init() 里的深链判断会让 hash 赢，详情页就被冲掉了。
   const hashChanged = location.hash.slice(1) !== view;
-  if (hashChanged) {
+  if (hashChanged && !opt.noHash) {
     if (opt.restore || opt.silent) history.replaceState(null, "", "#" + view);
     else history.pushState(null, "", "#" + view);
   }
@@ -8281,9 +8284,16 @@ function restoreNav() {
     return;
   }
   navRestoring = true;
-  const done = () => {
-    setTimeout(() => { navRestoring = false; }, 0);
-  };
+  // 抑制只需要覆盖「同步写入 nav 的那一刻」——
+  // 恢复路径里所有会写 nav 的函数（loadSheetSongs / loadAlbumDetail /
+  // loadArtistDetail / loadToplistDetail / loadRecommendSheets / loadRecommendTags）
+  // 都是**先 saveNav 再 await**，所以同步解除就能挡住它们，
+  // 而不必用宏任务把抑制窗口拉长到一个事件循环。
+  //
+  // 用 setTimeout(0) 解除会有一个真实后果：恢复完成后到宏任务执行之间，
+  // 用户的任何导航写入（点歌单、点专辑）都会被静默丢弃 ——
+  // 用户点了歌单，刷新后却回不到那张歌单，而且没有任何提示。
+  const done = () => { navRestoring = false; };
   const view = nav.view;
   const sub = nav.sub;
   try {
@@ -8363,7 +8373,17 @@ function restoreNav() {
       if (sub?.key) openStarredSheet(sub.key);
       else switchView("recommend", { restore: true });
     } else if (view === "album" || view === "artist") {
-      switchView("search", { restore: true, skipLoad: true });
+      // 详情视图（专辑/歌手）不是可分享的顶层视图：没有侧边栏 nav-item，
+      // 也不该改 hash —— 改了之后刷新时 hash 与 nav.view 不一致，
+      // init() 的深链判断会让 hash 赢，详情页就被冲掉了。
+      // 所以这里手工铺视图状态（沿用 search 的布局：搜索框 + Tab 可见），
+      // 但既不调 switchView 也不写 hash。
+      currentView = view;
+      $("searchBox").style.display = "flex";
+      $("searchTabs").style.display = "flex";
+      $("toplistSource").style.display = "none";
+      $("recommendSource").style.display = "none";
+      syncNavNavigator();
       // 恢复搜索词与分类：专辑/歌手详情是从搜索结果点开的，
       // 用户点「← 返回搜索」时靠它回到那次搜索。
       // 不恢复的话输入框是空的 → backToSearch() 判定「没有关键词」→
@@ -8453,12 +8473,18 @@ init().then(() => {
   const nav = getNav();
   const hashView = location.hash.replace("#", "");
   const hashBtn = hashView ? document.querySelector(`.nav-item[data-view="${hashView}"]`) : null;
-  // **但上次停在子页面时，nav 优先**：
+  // **但 hash 与 nav 指向同一个视图时，nav 优先**：
   // 详情页（歌单/专辑/歌手/榜单）不改 hash —— 从搜索页点开一张歌单，hash 仍是 #search。
   // 无条件让 hash 赢就会跳过 restoreNav → 刷新后回不到那张歌单，用户丢掉了当前上下文。
-  // 代价是「本地有子页面状态时，深链不生效」—— 低频（深链要用户主动分享），
-  // 换高频的「详情页刷新恢复」，划算。
-  if (hashBtn && !(nav && nav.sub)) {
+  // 判据是「hash 视图 === nav 的宿主视图」：
+  //  - 同一宿主 → 是同一个视图内的子页面恢复，nav 该赢
+  //  - 不同宿主 → 是明确的深链意图（别人分享的链接），hash 该赢
+  //    （用「有没有 sub」判断会让「本地停在某张歌单时收到 #latest 分享链接」也失效）
+  // album/artist 的宿主是 search（它们是搜索结果点开的子页面，hash 保持 #search），
+  // 所以要先归一再比较。
+  const hostView = (v) => (v === "album" || v === "artist") ? "search" : v;
+  const sameView = nav && hostView(nav.view) === hashView;
+  if (hashBtn && !sameView) {
     // 深链进的是顶层视图，旧的子页面状态不该继续生效：
     // 不清掉的话下次刷新会又被它劫持（restoreNav 会恢复 sub）。
     // 必须在 click 之前清 —— switchView 里的 saveNav 是合并写，

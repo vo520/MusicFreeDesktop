@@ -227,6 +227,21 @@ async function resetState(cdp) {
   await cdp.evaluate(`location.reload()`).catch(() => {});
   await sleep(400);
   await cdp.waitReady(400).catch(() => {});
+  // **再删一次**：reload 会触发 init() 里的 switchView（写 nav={view:"search"}），
+  // 旧页面 pending 的异步写回也可能在这期间落地 —— 只删一次会留下残留。
+  // 残留的代价很实在：nav 里留着上一轮的 sub，restoreNav 会把它当成
+  // 「用户上次停在这个子页面」恢复，断言读到别的视图。
+  await cdp.evaluate(`(() => {
+    ${JSON.stringify(PREFERENCE_KEYS)}.forEach((k) => { try { localStorage.removeItem(k); } catch (e) {} });
+    try { history.replaceState(null, "", location.pathname + location.search); } catch (e) {}
+  })()`).catch(() => {});
+  await sleep(200);
+  // reload 之后再清一次 hash：reload 前清的那次可能被页面里 pending 的
+  // 异步任务（switchView 之类）用 pushState 覆盖掉。
+  // hash 残留的代价很实在：init() 里 hash 深链优先 → 上一轮停在 #settings
+  // 的页面会把这一轮劫持到设置页，断言「导航 view 是 xxx」读到 settings。
+  await cdp.evaluate(`(() => { try { history.replaceState(null, "", location.pathname + location.search); } catch (e) {} })()`).catch(() => {});
+  await sleep(150);
 }
 
 /**
