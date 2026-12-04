@@ -2,7 +2,7 @@
 'use strict';
 const fs = require('fs');
 const path = require('path');
-const { openPage, closeTarget, waitFor, collectErrors, Checks, sleep, resetState, text, navigateReady } = require('./cdp-lib');
+const { openPage, closeTarget, waitFor, collectErrors, Checks, sleep, resetState, text, reloadReady } = require('./cdp-lib');
 const URL = process.env.MF_URL || 'http://127.0.0.1:8080/';
 const JS = fs.readFileSync(path.join(__dirname, '..', 'public', 'desktop-lyric.js'), 'utf8');
 const CSS = fs.readFileSync(path.join(__dirname, '..', 'public', 'desktop-lyric.css'), 'utf8');
@@ -18,7 +18,7 @@ const CSS = fs.readFileSync(path.join(__dirname, '..', 'public', 'desktop-lyric.
   try {
     await resetState(cdp);
     await cdp.evaluate(`localStorage.setItem('mf_dl_config', JSON.stringify({ size: 48, font: '', color: '#ffffff', stroke: '#000000', strokeWidth: 3, locked: true }))`);
-    await navigateReady(cdp, process.env.MF_URL || 'http://127.0.0.1:8080/');
+    await reloadReady(cdp);
     await sleep(200);
 
     ck.ok(await cdp.evaluate(`document.querySelector('#dlLock').textContent.includes('🔒')`), '加载配置后显示锁定图标');

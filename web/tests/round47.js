@@ -1,7 +1,7 @@
 /* 第47轮：备份恢复与持久化边界审计 */
 'use strict';
 const fs = require('fs');
-const { attach, newTarget, closeTarget, waitFor, sleep, Checks, collectErrors, resetState} = require('./cdp-lib');
+const { attach, newTarget, closeTarget, waitFor, sleep, Checks, collectErrors, resetState, navigateReady } = require('./cdp-lib');
 const SRC = fs.readFileSync(__dirname + '/../public/app.js', 'utf8');
 const BASE = process.env.MF_URL || 'http://127.0.0.1:8080/';
 const PATCH = `

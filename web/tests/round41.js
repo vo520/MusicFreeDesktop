@@ -1,6 +1,6 @@
 /* 第41轮：真实浏览器端到端主流程回归 */
 'use strict';
-const { openPage, closeTarget, waitFor, collectErrors, Checks, sleep, resetState} = require('./cdp-lib');
+const { openPage, closeTarget, waitFor, collectErrors, Checks, sleep, resetState, navigateReady } = require('./cdp-lib');
 
 const URL = process.env.MF_URL || 'http://127.0.0.1:8080/';
 

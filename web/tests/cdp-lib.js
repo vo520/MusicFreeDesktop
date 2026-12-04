@@ -170,6 +170,19 @@ async function navigateReady(cdp, url, timeout = 15000) {
   await sleep(150);
 }
 
+/**
+ * 刷新当前页面并等它就绪。
+ *
+ * 与 navigateReady 的区别：不改 URL —— 用于打开的是子页面（歌词悬浮窗等）的测试，
+ * 导航到主页面会把子页面换掉，元素全都不存在了。
+ */
+async function reloadReady(cdp, timeout = 15000) {
+  await cdp.evaluate(`(() => { try { window.__navMark = 1; } catch (e) {} })()`).catch(() => {});
+  await cdp.evaluate(`location.reload()`).catch(() => {});
+  await waitFor(cdp, `window.__navMark === undefined`, timeout);
+  await sleep(150);
+}
+
 /* 收集 console 错误与异常 */
 function collectErrors(cdp) {
   const errs = [];
@@ -302,4 +315,4 @@ async function textHas(cdp, selector, needle) {
   return (await text(cdp, selector)).includes(needle);
 }
 
-module.exports = { CDP, BASE, sleep, listTargets, newTarget, closeTarget, attach, openPage, waitFor, navigateReady, collectErrors, Checks, resetState, text, textHas };
+module.exports = { CDP, BASE, sleep, listTargets, newTarget, closeTarget, attach, openPage, waitFor, navigateReady, reloadReady, collectErrors, Checks, resetState, text, textHas };
