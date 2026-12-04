@@ -848,9 +848,37 @@ const NOVEL_SOURCES = [
   { name: "yckceo", url: "https://www.yckceo.com/yuedu/shuyuans/json/id/489.json", count: 534, note: "中文站点，源较全" },
   { name: "Gitee YiJieSS", url: "https://gitee.com/YiJieSS/Yuedu/raw/master/bookSource.json", count: 30, note: "Gitee 托管，国内访问快" },
 ].map((s) => ({ ...s, scheme: `legado://import/bookSource?src=${encodeURIComponent(s.url)}` }));
+/**
+ * 免配置直用清单：从上面 6 份订阅里筛掉「需登录 / 需手填 Cookie / 默认禁用 /
+ * 规则不全 / 响应慢于 15 秒 / 站点重复」的源，生成一份导入即用的合并清单。
+ * 构建产物落在 public/novel-ready.json（约 200 条），服务端启动时读入内存，
+ * 通过 /api/novel/ready 以 JSON 数组返回（阅读 App 网络导入要求顶层是数组）。
+ */
+let novelReadyCache = null;
+function novelReadyData() {
+  if (novelReadyCache === null) {
+    try {
+      const parsed = JSON.parse(fs.readFileSync(path.join(__dirname, "public", "novel-ready.json"), "utf8"));
+      novelReadyCache = Array.isArray(parsed) ? parsed : [];
+    } catch {
+      novelReadyCache = [];
+    }
+  }
+  return novelReadyCache;
+}
+app.get("/api/novel/ready", (req, res) => {
+  const data = novelReadyData();
+  if (!data.length) return res.status(404).json({ error: "免配置清单暂不可用" });
+  res.setHeader("Cache-Control", "no-store");
+  res.json(data);
+});
 app.get("/api/novel/sources", (req, res) => {
   res.setHeader("Cache-Control", "no-store");
-  res.json({ verifiedAt: NOVEL_SOURCES_VERIFIED_AT, sources: NOVEL_SOURCES });
+  res.json({
+    verifiedAt: NOVEL_SOURCES_VERIFIED_AT,
+    ready: { path: "/api/novel/ready", count: novelReadyData().length },
+    sources: NOVEL_SOURCES,
+  });
 });
 
 app.get("/api/plugins", cachedList(LIST_TTL["/api/plugins"]), (req, res) => {

@@ -2144,6 +2144,24 @@ async function renderNovelSources(opts = {}) {
   if (token !== novelRenderToken || currentView !== "novel") return;
 
   const verifiedAt = typeof data.verifiedAt === "string" ? data.verifiedAt : "未知";
+  // 免配置直用清单：用 location.origin 拼绝对地址，手机上的阅读 App 不能解析相对路径。
+  // scheme 与「复制地址」一样必须 encodeURIComponent，否则 URL 里的 ? & 会串进 scheme 参数。
+  const ready = data.ready && typeof data.ready.path === "string" ? data.ready : null;
+  const readyAbs = ready ? new URL(ready.path, location.origin).href : "";
+  const readyScheme = ready ? `legado://import/bookSource?src=${encodeURIComponent(readyAbs)}` : "";
+  const readyCard = ready && Number.isFinite(ready.count) && ready.count > 0
+    ? `<div class="novel-card novel-ready" data-url="${esc(readyAbs)}" data-scheme="${esc(readyScheme)}">
+      <div class="novel-icon">✅</div>
+      <div class="novel-info">
+        <div class="novel-name">免配置直用清单 <span class="novel-count">${esc(ready.count)} 源</span></div>
+        <div class="novel-url">${esc(readyAbs)}</div>
+        <div class="novel-note">已剔除需登录、需手填 Cookie、响应慢、重复的源，导入即可用</div>
+      </div>
+      <div class="novel-actions">
+        <button class="mini-btn" data-copy="url" title="复制免配置清单的导入地址">复制地址</button>
+        <button class="mini-btn" data-copy="scheme" title="一键导入免配置清单">一键导入</button>
+      </div>
+    </div>` : "";
   const cards = sources.map((s) => {
     const count = Number.isFinite(s.count) && s.count >= 0 ? s.count : "—";
     return `<div class="novel-card" data-url="${esc(s.url)}" data-scheme="${esc(s.scheme)}">
@@ -2164,7 +2182,7 @@ async function renderNovelSources(opts = {}) {
     `<button class="text-btn" id="novelRefreshBtn" style="margin-left:auto">↻ 刷新</button></div>` +
     `<div class="novel-guide">阅读 App → 我的 → 书源管理 → 右上角 ⋮ → 网络导入，粘贴「复制地址」；` +
     `手机浏览器点「一键导入」可直接跳转阅读 App。书源由阅读 App 解析，本站不抓取、不解释规则。</div>` +
-    (cards || '<div class="empty-inline">暂无可用书源</div>');
+    readyCard + (cards || '<div class="empty-inline">暂无可用书源</div>');
 
   const refresh = $("novelRefreshBtn");
   if (refresh) refresh.onclick = () => renderNovelSources({ fresh: true });

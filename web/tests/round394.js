@@ -39,6 +39,23 @@ const URL = process.env.MF_URL || 'http://127.0.0.1:8080/';
   ck.ok(body.sources.every((s) => s.name && /^https?:\/\//.test(s.url) && s.scheme === `legado://import/bookSource?src=${encodeURIComponent(s.url)}`),
     '每条都含名称/合法 URL/正确编码的 scheme');
   ck.ok(body.verifiedAt === '2026-12-04', '带核验日期');
+  ck.ok(body.ready && body.ready.path === '/api/novel/ready' && body.ready.count === 200,
+    `带免配置清单入口（实际 ${JSON.stringify(body.ready)}）`);
+
+  // ── 免配置直用清单 ───────────────────────────────────
+  const readyRes = await fetch(URL.replace(/\/$/, '') + '/api/novel/ready', { cache: 'no-store' });
+  ck.ok(readyRes.status === 200, `免配置接口 HTTP 200（实际 ${readyRes.status}）`);
+  const ready = await readyRes.json();
+  ck.ok(Array.isArray(ready) && ready.length === 200, `免配置清单 200 条（实际 ${ready.length}）`);
+  ck.ok(ready.every((s) => s && s.bookSourceName && /^https?:\/\//.test(s.bookSourceUrl || '')),
+    '清单元素形状合法');
+  ck.ok(ready.every((s) => !['loginUrl', 'loginUi', 'loginJs', 'loginCheckJs'].some((k) => s[k])),
+    '清单无需要登录的源');
+  ck.ok(ready.every((s) => !/cookie/i.test(String(s.header || ''))), '清单无硬编码 Cookie 的源');
+  ck.ok(ready.every((s) => s.enabled !== false), '清单无默认禁用的源');
+  ck.ok(ready.every((s) => !s.respondTime || s.respondTime <= 15000), '清单无响应慢于 15 秒的源');
+  const hosts = new Set(ready.map((s) => s.bookSourceUrl.replace(/^https?:\/\/(www\.)?/, '').split('/')[0].toLowerCase()));
+  ck.ok(hosts.size === ready.length, `清单站点已去重（${hosts.size}/${ready.length}）`);
 
   // ── 浏览器实测 ───────────────────────────────────────
   const A = await openPage(URL);
@@ -53,9 +70,12 @@ const URL = process.env.MF_URL || 'http://127.0.0.1:8080/';
     ck.ok(await A.cdp.evaluate(`currentView === 'novel'`), '点击后进入 novel 视图');
     ck.ok(await A.cdp.evaluate(`document.querySelector('#viewTitle').textContent === '小说书源'`), '标题正确');
     ck.ok(await A.cdp.evaluate(`location.hash === '#novel'`), 'hash 同步为 #novel');
-    const urls = await A.cdp.evaluate(`[...document.querySelectorAll('.novel-card')].map((c)=>c.dataset.url)`);
+    const urls = await A.cdp.evaluate(`[...document.querySelectorAll('.novel-card:not(.novel-ready)')].map((c)=>c.dataset.url)`);
     ck.ok(urls.length === 6 && urls.every((u) => /^https?:\/\//.test(u)), '渲染 6 张卡片且 URL 均在');
-    ck.ok(await A.cdp.evaluate(`document.querySelectorAll('.novel-card [data-copy]').length === 12`), '每张卡片有复制地址/一键导入两个按钮');
+    ck.ok(await A.cdp.evaluate(`document.querySelectorAll('.novel-card:not(.novel-ready) [data-copy]').length === 12`), '每张卡片有复制地址/一键导入两个按钮');
+    ck.ok(await A.cdp.evaluate(`document.querySelectorAll('.novel-ready').length === 1`), '免配置清单卡片置顶展示');
+    ck.ok(await A.cdp.evaluate(`(() => { const c = document.querySelector('.novel-ready'); return c && c.dataset.url === location.origin + '/api/novel/ready' && c.dataset.scheme === 'legado://import/bookSource?src=' + encodeURIComponent(location.origin + '/api/novel/ready'); })()`),
+      '免配置清单的绝对地址与 scheme 正确（手机阅读 App 可用）');
 
     // 复制按钮：打桩 copyText 捕获实际传入的文本
     const copyResult = await A.cdp.evaluate(`(async () => {
