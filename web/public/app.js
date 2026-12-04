@@ -7948,7 +7948,11 @@ if (lyricScrim) lyricScrim.onclick = closeLyric;
 document.addEventListener("keydown", (e) => {
   // 长按不放会持续触发 keydown（key repeat）：空格反复切换播放/暂停，方向键连续切歌跳过一整张列表
   if (e.repeat) return;
-  const typing = /INPUT|TEXTAREA|SELECT/.test(document.activeElement.tagName);
+  // document.activeElement 可能是 null（页面刚加载、焦点在 iframe 外、页面隐藏时）。
+  // 直接取 .tagName 会抛 TypeError → 整个 keydown 处理器中断 → 本次按键后续逻辑全不执行
+  // （切歌、Esc 关闭面板等全部失效）。其余 9 处 activeElement 用法都有 && 保护，这里补齐。
+  const activeTag = document.activeElement ? document.activeElement.tagName : "";
+  const typing = /INPUT|TEXTAREA|SELECT/.test(activeTag);
   if (e.key === "/" && !typing) {
     e.preventDefault();
     // 非搜索视图下搜索框是隐藏的，focus 无效 —— 先切到搜索视图
