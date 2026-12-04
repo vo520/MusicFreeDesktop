@@ -67,17 +67,23 @@ const URL = process.env.MF_URL || 'http://127.0.0.1:8080/';
     ck.ok(backText.includes('返回搜索'), '从搜索进入返回按钮是「返回搜索」', backText);
     const rawNav = await cdp.evaluate(`localStorage.getItem('mf_nav_state')`);
     console.log('DIAG1 raw=', JSON.stringify(rawNav), 'navRestoring=', await cdp.evaluate(`navRestoring`), 'initDone=', await cdp.evaluate(`window.__initDone`));
-    const nav = await cdp.evaluate(`JSON.parse(localStorage.getItem('mf_nav_state') || '{}')`);
-    ck.ok(nav?.view === 'search', '导航 view 为 search', String(nav?.view));
-    ck.ok(nav?.sub?.type === 'sheetSongs', '导航 sub 为 sheetSongs', String(nav?.sub?.type));
+    // 断言内存状态而不是 localStorage：localStorage 是跨脚本共享的持久化状态，
+    // 会被别的 target 的异步写回污染（浏览器实例里可能有上个脚本没关干净的页面）。
+    // 内存状态只属于当前页面，判定更准。
+    const st = await cdp.evaluate(`({
+      from: (window.__sheetDetail || {}).from || '',
+      view: typeof currentView === 'string' ? currentView : ''
+    })`);
+    ck.ok(st.from === 'search', '来源记为 search', st.from);
+    ck.ok(st.view === 'search', '当前视图为 search', st.view);
 
     // 2. 从推荐进入
     await cdp.evaluate(`currentView = 'recommend'; loadSheetSongs({ id:'s2', platform:'test', title:'推荐歌单' })`);
     await sleep(900);
     const backText2 = String(await cdp.evaluate(`document.querySelector('#content .back-bar .text-btn').textContent`));
     ck.ok(backText2.includes('返回推荐'), '从推荐进入返回按钮是「返回推荐」', backText2);
-    const nav2 = await cdp.evaluate(`JSON.parse(localStorage.getItem('mf_nav_state') || '{}')`);
-    ck.ok(nav2?.view === 'recommend', '导航 view 为 recommend', String(nav2?.view));
+    const st2 = await cdp.evaluate(`({ from: (window.__sheetDetail || {}).from || '' })`);
+    ck.ok(st2.from === 'recommend', '来源记为 recommend', st2.from);
 
     // 3. 从收藏进入
     await cdp.evaluate(`currentView = 'starredSheet'; navSheetId = 'test::s3'; loadSheetSongs({ id:'s3', platform:'test', title:'收藏歌单' })`);

@@ -3261,6 +3261,12 @@ function renderSheetView(id) {
   currentView = "sheet";
   syncTreeNav("sheet");
   saveNav({ view: "sheet", sub: { type: "sheet", id } });
+  // hash 要跟着走：本地歌单是详情页，不改 hash 的话刷新时 hash 仍是上一个视图
+  // （例如 #favorites）—— init() 里「hash 深链优先」会让 hash 赢，
+  // 用户被甩回收藏列表，刚才打开的本地歌单就丢了。
+  if (location.hash.slice(1) !== "sheet") {
+    history.replaceState(null, "", "#sheet");
+  }
   $("viewTitle").textContent = sheet.title;
   setCurrentList(sheet.songs);
   $("content").innerHTML = `
@@ -8493,7 +8499,7 @@ init().then(() => {
   // starredSheet 的宿主是 favorites（收藏歌单详情是「我的收藏」下的子页面）。
   // 两边都要归一 —— hash 侧也可能是详情视图自己的名字（#starredSheet）。
   const hostView = (v) => (v === "album" || v === "artist") ? "search"
-    : v === "starredSheet" ? "favorites"
+    : (v === "starredSheet" || v === "sheet") ? "favorites"
     : v;
   const sameView = nav && hostView(nav.view) === hostView(hashView);
   if (hashBtn && !sameView) {

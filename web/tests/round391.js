@@ -24,8 +24,8 @@ const URL = process.env.MF_URL || 'http://127.0.0.1:8080/';
   const initSeg = app.slice(app.indexOf('init().then(() => {'), app.indexOf('init().then(() => {') + 1600);
   ck.ok(/v === "album" \|\| v === "artist"\) \? "search"/.test(initSeg),
     'album/artist 的宿主视图归一为 search');
-  ck.ok(/v === "starredSheet" \? "favorites"/.test(initSeg),
-    'starredSheet 的宿主视图归一为 favorites');
+  ck.ok(/\(v === "starredSheet" \|\| v === "sheet"\) \? "favorites"/.test(initSeg),
+    'starredSheet/sheet 的宿主视图归一为 favorites');
   ck.ok(/hostView\(nav\.view\) === hostView\(hashView\)/.test(initSeg), '按宿主视图比较 hash 与 nav（两边都归一）');
 
   // 静态：backToSearch 在结果不在内存时补搜
