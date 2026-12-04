@@ -2119,12 +2119,27 @@ function renderPluginList() {
  * 每次渲染都带代次号：切换视图/重复点击时，先返回的旧请求不能覆盖新页面。
  */
 let novelRenderToken = 0;
+/**
+ * 听书页点书：切到搜索视图，限定可播的公开有声书音源，搜完直接播第一条。
+ * 不修改用户自己选的音源（enabledSources），只在本轮搜索里覆盖。
+ */
+async function playAudiobook(keyword, platform) {
+  if (typeof keyword !== "string" || !keyword.trim()) return;
+  if (typeof platform !== "string" || !platform.trim()) return toast("听书音源暂不可用", "error");
+  $("searchInput").value = keyword;
+  switchView("search");
+  await doSearch(true, { keyword, onlySources: [platform], autoplay: true });
+}
+
 async function renderNovelSources(opts = {}) {
   const token = ++novelRenderToken;
-  $("content").innerHTML = '<div class="loading">书源清单加载中…</div>';
-  let data;
+  $("content").innerHTML = '<div class="loading">听书与书源清单加载中…</div>';
+  let data, books;
   try {
-    data = await api("/api/novel/sources", undefined, opts);
+    [data, books] = await Promise.all([
+      api("/api/novel/sources", undefined, opts),
+      api("/api/novel/audiobooks", undefined, opts).catch(() => null),
+    ]);
   } catch (e) {
     if (token !== novelRenderToken || currentView !== "novel") return;
     $("content").innerHTML = `<div class="error-state"><div class="empty-icon">📚</div>` +
@@ -2177,12 +2192,30 @@ async function renderNovelSources(opts = {}) {
       </div>
     </div>`;
   }).join("");
-  $("content").innerHTML =
+  const pickPlatform = books && typeof books.platform === "string" ? books.platform : "";
+  const picks = books && Array.isArray(books.picks) ? books.picks.filter((p) =>
+    p && typeof p.keyword === "string" && typeof p.label === "string") : [];
+  // 只渲染真能播的书：关键词按钮点击后走搜索 → 自动播第一条。
+  const pickCards = pickPlatform && picks.length
+    ? `<div class="audiobook-section">
+      <div class="audiobook-head">🎧 在线听书 <span class="audiobook-sub">点一下直接播 · 公开有声书 · 无需登录</span></div>
+      <div class="audiobook-grid">${picks.map((p) =>
+        `<button class="audiobook-pick" data-kw="${esc(p.keyword)}" data-platform="${esc(pickPlatform)}" title="搜索并播放：${esc(p.label)}">
+          <span class="audiobook-label">${esc(p.label)}</span>
+          <span class="audiobook-note">${esc(typeof p.note === "string" ? p.note : "")}</span>
+        </button>`).join("")}</div>
+      <div class="audiobook-hint">音频来自公开馆藏音源，以英文有声书为主；播放走本站代理，支持倍速。下方书源清单用于阅读 App「看小说」，两者不要混用。</div>
+    </div>` : "";
+  $("content").innerHTML = pickCards +
     `<div class="info-bar">阅读 / Legado 书源订阅 · 核验于 <b>${esc(verifiedAt)}</b> · 共 <b>${sources.length}</b> 条` +
     `<button class="text-btn" id="novelRefreshBtn" style="margin-left:auto">↻ 刷新</button></div>` +
     `<div class="novel-guide">阅读 App → 我的 → 书源管理 → 右上角 ⋮ → 网络导入，粘贴「复制地址」；` +
     `手机浏览器点「一键导入」可直接跳转阅读 App。书源由阅读 App 解析，本站不抓取、不解释规则。</div>` +
     readyCard + (cards || '<div class="empty-inline">暂无可用书源</div>');
+
+  $("content").querySelectorAll(".audiobook-pick").forEach((btn) => {
+    btn.onclick = () => playAudiobook(btn.dataset.kw, btn.dataset.platform);
+  });
 
   const refresh = $("novelRefreshBtn");
   if (refresh) refresh.onclick = () => renderNovelSources({ fresh: true });
@@ -2605,15 +2638,18 @@ let searchMoreState = null;
 // 搜索分类：桌面端 SearchResult 支持 music / album / artist / sheet 四类
 let searchType = "music";
 
-async function doSearch(fresh = false) {
-  const kw = $("searchInput").value.trim();
+async function doSearch(fresh = false, opts = {}) {
+  const kw = typeof opts.keyword === "string" ? opts.keyword.trim() : $("searchInput").value.trim();
   if (!kw) return toast("请输入关键词");
+  // 听书页可以限定单一音源（如 Internet Archive），且搜完自动播第一条。
+  // 不写进 enabledSources：用户自己选的音源不能被听书页悄悄改掉。
+  const only = Array.isArray(opts.onlySources) && opts.onlySources.length ? opts.onlySources : null;
   // 0 音源必须拦截：空 platform 会被服务端当成「未指定」→ 反而搜索全部音源。
   // 「全不选」或自动模式剔除全部失效源后点搜索，用户意图（只搜启用的源）
   // 会被完全反转，且 loading 文案写「0 个音源」实际却是全源请求。
   // 用「实际存在且已启用」的源数，而不是 enabledSources.size：
   // 后者可能含已卸载插件的陈旧条目 → 拦截失效 → 往服务端发不存在的源名 → 搜不到东西。
-  const liveSources = [...enabledSources].filter((n) =>
+  const liveSources = (only || [...enabledSources]).filter((n) =>
     plugins.some((p) => p.name === n && p.methods.includes("search")));
   if (!liveSources.length) {
     toast("没有启用的音源，请先到「音源管理」开启", "error");
@@ -2667,6 +2703,13 @@ async function doSearch(fresh = false) {
     // 它们携带的 isEnd:true 只能靠这个字段传过来。
     searchMoreState = { kw, page: 1, groups, sources, type: searchType, allEnd: r.allEnd === true };
     renderSearchResult(searchMoreState);
+    // 听书页：搜索到结果后直接播第一条。playlist 已由 renderSearchResult 铺好。
+    // 必须是真实用户点击触发的这条链，autoplay 政策才放行；这里正是。
+    if (opts.autoplay) {
+      const first = playlist.findIndex((s) => s && s.id);
+      if (first >= 0) playIndex(first);
+      else toast("这本书暂时没有可播放的音频", "error");
+    }
   } catch (e) {
     if (seq !== searchSeq || isViewStale(vt)) return;
     announce("搜索失败：" + e.message);

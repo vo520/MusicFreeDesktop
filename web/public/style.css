@@ -490,6 +490,26 @@ button.track-art-wrap:disabled { cursor: default; }
 .sheet-title { font-weight: 600; font-size: 13px; line-height: 1.4; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .sheet-count { font-size: 11px; color: var(--muted-strong); margin-top: 3px; }
 
+/* 在线听书：内置可播的公开有声书，点一下直接播 */
+.audiobook-section {
+  background: var(--panel); border: 1px solid var(--border); border-radius: 12px;
+  padding: 16px 18px; margin-bottom: 16px;
+}
+.audiobook-head { font-size: 15px; font-weight: 600; margin-bottom: 12px; }
+.audiobook-sub { font-size: 12px; font-weight: 400; color: var(--muted-strong); margin-left: 8px; }
+.audiobook-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(160px, 1fr)); gap: 10px; }
+.audiobook-pick {
+  display: flex; flex-direction: column; align-items: flex-start; gap: 4px; text-align: left;
+  background: var(--bg); border: 1px solid var(--border); border-radius: 8px;
+  padding: 11px 13px; cursor: pointer; color: var(--text); font: inherit;
+  transition: border-color .15s, transform .15s;
+}
+.audiobook-pick:hover { border-color: var(--accent); transform: translateY(-1px); }
+.audiobook-pick:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.audiobook-label { font-size: 13px; font-weight: 600; }
+.audiobook-note { font-size: 11px; color: var(--muted-strong); }
+.audiobook-hint { font-size: 11px; color: var(--muted-strong); margin-top: 12px; line-height: 1.7; }
+
 /* 小说书源中心：只展示订阅地址，不解释书源规则 */
 .novel-guide {
   background: var(--panel); border: 1px solid var(--border); border-radius: 10px;

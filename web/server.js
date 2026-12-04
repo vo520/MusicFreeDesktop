@@ -880,6 +880,21 @@ app.get("/api/novel/sources", (req, res) => {
     sources: NOVEL_SOURCES,
   });
 });
+// 在线听书：只列「实测能取到无加密直链 + 浏览器能播」的公开有声书。
+// 番茄/猫耳/蜻蜓/喜马拉雅等源要么 CENC/DRM 加密、要么上游 403，前端播不出来，
+// 不列进来避免用户点了没声音。keyword 直接喂给现有 /api/search。
+const AUDIOBOOK_PLATFORM = "Internet Archive";
+const AUDIOBOOK_PICKS = [
+  { keyword: "The Three-Body Problem", label: "三体", note: "刘慈欣 · 英文有声" },
+  { keyword: "Dream of the Red Chamber", label: "红楼梦", note: "公版名著 · 英文有声" },
+  { keyword: "Pride and Prejudice", label: "傲慢与偏见", note: "Austen · 英文有声" },
+  { keyword: "Jane Eyre", label: "简·爱", note: "Bronte · 英文有声" },
+  { keyword: "Journey to the West", label: "西游记", note: "古典名著 · 英文有声" },
+];
+app.get("/api/novel/audiobooks", (req, res) => {
+  res.setHeader("Cache-Control", "no-store");
+  res.json({ platform: AUDIOBOOK_PLATFORM, picks: AUDIOBOOK_PICKS });
+});
 
 app.get("/api/plugins", cachedList(LIST_TTL["/api/plugins"]), (req, res) => {
   res.json({
