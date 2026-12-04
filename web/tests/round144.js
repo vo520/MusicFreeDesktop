@@ -2,7 +2,7 @@
 'use strict';
 const fs = require('fs');
 const path = require('path');
-const { openPage, closeTarget, collectErrors, Checks, sleep, resetState } = require('./cdp-lib');
+const { openPage, closeTarget, collectErrors, Checks, sleep, resetState, navigateReady } = require('./cdp-lib');
 const URL = process.env.MF_URL || 'http://127.0.0.1:8080/';
 const APP = fs.readFileSync(path.join(__dirname, '..', 'public', 'app.js'), 'utf8');
 
@@ -21,8 +21,7 @@ const APP = fs.readFileSync(path.join(__dirname, '..', 'public', 'app.js'), 'utf
       { title:'甲', artist:'歌手甲', id:'a1', platform:'P', duration:100, album:'专辑甲' },
       { title:'乙', artist:'歌手乙', id:'b2', platform:'P', duration:200, album:'专辑乙' },
     ]))`);
-    await cdp.evaluate(`location.reload()`);
-    await cdp.waitReady(1400);
+    await navigateReady(cdp, process.env.MF_URL || 'http://127.0.0.1:8080/');
     await cdp.evaluate(`switchView('favorites')`);
     await sleep(250);
     await cdp.evaluate(`(() => { if (listViewMode !== 'table') toggleListView(); })()`);

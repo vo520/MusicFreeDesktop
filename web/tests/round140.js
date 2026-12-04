@@ -2,7 +2,7 @@
 'use strict';
 const fs = require('fs');
 const path = require('path');
-const { openPage, closeTarget, collectErrors, Checks, sleep, resetState } = require('./cdp-lib');
+const { openPage, closeTarget, collectErrors, Checks, sleep, resetState, navigateReady } = require('./cdp-lib');
 const URL = process.env.MF_URL || 'http://127.0.0.1:8080/';
 const APP = fs.readFileSync(path.join(__dirname, '..', 'public', 'app.js'), 'utf8');
 
@@ -21,8 +21,7 @@ const APP = fs.readFileSync(path.join(__dirname, '..', 'public', 'app.js'), 'utf
       { id:'s2', title:'歌单二', songs:[] },
       { id:'s3', title:'歌单三', songs:[] },
     ]))`);
-    await cdp.evaluate(`location.reload()`);
-    await cdp.waitReady(1200);
+    await navigateReady(cdp, process.env.MF_URL || 'http://127.0.0.1:8080/');
     await cdp.evaluate(`switchView('search')`);
     await sleep(300);
 

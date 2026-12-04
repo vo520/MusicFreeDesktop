@@ -2,7 +2,7 @@
 'use strict';
 const fs = require('fs');
 const path = require('path');
-const { openPage, closeTarget, collectErrors, Checks, sleep, resetState } = require('./cdp-lib');
+const { openPage, closeTarget, collectErrors, Checks, sleep, resetState, navigateReady } = require('./cdp-lib');
 const URL = process.env.MF_URL || 'http://127.0.0.1:8080/';
 const APP = fs.readFileSync(path.join(__dirname, '..', 'public', 'app.js'), 'utf8');
 
@@ -62,8 +62,10 @@ const APP = fs.readFileSync(path.join(__dirname, '..', 'public', 'app.js'), 'utf
     ck.ok(l.bgVar !== d.bgVar, '背景变量确实变化', `${l.bgVar} vs ${d.bgVar}`);
 
     // 刷新后保持
-    await cdp.evaluate(`location.reload()`);
-    await cdp.waitReady(1400);
+    // 用 navigateReady 而不是 location.reload() + 固定 sleep：
+    // reload 是异步的，固定等待不保证新文档已就绪 —— 旧文档的 evaluate 会先返回，
+    // 读到的是刷新前的状态（实测表现为「刷新后仍是浅色」失败）。
+    await navigateReady(cdp, process.env.MF_URL || 'http://127.0.0.1:8080/');
     const after = await cdp.evaluate(`JSON.stringify({
       attr: document.documentElement.getAttribute('data-theme'),
       bgVar: getComputedStyle(document.documentElement).getPropertyValue('--bg').trim(),

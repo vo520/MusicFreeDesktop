@@ -85,8 +85,7 @@ const URL = process.env.MF_URL || 'http://127.0.0.1:8080/';
     // 8. 刷新后保留上次页面
     await cdp.evaluate(`document.querySelector('.nav-item[data-view="favorites"]').click()`);
     await sleep(300);
-    await cdp.evaluate(`location.reload()`);
-    await cdp.waitReady(800);
+    await navigateReady(cdp, process.env.MF_URL || 'http://127.0.0.1:8080/');
     const restored = await waitFor(cdp, `document.querySelector('.nav-item.active')?.dataset.view === 'favorites'`, 6000);
     ck.ok(restored, '刷新后保留上次页面', await cdp.evaluate(`document.querySelector('.nav-item.active')?.dataset.view`));
 

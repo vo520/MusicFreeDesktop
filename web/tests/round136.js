@@ -2,7 +2,7 @@
 'use strict';
 const fs = require('fs');
 const path = require('path');
-const { openPage, closeTarget, collectErrors, Checks, sleep, resetState } = require('./cdp-lib');
+const { openPage, closeTarget, collectErrors, Checks, sleep, resetState, navigateReady } = require('./cdp-lib');
 const URL = process.env.MF_URL || 'http://127.0.0.1:8080/';
 const CSS = fs.readFileSync(path.join(__dirname, '..', 'public', 'style.css'), 'utf8');
 
@@ -36,8 +36,7 @@ const CSS = fs.readFileSync(path.join(__dirname, '..', 'public', 'style.css'), '
       { title:'甲', artist:'歌手甲', id:'a1', platform:'Z·网易云', duration:210, album:'专辑甲' },
       { title:'乙', artist:'歌手乙', id:'b2', platform:'Z·哔哩哔哩', duration:180, album:'专辑乙' },
     ]))`);
-    await cdp.evaluate(`location.reload()`);
-    await cdp.waitReady(1200);
+    await navigateReady(cdp, process.env.MF_URL || 'http://127.0.0.1:8080/');
     await cdp.evaluate(`switchView('favorites')`);
     await sleep(200);
     // 走真实切换路径：行结构随视图模式重建，手改 listViewMode 不会加表格列

@@ -37,7 +37,7 @@ HTMLAnchorElement.prototype.click = function(){ if(this.download) window.__downl
       localStorage.setItem('mf_api_/api/search?evil', '"伪造缓存"');
       location.reload();
     })()`);
-    await cdp.waitReady(600);
+    await navigateReady(cdp, process.env.MF_URL || 'http://127.0.0.1:8080/');
     await waitFor(cdp, `document.querySelectorAll('#sourceList .source-item').length > 0`, 12000);
 
     // 导出：拦截 blob URL 读取实际 JSON
