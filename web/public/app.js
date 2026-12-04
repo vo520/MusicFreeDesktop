@@ -5000,7 +5000,14 @@ function renderSheetDetailPage(st) {
     : st.isEnd
       ? `<div class="load-more-wrap"><div class="bottom-loading-state reached-end">已到底 · 共 ${songs.length} 首</div></div>`
       : `<div class="load-more-wrap"><button class="load-more-btn" id="sheetSongMoreBtn">加载更多 · 第 ${st.page + 1} 页</button></div>`;
-  $("content").innerHTML = `<div class="back-bar"><button class="text-btn" onclick="loadRecommendTags()">← 返回推荐</button><button class="text-btn" id="starSheetBtn">${starCheck() ? "★ 已收藏" : "☆ 收藏歌单"}</button></div>
+  // 返回按钮要按来源分：从「我的收藏」点进来的收藏歌单，返回应该是收藏列表，
+  // 而不是推荐页 —— 否则用户被扔到完全无关的页面，丢失了原本的位置。
+  const backLabel = currentView === "starredSheet" ? "← 返回我的收藏" : "← 返回推荐";
+  // 注意：onclick 属性用双引号包裹，里面的函数名参数不能再用双引号 ——
+  // 会提前闭合属性，onclick 变成 "switchView(" 语法错误，点一下什么都没发生。
+  // 用单引号写参数（HTML 属性里合法），或 &quot; 实体。
+  const backAction = currentView === "starredSheet" ? "switchView('favorites')" : "loadRecommendTags()";
+  $("content").innerHTML = `<div class="back-bar"><button class="text-btn" onclick="${backAction}">${backLabel}</button><button class="text-btn" id="starSheetBtn">${starCheck() ? "★ 已收藏" : "☆ 收藏歌单"}</button></div>
     ${mediaHeaderHtml({
       title: sheet.title || "歌单",
       platform,
