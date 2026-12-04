@@ -2195,17 +2195,43 @@ async function renderNovelSources(opts = {}) {
   const pickPlatform = books && typeof books.platform === "string" ? books.platform : "";
   const picks = books && Array.isArray(books.picks) ? books.picks.filter((p) =>
     p && typeof p.keyword === "string" && typeof p.label === "string") : [];
-  // 只渲染真能播的书：关键词按钮点击后走搜索 → 自动播第一条。
-  const pickCards = pickPlatform && picks.length
-    ? `<div class="audiobook-section">
-      <div class="audiobook-head">🎧 在线听书 <span class="audiobook-sub">点一下直接播 · 公开有声书 · 无需登录</span></div>
-      <div class="audiobook-grid">${picks.map((p) =>
-        `<button class="audiobook-pick" data-kw="${esc(p.keyword)}" data-platform="${esc(pickPlatform)}" title="搜索并播放：${esc(p.label)}">
+  // 按平台分组渲染：国际组放真能播的书卡，本地区只列平台（加密音频网页端播不了，
+  // 不放点了没声音的按钮）。老接口没有 groups 时回退成单组，避免旧服务端白屏。
+  const rawGroups = books && Array.isArray(books.groups) ? books.groups : [];
+  const groups = rawGroups.length
+    ? rawGroups.filter((g) => g && typeof g.id === "string" && typeof g.label === "string").map((g) => ({
+      id: g.id,
+      label: g.label,
+      tag: typeof g.tag === "string" ? g.tag : "",
+      platform: typeof g.platform === "string" ? g.platform : "",
+      picks: Array.isArray(g.picks) ? g.picks.filter((p) =>
+        p && typeof p.keyword === "string" && typeof p.label === "string") : [],
+      platforms: Array.isArray(g.platforms) ? g.platforms.filter((n) => typeof n === "string") : [],
+      hint: typeof g.hint === "string" ? g.hint : "",
+    }))
+    : (pickPlatform && picks.length
+      ? [{ id: "international", label: "🎧 在线听书", tag: "点一下直接播 · 公开有声书 · 无需登录",
+        platform: pickPlatform, picks, platforms: [],
+        hint: "音频来自公开馆藏音源，以英文有声书为主；播放走本站代理，支持倍速。" }]
+      : []);
+  const pickCards = groups.map((g) => {
+    const cards = g.platform && g.picks.length
+      ? `<div class="audiobook-grid">${g.picks.map((p) =>
+        `<button class="audiobook-pick" data-kw="${esc(p.keyword)}" data-platform="${esc(g.platform)}" title="搜索并播放：${esc(p.label)}">
           <span class="audiobook-label">${esc(p.label)}</span>
           <span class="audiobook-note">${esc(typeof p.note === "string" ? p.note : "")}</span>
-        </button>`).join("")}</div>
-      <div class="audiobook-hint">音频来自公开馆藏音源，以英文有声书为主；播放走本站代理，支持倍速。下方书源清单用于阅读 App「看小说」，两者不要混用。</div>
-    </div>` : "";
+        </button>`).join("")}</div>`
+      : "";
+    const chips = g.platforms.length
+      ? `<div class="audiobook-platforms">${g.platforms.map((n) =>
+        `<span class="audiobook-platform">${esc(n)}</span>`).join("")}</div>` : "";
+    return `<div class="audiobook-section" data-group="${esc(g.id)}">
+      <div class="audiobook-head">${esc(g.label)} <span class="audiobook-sub">${esc(g.tag)}</span></div>
+      ${cards || chips || '<div class="empty-inline">暂无可用内容</div>'}
+      <div class="audiobook-hint">${esc(g.hint)}</div>
+    </div>`;
+  }).join("") +
+    (groups.length ? `<div class="audiobook-hint audiobook-footnote">下方书源清单用于阅读 App「看小说」，与在线听书不要混用。</div>` : "");
   $("content").innerHTML = pickCards +
     `<div class="info-bar">阅读 / Legado 书源订阅 · 核验于 <b>${esc(verifiedAt)}</b> · 共 <b>${sources.length}</b> 条` +
     `<button class="text-btn" id="novelRefreshBtn" style="margin-left:auto">↻ 刷新</button></div>` +

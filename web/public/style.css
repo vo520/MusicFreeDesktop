@@ -509,6 +509,13 @@ button.track-art-wrap:disabled { cursor: default; }
 .audiobook-label { font-size: 13px; font-weight: 600; }
 .audiobook-note { font-size: 11px; color: var(--muted-strong); }
 .audiobook-hint { font-size: 11px; color: var(--muted-strong); margin-top: 12px; line-height: 1.7; }
+.audiobook-footnote { padding: 0 4px; margin: -4px 0 16px; }
+/* 本地分组：加密音源只能列平台，用静态标签而非按钮，避免点了没声音 */
+.audiobook-platforms { display: flex; flex-wrap: wrap; gap: 8px; }
+.audiobook-platform {
+  font-size: 12px; padding: 7px 12px; border-radius: 7px;
+  background: var(--bg); border: 1px solid var(--border); color: var(--muted-strong);
+}
 
 /* 小说书源中心：只展示订阅地址，不解释书源规则 */
 .novel-guide {

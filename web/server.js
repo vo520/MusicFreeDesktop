@@ -891,9 +891,32 @@ const AUDIOBOOK_PICKS = [
   { keyword: "Jane Eyre", label: "简·爱", note: "Bronte · 英文有声" },
   { keyword: "Journey to the West", label: "西游记", note: "古典名著 · 英文有声" },
 ];
+// 国内音源（猫耳/网易云/QQ音乐/哔哩哔哩/5sing/好听轻音乐）的音频均为 DRM/CENC 加密，
+// 实测网页端播不出来。本地区只列平台，不放点了没声音的书卡。
+const AUDIOBOOK_LOCAL_PLATFORMS = [
+  "猫耳FM", "Z·网易云", "Z·QQ音乐", "Z·哔哩哔哩", "5sing", "好听轻音乐",
+];
+// 按平台分组：国际=公开馆藏可播；本地=加密平台仅展示。
+// 顶层 platform / picks 保留给旧版前端与回归脚本，避免升级时白屏。
+const AUDIOBOOK_GROUPS = [
+  {
+    id: "international", label: "国际平台", tag: "公开馆藏 · 可直接播",
+    platform: AUDIOBOOK_PLATFORM, picks: AUDIOBOOK_PICKS,
+    hint: "MP3 直链无加密，点击书卡切到搜索页自动播放；走本站代理，支持倍速。",
+  },
+  {
+    id: "local", label: "本地平台", tag: "音频加密 · 网页端不可播",
+    platform: "", picks: [], platforms: AUDIOBOOK_LOCAL_PLATFORMS,
+    hint: "国内音源音频均为 DRM / CENC 加密，本站无法解码，故不提供在线播放。要听这些平台的内容，请到对应 App 内收听。",
+  },
+];
 app.get("/api/novel/audiobooks", (req, res) => {
   res.setHeader("Cache-Control", "no-store");
-  res.json({ platform: AUDIOBOOK_PLATFORM, picks: AUDIOBOOK_PICKS });
+  res.json({
+    platform: AUDIOBOOK_PLATFORM,
+    picks: AUDIOBOOK_PICKS,
+    groups: AUDIOBOOK_GROUPS,
+  });
 });
 
 app.get("/api/plugins", cachedList(LIST_TTL["/api/plugins"]), (req, res) => {
