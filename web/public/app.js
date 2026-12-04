@@ -3090,11 +3090,21 @@ function persistSheets() {
 function persistStarred() {
   if (!saveJSON("mf_starred_sheets", starredSheets)) toast("收藏歌单保存失败：本地存储已满", "error");
 }
+/**
+ * 写前重新读存储（与 toggleFavorite 同一套约定）。
+ * storage 事件在另一个标签页到达有先后，靠事件同步不足以消除 read-modify-write 竞态：
+ * 两个标签页同时往歌单加歌，后写的那个会把先写的整份数组覆盖掉。
+ */
+function reloadSheetsFromStorage() {
+  localSheets = loadArrJSON("mf_sheets");
+  starredSheets = loadArrJSON("mf_starred_sheets");
+}
 function slimSong(s) {
   return { platform: s.platform, id: s.id, title: s.title, artist: s.artist,
     album: s.album, artwork: s.artwork, duration: s.duration };
 }
 function newSheet(title) {
+  reloadSheetsFromStorage();
   const sheet = {
     id: "s_" + Date.now().toString(36) + Math.random().toString(36).slice(2, 6),
     title: String(title || "新建歌单").slice(0, 30),
@@ -3107,6 +3117,7 @@ function newSheet(title) {
 }
 function findSheet(id) { return localSheets.find((s) => s.id === id); }
 function addSongsToSheet(sheetId, songs) {
+  reloadSheetsFromStorage();
   const sheet = findSheet(sheetId);
   if (!sheet) return 0;
   const items = (Array.isArray(songs) ? songs : [songs]).filter((s) => s && s.title);
@@ -3123,6 +3134,7 @@ function addSongsToSheet(sheetId, songs) {
   return added;
 }
 function removeFromSheet(sheetId, key) {
+  reloadSheetsFromStorage();
   const sheet = findSheet(sheetId);
   if (!sheet) return;
   sheet.songs = sheet.songs.filter((s) => favKey(s) !== key);
@@ -3131,6 +3143,7 @@ function removeFromSheet(sheetId, key) {
 }
 function starOnlineSheet(sheet) {
   if (!sheet || !sheet.id) return;
+  reloadSheetsFromStorage();
   const key = `${sheet.platform}::${sheet.id}`;
   if (starredSheets.some((s) => `${s.platform}::${s.id}` === key)) {
     return toast("这张歌单已经收藏过了");
@@ -3143,6 +3156,7 @@ function starOnlineSheet(sheet) {
   toast("已收藏歌单");
 }
 function unstarSheet(platform, id) {
+  reloadSheetsFromStorage();
   starredSheets = starredSheets.filter((s) => !(s.platform === platform && String(s.id) === String(id)));
   persistStarred();
   renderSheetTree();
@@ -3213,6 +3227,7 @@ function syncTreeNav(view) {
 
 /** 重命名本地歌单：详情页按钮与侧栏右键菜单共用同一份逻辑 */
 function renameSheetById(id) {
+  reloadSheetsFromStorage();
   const sheet = findSheet(id);
   if (!sheet) return;
   showModal({ title: "重命名歌单", message: "给歌单起个新名字", priority: true,
@@ -3225,7 +3240,11 @@ function renameSheetById(id) {
   ok.onclick = () => {
     const v = $("sheetRenameInput").value.trim();
     if (!v) return toast("名称不能为空", "error");
-    sheet.title = v.slice(0, 30);
+    // 弹窗打开期间另一标签页可能删了/改了这张歌单：按 id 重新取，
+    // 不能改弹窗打开时捕获的对象引用（它已经脱离本地数组，改了也不会写回）。
+    const target = findSheet(id);
+    if (!target) { hideModal(); return toast("歌单已被删除", "error"); }
+    target.title = v.slice(0, 30);
     persistSheets(); renderSheetTree(); hideModal();
     // 只有当前正打开这张歌单时才重绘详情页；从侧栏右键改名不该跳走用户当前页面。
     if (currentView === "sheet" && navSheetId === id) renderSheetView(id);
@@ -3233,6 +3252,7 @@ function renameSheetById(id) {
   };
 }
 function deleteSheetById(id) {
+  reloadSheetsFromStorage();
   const sheet = findSheet(id);
   if (!sheet) return;
   showModal({ title: "删除歌单", message: `确定删除「${sheet.title}」？歌曲本身不会从其他歌单移除。`, priority: true,
@@ -3897,6 +3917,37 @@ window.addEventListener("storage", (e) => {
       recentPlays = loadArrJSON("mf_recent_plays") || [];
       if (currentView === "recent") renderRecent();
       break;
+    // 歌单/收藏歌单是整数组写回的：不重新读取就写入，会抹掉另一个标签页刚加的歌。
+    case "mf_sheets":
+      localSheets = loadArrJSON("mf_sheets");
+      renderSheetTree();
+      if (currentView === "sheet") {
+        if (!navSheetId || !findSheet(navSheetId)) switchView("favorites");
+        else renderSheetView(navSheetId);
+      }
+      break;
+    case "mf_starred_sheets":
+      starredSheets = loadArrJSON("mf_starred_sheets");
+      renderSheetTree();
+      if (currentView === "favorites") renderFavorites();
+      else if (currentView === "starredSheet" && navSheetId &&
+        !starredSheets.some((s) => `${s.platform}::${s.id}` === navSheetId)) switchView("favorites");
+      break;
+    // 下载记录在别的标签页变了：行内标记和下载页都要跟着变，
+    // 否则这边还显示「可下载」，实际已经在另一边完成了。
+    case "mf_downloads":
+      downloads = loadArrJSON("mf_downloads");
+      invalidateDownloadedKeys();
+      downloadStateCache = null;
+      refreshDownloadMarks();
+      if (currentView === "download") renderDownloads();
+      break;
+    case "mf_accent": {
+      // applyAccent 会写回存储：不判变化就调用，两个标签页会无限互推 storage 事件。
+      const next = loadJSON("mf_accent", "orange");
+      if (next !== accent) applyAccent(next);
+      break;
+    }
     case "mf_theme":
       themeMode = loadJSON("mf_theme", "auto");
       applyTheme(themeMode);
@@ -3987,7 +4038,7 @@ const BACKUP_KEYS = ["mf_favorites", "mf_history", "mf_recent_plays", "mf_sheets
   // 桌面歌词样式、列表视图、歌词关联、本地音乐视图都是用户调过/建过的数据，换设备/重装后要跟着备份走
   "mf_dl_config", "mf_list_view", "mf_linked_lyrics", "mf_local_view",
   "mf_play_error", "mf_auto_load_more", "mf_history_max", "mf_hidden_cols", "mf_click_mode", "mf_case_sensitive",
-  "mf_quality_missing", "mf_plugin_view", "mf_play_trigger", "mf_lyric_color", "mf_lyric_stroke"];
+  "mf_quality_missing", "mf_plugin_view", "mf_plugin_order", "mf_play_trigger", "mf_lyric_color", "mf_lyric_stroke"];
 function exportBackup() {
   const data = {};
   BACKUP_KEYS.forEach((k) => { const v = localStorage.getItem(k); if (v !== null) data[k] = v; });
@@ -4025,7 +4076,7 @@ function importBackupFile(file) {
     // 形状按「该键实际的读取函数」判定，不手写清单，避免两处不同步。
     const BACKUP_SHAPE = {
       array: ["mf_favorites", "mf_history", "mf_recent_plays", "mf_sheets",
-        "mf_starred_sheets", "mf_downloads", "mf_collapsed_groups"],
+        "mf_starred_sheets", "mf_downloads", "mf_collapsed_groups", "mf_plugin_order"],
       object: ["mf_source_status", "mf_source_fails"],
     };
     const skipped = [];
