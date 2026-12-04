@@ -403,12 +403,34 @@ function friendlyError(e, fallback = "请求失败，请稍后再试") {
     message = "上游接口拒绝了这次请求，内容可能已失效";
     httpStatus = 404; // 资源级失效：按"内容不存在"处理，前端可以据此提示用户换一首/换一个源
   }
+  else if (isInternalJsError(e, raw)) {
+    // 服务端自己的代码 bug（ReferenceError / TypeError 之类），不是用户的错，
+    // 更不是上游的问题。这类文案必须挡住：用户看到「platform is not defined」
+    // 既看不懂也无从下手，只会以为是自己的歌单坏了。
+    // 实测真出过：/api/toplist 引用了未声明的变量，502 响应把
+    // 「platform is not defined」原样透给了前端界面。
+    message = fallback;
+    httpStatus = 500;
+  }
   else if (raw && raw.length <= 60 && !/^Request failed with status code/i.test(raw)) {
     // 插件自己写的错误文案（"无法识别歌单 ID"、"该歌曲暂无音源"…）——本来就能给人看，原样保留
     message = raw;
     httpStatus = 502;
   }
   return { message, status: httpStatus || 502, code };
+}
+
+/**
+ * 判断异常是不是「服务端自己的 JS 运行时错误」。
+ *
+ * 判据：异常类型是 ReferenceError/TypeError/SyntaxError/RangeError，
+ * 或消息形如 "xxx is not defined" / "Cannot read properties of undefined"。
+ * 这些是代码 bug，不是资源失效也不是上游故障 —— 绝不能原样透给用户。
+ */
+function isInternalJsError(e, raw) {
+  if (e instanceof ReferenceError || e instanceof TypeError || e instanceof SyntaxError || e instanceof RangeError) return true;
+  if (e?.name === "ReferenceError" || e?.name === "TypeError" || e?.name === "SyntaxError") return true;
+  return /\bis not defined\b/i.test(raw) || /\bCannot read (properties|property) of\b/i.test(raw);
 }
 /** 把错误友好化后写进响应 */
 function sendError(res, e, fallback) {
@@ -821,7 +843,10 @@ app.get("/api/plugins", cachedList(LIST_TTL["/api/plugins"]), (req, res) => {
 
 /** 搜索：并发调用所有支持 search 的插件 */
 app.get("/api/search", cachedList(LIST_TTL["/api/search"]), async (req, res) => {
-  const { keyword, platform, page = "1", type = "music" } = req.query;
+  const { keyword, platform, page = "1" } = req.query;
+  // type 白名单：插件的 search 内部按 type 分支（music / album / artist / sheet），
+  // 非法值会落进最后的 else 分支被当成别的类型 —— 静默给错结果。
+  const type = ["music", "album", "artist", "sheet"].includes(req.query.type) ? req.query.type : "music";
   if (!keyword) return res.json({ data: [] });
   const allowed = platform ? String(platform).split(",").filter(Boolean) : null;
   const targets = allowed
@@ -1470,6 +1495,13 @@ app.get("/api/toplist", cachedList(LIST_TTL["/api/toplist"]), async (req, res) =
   if (!plugin) return;
   if (!requireCapability(res, plugin, "getTopListDetail", "榜单详情")) return;
   if (!requireParam(res, id, "id")) return;
+  // 歌曲的 platform 必须用「实际加载这个榜单的音源」。
+  // 之前这里写了一个未声明的 platform（作用域里只有 reqPlatform），
+  // 一旦有歌曲返回就抛 ReferenceError → 500/502「platform is not defined」——
+  // 榜单详情页整个不可用（榜单广场点进去必然失败）。
+  // 用 plugin.name 而不是 req.query.platform：requirePlatform 已按 platform 找到插件，
+  // plugin.name 就是这个音源的真实名字，二者必然一致。
+  const ownerPlatform = plugin.name;
   try {
     // id 缺失或畸形时不能 JSON.parse（会抛 → 500 + 内部错误信息），改回空结果
     const listItem = safeParseJsonParam(id);
@@ -1481,7 +1513,7 @@ app.get("/api/toplist", cachedList(LIST_TTL["/api/toplist"]), async (req, res) =
     res.json({
       data: data.map((item) => keepPluginFields(item, {
         id: item.id,
-        platform,
+        platform: ownerPlatform,
         title: item.title || item.name || "未知",
         artist: item.artist || "未知歌手",
         album: item.album || "",
@@ -1750,7 +1782,13 @@ app.get("/api/album", cachedList(LIST_TTL["/api/album"]), async (req, res) => {
   }
 });
 app.get("/api/artist", cachedList(LIST_TTL["/api/artist"]), async (req, res) => {
-  const { platform, id, page = "1", type = "music" } = req.query;
+  const { platform, id, page = "1" } = req.query;
+  // type 必须白名单：插件的 getArtistWorks 内部是
+  // 「if (type === 'music') … else if (type === 'album') …」，
+  // 传任意非法值都会落进 else 分支被当成「专辑」——
+  // 用户传 type=album2 拿到的却是专辑数据，接口静默给了错的结果。
+  // 非法值一律回落成默认的 music。
+  const type = req.query.type === "album" ? "album" : "music";
   const item = mediaItemFromQuery(req.query, "artist");
   const ownerPlatform = item.platform || platform;
   const plugin = plugins.find((p) => p.name === ownerPlatform);

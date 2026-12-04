@@ -1302,6 +1302,49 @@ function emptyResult(icon, title, hint) {
   empty(icon, title, hint);
 }
 
+/**
+ * 媒体详情页的统一错误态。
+ *
+ * 之前四条路径（歌单/专辑/歌手/榜单/推荐）各写各的，行为不一致：
+ *  - 有的只弹 toast（错误一闪而过，页面停在 loading 态或空白）
+ *  - 有的给常驻空态但没有重试入口
+ *  - 404 与 502 混为一谈：资源失效和临时故障需要不同的引导
+ *
+ * 这里统一成：常驻说明页 + 按状态码区分文案 + 可选重试按钮 + 返回出口。
+ * retryExpr / backExpr 是内联 onclick 的表达式字符串（不是函数），由调用方保证可求值。
+ *
+ * status 传入后按语义分流：
+ *  - 404（资源不存在）：重试没有意义 —— 再点一次还是 404。
+ *    给「换个歌单/音源」的出路，不给「重试」。
+ *  - 其它（502/504/网络）：给重试。
+ *
+ * backExpr 不能省：错误态是常驻页，没有返回按钮用户就被困在这一页，
+ * 只能靠侧边导航离开 —— 媒体详情页正常是有「← 返回」的。
+ */
+function showMediaError(title, message, retryExpr, status, backExpr) {
+  announce("加载失败：" + title + (message ? "，" + message : ""));
+  // 错误态必须清空播放队列：界面显示的是错误，队列里却还留着上一轮的歌，
+  // 用户点「下一首」会播放与当前界面完全无关的旧歌。
+  setCurrentList([]);
+  // 资源已失效时重试无意义：按钮只会让用户再等一次同样的失败。
+  const canRetry = retryExpr && status !== 404;
+  const retry = canRetry
+    ? `<button class="retry-btn" onclick="${retryExpr}">重试</button>`
+    : "";
+  const tip = status === 404
+    ? `<div class="empty-hint">${esc(message || "内容不存在或已被删除")}</div>
+       <div class="empty-hint">换个歌单或换个音源试试</div>`
+    : message ? `<div class="empty-hint">${esc(message)}</div>` : "";
+  const back = backExpr
+    ? `<div class="back-bar"><button class="text-btn" onclick="${backExpr}">← 返回</button></div>`
+    : "";
+  $("content").innerHTML = back + `<div class="error-state">
+    <div>${esc(title)}</div>
+    ${tip}
+    ${retry}
+  </div>`;
+}
+
 // ── API 本地缓存：避免重复请求音源后端 ─────────────────────
 // 每个接口的缓存时长（毫秒）。榜单探测慢、歌词不变 → 长；播放签名有时效 → 短。
 const API_TTL = {
@@ -4898,7 +4941,12 @@ async function loadRecommendSheets(tag) {
     window.__sheetMore = { tag, platform, page: 1, items: sheets.slice(), isEnd: r.isEnd === true, loading: false, vt };
     renderRecommendSheetsPage(window.__sheetMore);
   } catch (e) {
-    if (!isViewStale(vt)) toast("加载歌单失败：" + e.message, "error");
+    if (isViewStale(vt)) return;
+    // 错误态必须常驻：toast 一闪而过，用户看到的仍是 loading 态或空白页，
+    // 分不清「这个分类没有歌单」还是「加载坏了」。常驻页 + 重试按钮才对。
+    // 重试参数挂在 window 上：内联 onclick 只能拿到全局标识，拿不到函数局部变量。
+    window.__recommendRetry = { tag, platform };
+    showMediaError("加载歌单失败", e.message, "loadRecommendSheets(window.__recommendRetry.tag)", e.status, "loadRecommendTags()");
   }
 }
 function renderRecommendSheetsPage(st) {
@@ -4907,9 +4955,13 @@ function renderRecommendSheetsPage(st) {
   const bar = groups.length ? recommendTagBarHtml(groups, st.tag.title) : "";
   const more = st.loading
     ? `<div class="load-more-wrap"><div class="bottom-loading-state">正在加载第 ${st.page + 1} 页...</div></div>`
-    : st.isEnd
-      ? `<div class="load-more-wrap"><div class="bottom-loading-state reached-end">已到底 · 共 ${st.items.length} 个歌单</div></div>`
-      : `<div class="load-more-wrap"><button class="load-more-btn" id="sheetMoreBtn">加载更多 · 第 ${st.page + 1} 页</button></div>`;
+    : st.error
+      // 加载更多失败：底栏常驻「失败 + 重试」，不能只靠一闪而过的 toast。
+      // toast 消失后按钮回到「加载更多」，用户不知道刚才那页为什么没出来。
+      ? `<div class="load-more-wrap"><div class="bottom-loading-state error">加载失败：${esc(st.error)}</div><button class="load-more-btn" id="sheetMoreBtn">重试 · 第 ${st.page + 1} 页</button></div>`
+      : st.isEnd
+        ? `<div class="load-more-wrap"><div class="bottom-loading-state reached-end">已到底 · 共 ${st.items.length} 个歌单</div></div>`
+        : `<div class="load-more-wrap"><button class="load-more-btn" id="sheetMoreBtn">加载更多 · 第 ${st.page + 1} 页</button></div>`;
   $("content").innerHTML = bar +
     `<div class="back-bar"><button class="text-btn" onclick="loadRecommendTags()">← 返回分类</button></div>
     <div class="sheet-grid">${st.items.map((s, i) => `<div class="sheet-card" data-i="${i}" tabindex="0" role="button" aria-label="打开歌单：${esc(s.title)}">
@@ -4934,6 +4986,7 @@ function renderRecommendSheetsPage(st) {
 async function loadMoreRecommendSheets(st) {
   if (!st || st.loading || st.isEnd || isViewStale(st.vt) || window.__sheetMore !== st) return;
   st.loading = true;
+  st.error = null;
   renderRecommendSheetsPage(st);
   const next = st.page + 1;
   try {
@@ -4955,7 +5008,8 @@ async function loadMoreRecommendSheets(st) {
     renderRecommendSheetsPage(st);
   } catch (e) {
     st.loading = false;
-    renderRecommendSheetsPage(st); // 保留按钮，用户可重试
+    st.error = e.message || "加载失败";
+    renderRecommendSheetsPage(st); // 底栏保留「失败 + 重试」，用户可再试一次
     toast("加载更多歌单失败：" + e.message, "error");
   }
 }
@@ -4967,9 +5021,13 @@ async function loadSheetSongs(sheet) {
   // 用户换源后旧卡片还在，点它就会用错插件去查这个歌单的 id，必然查不到。
   // 服务端返回的歌单对象本来就带 platform（/api/recommend-sheets 里塞的）。
   const platform = sheet.platform || $("recommendSource").value;
-  // 收藏歌单也走这个函数加载，但导航状态必须留在 starredSheet，
-  // 否则刷新后被写成 recommend，回不到刚才那张收藏歌单。
-  if (currentView === "starredSheet") saveNav({ view: "starredSheet", sub: { type: "starredSheet", key: navSheetId } });
+  // 来源决定三件事：导航写哪个 view、返回按钮去哪、刷新后能不能回到这一页。
+  // 之前无条件写成 recommend —— 从搜索页点开的歌单，刷新后直接跳回推荐页，
+  // 用户的搜索上下文整个丢了（搜索结果还在内存里，但页面已经换掉）。
+  const from = currentView === "starredSheet" ? "starred" : currentView === "search" ? "search" : "recommend";
+  window.__sheetFrom = from;
+  if (from === "starred") saveNav({ view: "starredSheet", sub: { type: "starredSheet", key: navSheetId } });
+  else if (from === "search") saveNav({ view: "search", sub: { type: "sheetSongs", sheet, platform } });
   else saveNav({ view: "recommend", sub: { type: "sheetSongs", sheet, platform } });
   loading("加载歌单歌曲...");
   try {
@@ -4978,7 +5036,7 @@ async function loadSheetSongs(sheet) {
     const songs = r.data || [];
     if (!songs.length) return emptyResult("📭", "歌单暂无歌曲", "换个歌单试试");
     // /api/sheet 现在返回 isEnd，前端必须消费：否则只拿得到第一页。
-    window.__sheetDetail = { sheet, platform, page: 1, songs: songs.slice(), isEnd: r.isEnd === true, loading: false, vt };
+    window.__sheetDetail = { sheet, platform, page: 1, songs: songs.slice(), isEnd: r.isEnd === true, loading: false, vt, from };
     setCurrentList(songs);
     renderSheetDetailPage(window.__sheetDetail);
   } catch (e) {
@@ -4988,7 +5046,11 @@ async function loadSheetSongs(sheet) {
     if (e.status === 404) {
       return emptyResult("📭", "歌单已失效或不存在", "可能是音源接口变了，换个歌单或换个音源试试");
     }
-    toast("加载失败：" + e.message, "error");
+    // 其余错误（502/504/网络）同样要常驻页 + 重试入口。
+    // 重试用全局变量传参：内联 onclick 拿不到函数局部变量。
+    window.__sheetRetry = { sheet, platform };
+    showMediaError("加载歌单失败", e.message, "loadSheetSongs(window.__sheetRetry.sheet)", e.status,
+      from === "starred" ? "switchView('favorites')" : from === "search" ? "backToSearch()" : "loadRecommendTags()");
   }
 }
 function renderSheetDetailPage(st) {
@@ -4997,16 +5059,22 @@ function renderSheetDetailPage(st) {
   const starCheck = () => starredSheets.some((s) => `${s.platform}::${s.id}` === starKey);
   const more = st.loading
     ? `<div class="load-more-wrap"><div class="bottom-loading-state">正在加载第 ${st.page + 1} 页...</div></div>`
-    : st.isEnd
-      ? `<div class="load-more-wrap"><div class="bottom-loading-state reached-end">已到底 · 共 ${songs.length} 首</div></div>`
-      : `<div class="load-more-wrap"><button class="load-more-btn" id="sheetSongMoreBtn">加载更多 · 第 ${st.page + 1} 页</button></div>`;
-  // 返回按钮要按来源分：从「我的收藏」点进来的收藏歌单，返回应该是收藏列表，
-  // 而不是推荐页 —— 否则用户被扔到完全无关的页面，丢失了原本的位置。
-  const backLabel = currentView === "starredSheet" ? "← 返回我的收藏" : "← 返回推荐";
+    : st.error
+      // 加载更多失败：底栏常驻「失败 + 重试」。不能只靠 toast ——
+      // toast 一闪而过，用户看到的还是「加载更多」按钮，不知道刚才那页出了什么事。
+      ? `<div class="load-more-wrap"><div class="bottom-loading-state error">加载失败：${esc(st.error)}</div><button class="load-more-btn" id="sheetSongMoreBtn">重试 · 第 ${st.page + 1} 页</button></div>`
+      : st.isEnd
+        ? `<div class="load-more-wrap"><div class="bottom-loading-state reached-end">已到底 · 共 ${songs.length} 首</div></div>`
+        : `<div class="load-more-wrap"><button class="load-more-btn" id="sheetSongMoreBtn">加载更多 · 第 ${st.page + 1} 页</button></div>`;
+  // 返回按钮要按来源分：从「我的收藏」点进来的收藏歌单，返回应该是收藏列表；
+  // 从搜索页点进来的要回到搜索结果；推荐页进来的回推荐分类。
+  // 之前只有两分（收藏 / 推荐），从搜索页进来会被扔到推荐页，搜索上下文整个丢掉。
+  const from = st.from || window.__sheetFrom || "recommend";
+  const backLabel = from === "starred" ? "← 返回我的收藏" : from === "search" ? "← 返回搜索" : "← 返回推荐";
   // 注意：onclick 属性用双引号包裹，里面的函数名参数不能再用双引号 ——
   // 会提前闭合属性，onclick 变成 "switchView(" 语法错误，点一下什么都没发生。
   // 用单引号写参数（HTML 属性里合法），或 &quot; 实体。
-  const backAction = currentView === "starredSheet" ? "switchView('favorites')" : "loadRecommendTags()";
+  const backAction = from === "starred" ? "switchView('favorites')" : from === "search" ? "backToSearch()" : "loadRecommendTags()";
   $("content").innerHTML = `<div class="back-bar"><button class="text-btn" onclick="${backAction}">${backLabel}</button><button class="text-btn" id="starSheetBtn">${starCheck() ? "★ 已收藏" : "☆ 收藏歌单"}</button></div>
     ${mediaHeaderHtml({
       title: sheet.title || "歌单",
@@ -5032,6 +5100,7 @@ function renderSheetDetailPage(st) {
 async function loadMoreSheetSongs(st) {
   if (!st || st.loading || st.isEnd || isViewStale(st.vt) || window.__sheetDetail !== st) return;
   st.loading = true;
+  st.error = null;
   renderSheetDetailPage(st);
   const next = st.page + 1;
   try {
@@ -5052,7 +5121,8 @@ async function loadMoreSheetSongs(st) {
     renderSheetDetailPage(st);
   } catch (e) {
     st.loading = false;
-    renderSheetDetailPage(st);
+    st.error = e.message || "加载失败";
+    renderSheetDetailPage(st); // 底栏保留「失败 + 重试」，用户可再试一次
     toast("加载更多歌曲失败：" + e.message, "error");
   }
 }
@@ -5062,8 +5132,13 @@ function backToSearch() {
   currentView = "search";
   $("viewTitle").textContent = "搜索音乐";
   $("searchTabs").style.display = "flex";
-  if (searchMoreState) renderSearchResult(searchMoreState);
-  else switchView("search");
+  if (searchMoreState) { renderSearchResult(searchMoreState); return; }
+  // 搜索结果不在内存里（刷新后从歌单详情返回就是这个场景）：
+  // 只 switchView 会得到一个空搜索页 —— 用户的搜索词和结果整个丢了。
+  // 输入框里还有关键词就补搜一次，回到用户离开时的那次搜索。
+  const kw = ($("searchInput")?.value || "").trim();
+  if (kw) { doSearch(); return; }
+  switchView("search");
 }
 /**
  * 媒体详情头部：对齐桌面端 MusicSheetlikeView 的 Header。
@@ -5123,14 +5198,20 @@ async function loadAlbumDetail(item) {
     const songs = r.data || [];
     const album = r.album || item;
     $("viewTitle").textContent = album.title || "专辑详情";
+    // 空结果必须给空态：否则用户看到的是一个「共 0 首」的骨架页，
+    // 分不清是这张专辑真的没歌，还是接口挂了。
+    if (!songs.length) return emptyResult("📀", "该专辑暂无歌曲", "换个音源或换个专辑试试");
     // 分页状态：对齐桌面端 MusicSheetlikeView 的 onLoadMore
     albumPaging = { item, page: 1, isEnd: r.isEnd !== false, songs: songs.slice(), loading: false };
     setCurrentList(songs);
     renderAlbumDetail(album, songs, albumPaging);
   } catch (e) {
     if (isViewStale(vt)) return;
-    if (e.status === 404) emptyResult("📀", "专辑已失效", "这张专辑的接口可能变了，换个音源试试");
-    else toast("加载专辑失败：" + e.message, "error");
+    if (e.status === 404) {
+      return emptyResult("📀", "专辑已失效", "这张专辑的接口可能变了，换个音源试试");
+    }
+    window.__albumRetry = { item };
+    showMediaError("加载专辑失败", e.message, "loadAlbumDetail(window.__albumRetry.item)", e.status, "backToSearch()");
   }
 }
 
@@ -5154,7 +5235,16 @@ function pagedEnd(r, freshCount) { return r.isEnd === true || freshCount === 0; 
 /** 专辑详情渲染（含底部加载状态与「加载更多」） */
 let albumPaging = null;
 function renderAlbumDetail(album, songs, paging) {
-  const more = paging && !paging.isEnd;
+  // 三态：加载中 / 失败可重试 / 已到底。
+  // 之前只有「有更多 / 已到底」两态，翻页失败时按钮静默回到「加载更多」，
+  // 用户不知道刚才那页为什么没出来。
+  const more = paging && paging.loading
+    ? `<div class="load-more-wrap"><div class="bottom-loading-state">正在加载第 ${paging.page + 1} 页...</div></div>`
+    : paging && paging.error
+      ? `<div class="load-more-wrap"><div class="bottom-loading-state error">加载失败：${esc(paging.error)}</div><button class="load-more-btn" id="albumMore">重试 · 第 ${paging.page + 1} 页</button></div>`
+      : paging && !paging.isEnd
+        ? `<div class="load-more-wrap"><button class="load-more-btn" id="albumMore">加载更多 · 第 ${paging.page + 1} 页</button></div>`
+        : `<div class="load-more-wrap"><div class="bottom-loading-state reached-end">已到底 · 共 ${songs.length} 首</div></div>`;
   $("content").innerHTML = `<div class="back-bar"><button class="text-btn" onclick="backToSearch()">← 返回搜索</button></div>
       ${mediaHeaderHtml({
         title: album.title || "专辑",
@@ -5167,7 +5257,7 @@ function renderAlbumDetail(album, songs, paging) {
         count: songs.length, countLabel: "曲目",
       })}
       <div class="song-list">${songs.map((s, i) => songRow(s, i)).join("")}</div>
-      ${more ? `<div class="load-more-wrap"><button class="load-more-btn" id="albumMore">加载更多 · 第 ${paging.page + 1} 页</button></div>` : `<div class="load-more-wrap"><div class="bottom-loading-state reached-end">已到底 · 共 ${songs.length} 首</div></div>`}`;
+      ${more}`;
   bindSongRows();
   bindMediaHeaderDesc();
   const btn = $("albumMore");
@@ -5179,8 +5269,7 @@ async function loadMoreAlbum() {
   const paging = albumPaging;
   if (!paging || paging.loading || paging.isEnd) return;
   paging.loading = true;
-  const btn = $("albumMore");
-  if (btn) { btn.disabled = true; btn.textContent = "加载中..."; }
+  paging.error = null;
   const vt = viewToken();
   try {
     const r = await api(`/api/album?platform=${encodeURIComponent(paging.item.platform)}&id=${encodeURIComponent(paging.item.id)}&album=${encodeURIComponent(JSON.stringify(paging.item))}&page=${paging.page + 1}`, undefined, { fresh: true });
@@ -5189,12 +5278,20 @@ async function loadMoreAlbum() {
     paging.songs = paging.songs.concat(more);
     paging.page += 1;
     paging.isEnd = pagedEnd(r, more.length);
+    // 渲染前必须先清 loading：渲染函数按 loading/error/isEnd 三态决定底栏，
+    // loading 仍为 true 时会渲染成「正在加载第 N 页...」，把刚拿到的数据挡在下面。
+    paging.loading = false;
     setCurrentList(paging.songs);
     renderAlbumDetail(r.album || paging.item, paging.songs, paging);
   } catch (e) {
     if (isViewStale(vt) || albumPaging !== paging) return;
+    paging.loading = false;
+    paging.error = e.message || "加载失败";
+    // 重新渲染而不是改按钮文案：飞行期间用户可能切了表格视图（rerenderCurrentList
+    // 会重建整个内容区），入口捕获的 btn 已经是脱离文档的旧节点，
+    // 改它对用户眼前的按钮毫无作用。
+    renderAlbumDetail(paging.item, paging.songs, paging);
     toast("加载更多失败：" + e.message, "error");
-    if (btn) { btn.disabled = false; btn.textContent = `加载更多 · 第 ${paging.page + 1} 页`; }
   } finally {
     paging.loading = false;
   }
@@ -5213,6 +5310,10 @@ async function loadArtistDetail(item, type = "music") {
     // 「歌曲 / 专辑」双 Tab：对齐桌面端 artist-view Body 的 supportedMediaType
     const isAlbum = type === "album";
     if (isAlbum) {
+      // 切到「专辑」Tab：清掉歌曲 Tab 的分页状态。
+      // 否则歌曲 Tab 飞行中的翻页请求回来后，artistSongPaging 仍指向旧对象，
+      // 它的守卫（artistSongPaging !== st）挡不住，会把专辑页覆盖回歌曲页。
+      artistSongPaging = null;
       // 服务端 /api/artist 已支持 page/isEnd，前端必须消费，否则只拿得到第一页
       artistAlbumPaging = {
         item, page: 1, isEnd: r.isEnd !== false, loading: false,
@@ -5225,39 +5326,46 @@ async function loadArtistDetail(item, type = "music") {
     // 残留 "album" 会让之后搜索页的专辑/歌单卡片全部误打开专辑详情。
     window.__mediaType = "";
     window.__mediaItems = [];
+    // 同理清掉专辑 Tab 的分页状态：专辑页飞行中的翻页请求回来后会覆盖歌曲页。
     artistAlbumPaging = null;
+    // 「歌曲」Tab 的分页状态：之前完全没有分页，服务端返回的 isEnd 被丢弃，
+    // 用户永远只能看到第一页 —— 而「专辑」Tab 有分页，同一个页面的两个 Tab 行为不一致。
+    // 桌面端 MusicSheetlikeView 的 onLoadMore 对两个 Tab 一视同仁。
+    artistSongPaging = { item, type, page: 1, isEnd: r.isEnd !== false, songs: songs.slice(), loading: false };
+    // 空结果必须给空态：否则用户看到的是「共 0 首」的骨架页，
+    // 分不清是这位歌手真的没作品，还是接口挂了。
+    if (!songs.length) {
+      artistSongPaging = null;
+      return emptyResult("🎤", "该歌手暂无作品", "换个歌手或换个音源试试");
+    }
     setCurrentList(songs);
-    $("content").innerHTML = `<div class="back-bar"><button class="text-btn" onclick="backToSearch()">← 返回搜索</button></div>
-      ${mediaHeaderHtml({
-        title: name,
-        platform: item.platform,
-        artwork: item.artwork || item.avatar,
-        description: item.description,
-        artist: item.artist && item.artist !== name ? item.artist : "",
-        count: songs.length, countLabel: "作品",
-      })}
-      <div class="artist-tabs" role="tablist" aria-label="歌手内容">
-        <button class="artist-tab active" data-mt="music" role="tab" aria-selected="true">歌曲</button>
-        <button class="artist-tab" data-mt="album" role="tab" aria-selected="false">专辑</button>
-      </div>
-      <div class="song-list">${songs.map((s, i) => songRow(s, i)).join("")}</div>`;
-    bindArtistTabs(item);
-    bindSongRows();
-    bindMediaHeaderDesc();
+    renderArtistSongs(artistSongPaging);
   } catch (e) {
     if (isViewStale(vt)) return;
-    toast("加载歌手作品失败：" + e.message, "error");
+    // 歌手详情之前只弹 toast：页面停在 loading 态（"加载歌手作品..."），
+    // toast 一闪而过用户根本来不及看，界面看起来像卡死了。
+    window.__artistRetry = { item, type };
+    showMediaError("加载歌手作品失败", e.message, "loadArtistDetail(window.__artistRetry.item, window.__artistRetry.type)", e.status, "backToSearch()");
   }
 }
 /** 歌手专辑分页状态（与专辑详情的 albumPaging 分开，避免互相覆盖） */
 let artistAlbumPaging = null;
+/** 歌手「歌曲」Tab 的分页状态（与专辑 Tab 分开，两个 Tab 互不覆盖） */
+let artistSongPaging = null;
 /** 渲染歌手专辑网格 + 分页底栏（首屏与「加载更多」共用） */
 function renderArtistAlbumGrid(item, name, paging) {
   const items = paging.items;
   setCurrentList([]);
   window.__mediaType = "album"; // 点卡片时按专辑详情打开
   window.__mediaItems = items.slice();
-  const more = !paging.isEnd;
+  // 三态：加载中 / 失败可重试 / 已到底
+  const more = paging.loading
+    ? `<div class="load-more-wrap"><div class="bottom-loading-state">正在加载第 ${paging.page + 1} 页...</div></div>`
+    : paging.error
+      ? `<div class="load-more-wrap"><div class="bottom-loading-state error">加载失败：${esc(paging.error)}</div><button class="load-more-btn" id="artistAlbumMore">重试 · 第 ${paging.page + 1} 页</button></div>`
+      : !paging.isEnd
+        ? `<div class="load-more-wrap"><button class="load-more-btn" id="artistAlbumMore">加载更多 · 第 ${paging.page + 1} 页</button></div>`
+        : `<div class="load-more-wrap"><div class="bottom-loading-state reached-end">已到底 · 共 ${items.length} 张</div></div>`;
   $("content").innerHTML = `<div class="back-bar"><button class="text-btn" onclick="backToSearch()">← 返回搜索</button></div>
     ${mediaHeaderHtml({
       title: name,
@@ -5276,8 +5384,7 @@ function renderArtistAlbumGrid(item, name, paging) {
         <div class="media-card-title">${esc(al.title || "未命名")}</div>
         <div class="media-card-sub">${esc(al.artist || "未知歌手")}</div>
       </div>`).join("")}</div>` : emptyHtml("💿", "暂无专辑", "该歌手还没有专辑作品")}
-    ${more ? `<div class="load-more-wrap"><button class="load-more-btn" id="artistAlbumMore">加载更多 · 第 ${paging.page + 1} 页</button></div>`
-      : `<div class="load-more-wrap"><div class="bottom-loading-state reached-end">已到底 · 共 ${items.length} 张</div></div>`}`;
+    ${more}`;
   bindArtistTabs(item);
   bindMediaCards();
   bindArtFallback($("content"));
@@ -5290,8 +5397,7 @@ async function loadMoreArtistAlbums() {
   const st = artistAlbumPaging;
   if (!st || st.loading || st.isEnd) return;
   st.loading = true;
-  const btn = $("artistAlbumMore");
-  if (btn) { btn.disabled = true; btn.textContent = "加载中..."; }
+  st.error = null;
   const vt = viewToken();
   try {
     const r = await api(`/api/artist?platform=${encodeURIComponent(st.item.platform)}&id=${encodeURIComponent(st.item.id)}&artist=${encodeURIComponent(JSON.stringify(st.item))}&page=${st.page + 1}&type=album`, undefined, { fresh: true });
@@ -5301,14 +5407,86 @@ async function loadMoreArtistAlbums() {
     st.items = st.items.concat(more);
     st.page += 1;
     st.isEnd = pagedEnd(r, more.length);
+    // 渲染前必须先清 loading：渲染函数按 loading/error/isEnd 三态决定底栏
+    st.loading = false;
     renderArtistAlbumGrid(st.item, st.item.name || st.item.title || "未知歌手", st);
   } catch (e) {
     if (isViewStale(vt) || artistAlbumPaging !== st) return;
+    st.loading = false;
+    st.error = e.message || "加载失败";
+    renderArtistAlbumGrid(st.item, st.item.name || st.item.title || "未知歌手", st);
     toast("加载更多专辑失败：" + e.message, "error");
-    if (btn) { btn.disabled = false; btn.textContent = `加载更多 · 第 ${st.page + 1} 页`; }
   } finally {
     st.loading = false;
   }
+}
+
+/**
+ * 加载歌手「歌曲」Tab 的下一页。
+ *
+ * 之前这个 Tab 根本没有分页（服务端返回的 isEnd 被丢弃），
+ * 用户在一个歌手有很多歌时永远只能看到第一页 —— 而同一页面的「专辑」Tab 却能翻页。
+ */
+async function loadMoreArtistSongs() {
+  const st = artistSongPaging;
+  if (!st || st.loading || st.isEnd) return;
+  st.loading = true;
+  st.error = null;
+  const vt = viewToken();
+  try {
+    const r = await api(`/api/artist?platform=${encodeURIComponent(st.item.platform)}&id=${encodeURIComponent(st.item.id)}&artist=${encodeURIComponent(JSON.stringify(st.item))}&page=${st.page + 1}&type=music`, undefined, { fresh: true });
+    if (isViewStale(vt) || artistSongPaging !== st) return;
+    const more = freshPagedItems(st.songs, r.data);
+    st.songs = st.songs.concat(more);
+    st.page += 1;
+    st.isEnd = pagedEnd(r, more.length);
+    // 渲染前必须先清 loading：渲染函数按 loading/error/isEnd 三态决定底栏
+    st.loading = false;
+    setCurrentList(st.songs); // 播放队列跟着分页扩展，否则「下一首」还是第一页的歌
+    renderArtistSongs(st);
+  } catch (e) {
+    if (isViewStale(vt) || artistSongPaging !== st) return;
+    st.loading = false;
+    st.error = e.message || "加载失败";
+    renderArtistSongs(st);
+    toast("加载更多作品失败：" + e.message, "error");
+  } finally {
+    st.loading = false;
+  }
+}
+
+/** 渲染歌手「歌曲」Tab（首屏与「加载更多」共用，保证两处结构一致） */
+function renderArtistSongs(st) {
+  const item = st.item;
+  const name = item.name || item.title || "未知歌手";
+  const songs = st.songs;
+  // 三态：加载中 / 失败可重试 / 已到底
+  const more = st.loading
+    ? `<div class="load-more-wrap"><div class="bottom-loading-state">正在加载第 ${st.page + 1} 页...</div></div>`
+    : st.error
+      ? `<div class="load-more-wrap"><div class="bottom-loading-state error">加载失败：${esc(st.error)}</div><button class="load-more-btn" id="artistSongMore">重试 · 第 ${st.page + 1} 页</button></div>`
+      : st.isEnd
+        ? `<div class="load-more-wrap"><div class="bottom-loading-state reached-end">已到底 · 共 ${songs.length} 首</div></div>`
+        : `<div class="load-more-wrap"><button class="load-more-btn" id="artistSongMore">加载更多 · 第 ${st.page + 1} 页</button></div>`;
+  $("content").innerHTML = `<div class="back-bar"><button class="text-btn" onclick="backToSearch()">← 返回搜索</button></div>
+    ${mediaHeaderHtml({
+      title: name,
+      platform: item.platform,
+      artwork: item.artwork || item.avatar,
+      description: item.description,
+      artist: item.artist && item.artist !== name ? item.artist : "",
+      count: songs.length, countLabel: "作品",
+    })}
+    <div class="artist-tabs" role="tablist" aria-label="歌手内容">
+      <button class="artist-tab active" data-mt="music" role="tab" aria-selected="true">歌曲</button>
+      <button class="artist-tab" data-mt="album" role="tab" aria-selected="false">专辑</button>
+    </div>
+    <div class="song-list">${songs.map((s, i) => songRow(s, i)).join("")}</div>` + more;
+  bindArtistTabs(item);
+  bindSongRows();
+  bindMediaHeaderDesc();
+  const btn = $("artistSongMore");
+  if (btn && !st.loading) btn.onclick = loadMoreArtistSongs;
 }
 /** 歌手详情 Tab 切换（对齐桌面端 artist-view 的 Tab.Group） */
 function bindArtistTabs(item) {
@@ -5958,13 +6136,24 @@ async function loadToplistDetail(list, platform) {
     setCurrentList(songs);
     renderToplistDetail(list, platform, songs, toplistPaging);
   } catch (e) {
-    if (!isViewStale(vt)) toast("加载失败：" + e.message, "error");
+    if (isViewStale(vt)) return;
+    // 榜单详情之前只弹 toast —— loading 态"加载榜单内容..."会一直留在页面上，
+    // 用户看到的是一个永远转不完的加载框，而不是错误。
+    window.__toplistRetry = { list, platform };
+    showMediaError("加载榜单失败", e.message, "loadToplistDetail(window.__toplistRetry.list, window.__toplistRetry.platform)", e.status, "loadToplists()");
   }
 }
 /** 榜单详情渲染：媒体头部 + 歌曲列表 + 加载更多（对齐桌面端 MusicSheetlikeView） */
 let toplistPaging = null;
 function renderToplistDetail(list, platform, songs, paging) {
-  const more = paging && !paging.isEnd;
+  // 三态：加载中 / 失败可重试 / 已到底
+  const more = paging && paging.loading
+    ? `<div class="load-more-wrap"><div class="bottom-loading-state">正在加载第 ${paging.page + 1} 页...</div></div>`
+    : paging && paging.error
+      ? `<div class="load-more-wrap"><div class="bottom-loading-state error">加载失败：${esc(paging.error)}</div><button class="load-more-btn" id="toplistMore">重试 · 第 ${paging.page + 1} 页</button></div>`
+      : paging && !paging.isEnd
+        ? `<div class="load-more-wrap"><button class="load-more-btn" id="toplistMore">加载更多 · 第 ${paging.page + 1} 页</button></div>`
+        : `<div class="load-more-wrap"><div class="bottom-loading-state reached-end">已到底 · 共 ${songs.length} 首</div></div>`;
   $("content").innerHTML = `<div class="back-bar"><button class="text-btn" onclick="loadToplists()">← 返回榜单广场</button></div>
       ${mediaHeaderHtml({
         title: list.title || list.name || "榜单",
@@ -5974,7 +6163,7 @@ function renderToplistDetail(list, platform, songs, paging) {
         count: songs.length, countLabel: "首",
       })}
       <div class="song-list">${songs.map((s, i) => songRow(s, i)).join("")}</div>
-      ${more ? `<div class="load-more-wrap"><button class="load-more-btn" id="toplistMore">加载更多 · 第 ${paging.page + 1} 页</button></div>` : `<div class="load-more-wrap"><div class="bottom-loading-state reached-end">已到底 · 共 ${songs.length} 首</div></div>`}`;
+      ${more}`;
   bindSongRows();
   bindMediaHeaderDesc();
   const btn = $("toplistMore");
@@ -5985,8 +6174,7 @@ async function loadMoreToplist() {
   const paging = toplistPaging;
   if (!paging || paging.loading || paging.isEnd) return;
   paging.loading = true;
-  const btn = $("toplistMore");
-  if (btn) { btn.disabled = true; btn.textContent = "加载中..."; }
+  paging.error = null;
   const vt = viewToken();
   try {
     const r = await api(`/api/toplist?platform=${encodeURIComponent(paging.platform)}&id=${encodeURIComponent(JSON.stringify(paging.list))}&page=${paging.page + 1}`, undefined, { fresh: true });
@@ -5995,12 +6183,18 @@ async function loadMoreToplist() {
     paging.songs = paging.songs.concat(more);
     paging.page += 1;
     paging.isEnd = pagedEnd(r, more.length);
+    // 渲染前必须先清 loading：渲染函数按 loading/error/isEnd 三态决定底栏
+    paging.loading = false;
     setCurrentList(paging.songs);
     renderToplistDetail(paging.list, paging.platform, paging.songs, paging);
   } catch (e) {
     if (isViewStale(vt) || toplistPaging !== paging) return;
+    paging.loading = false;
+    paging.error = e.message || "加载失败";
+    // 重新渲染而不是改按钮文案：飞行期间用户可能切了表格视图
+    // （rerenderCurrentList 会重建整个内容区），入口捕获的 btn 已是脱离文档的旧节点。
+    renderToplistDetail(paging.list, paging.platform, paging.songs, paging);
     toast("加载更多失败：" + e.message, "error");
-    if (btn) { btn.disabled = false; btn.textContent = `加载更多 · 第 ${paging.page + 1} 页`; }
   } finally {
     paging.loading = false;
   }
@@ -8082,7 +8276,17 @@ function restoreNav() {
       }
       if (nav.keyword) {
         $("searchInput").value = nav.keyword;
-        doSearch();
+        // 恢复目标是「歌单详情」时不要并发 doSearch：
+        // 两者都会整块替换 #content，谁后返回谁赢 —— 详情页可能被搜索结果覆盖，
+        // 反之搜索结果也可能被详情覆盖（顺序不确定）。
+        // 而且 doSearch 在「没有启用的音源」时会 switchView("plugins")，
+        // 把正要从详情页恢复的用户直接甩到音源管理页。
+        // 详情优先：搜索词留在输入框里，用户点「← 返回搜索」时再补搜。
+        if (sub?.type !== "sheetSongs") doSearch();
+      }
+      // 从搜索结果点开的歌单详情：刷新后要回到这张歌单，而不是退回搜索列表。
+      if (sub?.type === "sheetSongs" && sub.sheet) {
+        loadSheetSongs(sub.sheet);
       }
     } else if (view === "toplists") {
       switchView("toplists", { restore: true, skipLoad: true });
