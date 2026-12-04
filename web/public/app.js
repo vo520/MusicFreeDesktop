@@ -1667,6 +1667,19 @@ async function init() {
       //  new Set("Z·网易云") 会把歌名拆成 5 个单字，new Set({}) 直接抛 TypeError
       //  → 音源列表全空、整个 init 失败。必须先校验类型再构造。
       enabledSources = new Set(Array.isArray(hasChoice) ? hasChoice.filter((x) => typeof x === "string") : []);
+      // 清掉「插件已不存在」的陈旧条目：用户卸载过插件后，mf_source_choice 里
+      // 仍留着那个名字。它会连带出四个问题：
+      //  ① 全选按钮拿 enabledSources.size 与 searchable.length 比较 → 文案与实际相反
+      //  ② 「0 音源」拦截失效（size > 0 但实际一个都不存在）→ 搜索照发
+      //  ③ 往服务端发了不存在的源名 → 搜不到任何东西，用户以为源都没结果
+      //  ④ loading 文案里的「N 个音源」不准
+      // 只在插件列表成功加载后清理（init 抛错时走 catch 分支，不清）。
+      const aliveNames = new Set(searchable.map((p) => p.name));
+      const stale = [...enabledSources].filter((n) => !aliveNames.has(n));
+      if (stale.length) {
+        enabledSources = new Set([...enabledSources].filter((n) => aliveNames.has(n)));
+        saveJSON("mf_source_choice", [...enabledSources]);
+      }
     }
     renderSources();
     fillToplistSources();
@@ -1779,7 +1792,11 @@ function renderSources() {
       el.click();
     };
   });
-  $("toggleAllSources").textContent = enabledSources.size === searchable.length ? "全不选" : "全选";
+  // 判定「是否全选」要用「实际存在且已启用」的交集，不能直接比 enabledSources.size：
+  // 前者含已卸载插件的陈旧条目时，size 与 searchable.length 对不上，
+  // 按钮文案会与实际状态相反（用户点「全选」结果全关）。
+  const aliveEnabled = searchable.filter((p) => enabledSources.has(p.name)).length;
+  $("toggleAllSources").textContent = aliveEnabled === searchable.length && searchable.length > 0 ? "全不选" : "全选";
   if (focusedSource) {
     const again = [...box.querySelectorAll(".source-item")].find((el) => el.dataset.name === focusedSource);
     if (again) again.focus();
@@ -2429,7 +2446,11 @@ async function doSearch(fresh = false) {
   // 0 音源必须拦截：空 platform 会被服务端当成「未指定」→ 反而搜索全部音源。
   // 「全不选」或自动模式剔除全部失效源后点搜索，用户意图（只搜启用的源）
   // 会被完全反转，且 loading 文案写「0 个音源」实际却是全源请求。
-  if (!enabledSources.size) {
+  // 用「实际存在且已启用」的源数，而不是 enabledSources.size：
+  // 后者可能含已卸载插件的陈旧条目 → 拦截失效 → 往服务端发不存在的源名 → 搜不到东西。
+  const liveSources = [...enabledSources].filter((n) =>
+    plugins.some((p) => p.name === n && p.methods.includes("search")));
+  if (!liveSources.length) {
     toast("没有启用的音源，请先到「音源管理」开启", "error");
     if (currentView !== "plugins") switchView("plugins");
     return;
@@ -2441,14 +2462,14 @@ async function doSearch(fresh = false) {
   $("searchHistory").classList.remove("show");
   addHistory(kw);
   saveNav({ view: "search", keyword: kw, searchType });
-  loading(`正在搜索「${kw}」· ${enabledSources.size} 个音源...`);
-  const sources = [...enabledSources].map(encodeURIComponent).join(",");
+  loading(`正在搜索「${kw}」· ${liveSources.length} 个音源...`);
+  const sources = liveSources.map(encodeURIComponent).join(",");
   try {
     const r = await api(`/api/search?keyword=${encodeURIComponent(kw)}&page=1&platform=${sources}&type=${searchType}`, undefined, { fresh });
     if (seq !== searchSeq || isViewStale(vt)) return;
     const groups = r.data || [];
     // 记录各音源本次搜索状态：ok / fail / empty，用于左侧音源列表标记 + 结果分组提示
-    const reqSources = new Set([...enabledSources, ...groups.map((g) => g.platform)]);
+    const reqSources = new Set([...liveSources, ...groups.map((g) => g.platform)]);
     // 需要清零失败计数的音源（本次搜索有结果说明该源可用）
     const resetFails = [];
     reqSources.forEach((name) => {
