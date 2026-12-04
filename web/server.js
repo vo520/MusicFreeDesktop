@@ -830,6 +830,29 @@ app.post("/api/clear-cache", (req, res) => {
   res.json({ ok: true, cleared: before });
 });
 
+/**
+ * 小说书源清单（阅读 / Legado 可网络导入）。
+ *
+ * 只返回核验过的静态订阅地址，服务端不代为抓取书源内容：
+ *  - 避免把本站变成任意 URL 代理（SSRF 面）；
+ *  - 书源规则由阅读 App 解析执行，本站既不需要也不应该解释它。
+ * 数量与核验日期随代码一起维护，文案上不声称「实时」。
+ * legado:// scheme 的 src 必须 encodeURIComponent，否则 URL 里的 ? & 会被当成 scheme 自身参数。
+ */
+const NOVEL_SOURCES_VERIFIED_AT = "2026-12-04";
+const NOVEL_SOURCES = [
+  { name: "XIU2 精品", url: "https://raw.githubusercontent.com/XIU2/Yuedu/master/shuyuan", count: 22, note: "规则简洁、维护活跃，适合入门" },
+  { name: "XIU2 CDN 镜像", url: "https://cdn.jsdelivr.net/gh/XIU2/Yuedu@master/shuyuan", count: 22, note: "与 XIU2 同源，raw 被墙时可换此条" },
+  { name: "tickmao", url: "https://cdn.jsdelivr.net/gh/tickmao/Novel@master/sources/legado/full.json", count: 380, note: "数量适中，规则较新" },
+  { name: "aoaostar 全量", url: "https://legado.aoaostar.com/sources/b778fe6b.json", count: 3907, note: "量大，建议先禁用一半再逐条启用" },
+  { name: "yckceo", url: "https://www.yckceo.com/yuedu/shuyuans/json/id/489.json", count: 534, note: "中文站点，源较全" },
+  { name: "Gitee YiJieSS", url: "https://gitee.com/YiJieSS/Yuedu/raw/master/bookSource.json", count: 30, note: "Gitee 托管，国内访问快" },
+].map((s) => ({ ...s, scheme: `legado://import/bookSource?src=${encodeURIComponent(s.url)}` }));
+app.get("/api/novel/sources", (req, res) => {
+  res.setHeader("Cache-Control", "no-store");
+  res.json({ verifiedAt: NOVEL_SOURCES_VERIFIED_AT, sources: NOVEL_SOURCES });
+});
+
 app.get("/api/plugins", cachedList(LIST_TTL["/api/plugins"]), (req, res) => {
   res.json({
     plugins: plugins.map((p) => ({

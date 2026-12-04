@@ -2114,6 +2114,93 @@ function renderPluginList() {
   announce(`音源管理，共 ${plugins.length} 个音源`);
 }
 
+/**
+ * 小说书源中心（只展示清单，不解释书源规则）。
+ * 每次渲染都带代次号：切换视图/重复点击时，先返回的旧请求不能覆盖新页面。
+ */
+let novelRenderToken = 0;
+async function renderNovelSources(opts = {}) {
+  const token = ++novelRenderToken;
+  $("content").innerHTML = '<div class="loading">书源清单加载中…</div>';
+  let data;
+  try {
+    data = await api("/api/novel/sources", undefined, opts);
+  } catch (e) {
+    if (token !== novelRenderToken || currentView !== "novel") return;
+    $("content").innerHTML = `<div class="error-state"><div class="empty-icon">📚</div>` +
+      `<div class="empty-title">书源清单加载失败</div>` +
+      `<div class="empty-hint">${esc(e.message || "请稍后重试")}</div>` +
+      `<button class="text-btn" id="novelRetryBtn" style="margin-top:14px">↻ 重试</button></div>`;
+    const retry = $("novelRetryBtn");
+    if (retry) retry.onclick = () => renderNovelSources({ fresh: true });
+    return;
+  }
+  // 服务端常量清单，仍按形状过滤：外层数组 + 元素字段都要校验，
+  // 一个坏元素不能让整页渲染抛异常（错误语义：正常空 ≠ 临时故障）。
+  const sources = (Array.isArray(data.sources) ? data.sources : []).filter((s) =>
+    s && typeof s.name === "string" && typeof s.url === "string" &&
+    /^https?:\/\//i.test(s.url) && typeof s.scheme === "string" &&
+    s.scheme.startsWith("legado://import/bookSource?src="));
+  if (token !== novelRenderToken || currentView !== "novel") return;
+
+  const verifiedAt = typeof data.verifiedAt === "string" ? data.verifiedAt : "未知";
+  const cards = sources.map((s) => {
+    const count = Number.isFinite(s.count) && s.count >= 0 ? s.count : "—";
+    return `<div class="novel-card" data-url="${esc(s.url)}" data-scheme="${esc(s.scheme)}">
+      <div class="novel-icon">📖</div>
+      <div class="novel-info">
+        <div class="novel-name">${esc(s.name)} <span class="novel-count">${esc(count)} 源</span></div>
+        <div class="novel-url">${esc(s.url)}</div>
+        <div class="novel-note">${esc(typeof s.note === "string" ? s.note : "")}</div>
+      </div>
+      <div class="novel-actions">
+        <button class="mini-btn" data-copy="url" title="复制网络导入地址">复制地址</button>
+        <button class="mini-btn" data-copy="scheme" title="复制阅读 App 一键导入链接">一键导入</button>
+      </div>
+    </div>`;
+  }).join("");
+  $("content").innerHTML =
+    `<div class="info-bar">阅读 / Legado 书源订阅 · 核验于 <b>${esc(verifiedAt)}</b> · 共 <b>${sources.length}</b> 条` +
+    `<button class="text-btn" id="novelRefreshBtn" style="margin-left:auto">↻ 刷新</button></div>` +
+    `<div class="novel-guide">阅读 App → 我的 → 书源管理 → 右上角 ⋮ → 网络导入，粘贴「复制地址」；` +
+    `手机浏览器点「一键导入」可直接跳转阅读 App。书源由阅读 App 解析，本站不抓取、不解释规则。</div>` +
+    (cards || '<div class="empty-inline">暂无可用书源</div>');
+
+  const refresh = $("novelRefreshBtn");
+  if (refresh) refresh.onclick = () => renderNovelSources({ fresh: true });
+  $("content").querySelectorAll("[data-copy]").forEach((btn) => {
+    btn.onclick = async () => {
+      const card = btn.closest(".novel-card");
+      if (!card) return;
+      const text = btn.dataset.copy === "scheme" ? card.dataset.scheme : card.dataset.url;
+      const ok = await copyText(text);
+      toast(ok ? (btn.dataset.copy === "scheme" ? "一键导入链接已复制" : "网络导入地址已复制") : "复制失败，请手动选择地址", ok ? "" : "error");
+    };
+  });
+  announce(`小说书源，共 ${sources.length} 条`);
+}
+
+/** 复制到剪贴板：HTTPS 用 Clipboard API，本地 http 降级到 execCommand */
+async function copyText(text) {
+  try {
+    if (navigator.clipboard && window.isSecureContext) {
+      await navigator.clipboard.writeText(text);
+      return true;
+    }
+    const ta = document.createElement("textarea");
+    ta.value = text;
+    ta.style.position = "fixed";
+    ta.style.opacity = "0";
+    document.body.appendChild(ta);
+    ta.select();
+    const ok = document.execCommand("copy");
+    document.body.removeChild(ta);
+    return !!ok;
+  } catch {
+    return false;
+  }
+}
+
 function fillToplistSources() {
   $("toplistSource").innerHTML = `<option value="">全部音源</option>` +
     plugins.filter((p) => p.methods.includes("getTopLists"))
@@ -2310,7 +2397,7 @@ function switchView(view, opt = {}) {
   syncNavNavigator();
   $("viewTitle").textContent = {
     search: "搜索音乐", favorites: "我的收藏", recent: "最近播放", recommend: "推荐歌单", latest: "最新歌曲",
-    toplists: "排行榜", plugins: "音源管理", settings: "设置", shortcuts: "快捷键",
+    toplists: "排行榜", plugins: "音源管理", novel: "小说书源", settings: "设置", shortcuts: "快捷键",
     sheet: "本地歌单", starredSheet: "收藏歌单", download: "下载管理", local: "本地音乐", theme: "主题外观",
   }[view];
   closeSidebar();
@@ -2341,6 +2428,7 @@ function switchView(view, opt = {}) {
   else if (view === "sheet") { if (navSheetId && findSheet(navSheetId)) renderSheetView(navSheetId); else switchView("favorites"); }
   else if (view === "starredSheet") { if (navSheetId) openStarredSheet(navSheetId); else switchView("recommend"); }
   else if (view === "plugins") renderPluginList();
+  else if (view === "novel") renderNovelSources();
   else if (view === "download") renderDownloads();
   else if (view === "local") renderLocalMusic();
   else if (view === "favorites") renderFavorites();
@@ -8343,7 +8431,7 @@ function restoreNav() {
   if (!nav || !nav.view) return;
   // 未知视图：五个分支全不命中会让页面停在初始空状态、导航高亮仍是"搜索"。
   // 直接回落到搜索视图，保证界面与状态一致。
-  const knownViews = ["search", "favorites", "recent", "recommend", "latest", "toplists", "plugins", "settings", "shortcuts", "sheet", "starredSheet", "album", "artist", "download", "local", "theme"];
+  const knownViews = ["search", "favorites", "recent", "recommend", "latest", "toplists", "plugins", "novel", "settings", "shortcuts", "sheet", "starredSheet", "album", "artist", "download", "local", "theme"];
   if (!knownViews.includes(nav.view)) {
     switchView("search");
     pushNavHistory("search");
@@ -8405,6 +8493,9 @@ function restoreNav() {
     } else if (view === "plugins") {
       switchView("plugins", { restore: true, skipLoad: true });
       renderPluginList();
+    } else if (view === "novel") {
+      switchView("novel", { restore: true, skipLoad: true });
+      renderNovelSources();
     } else if (view === "favorites") {
       // 收藏页是纯本地数据，必须显式补一个分支：
       // 少了它，刷新时页面会停在初始空状态、导航高亮还停在"搜索"。
