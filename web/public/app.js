@@ -174,11 +174,22 @@ let favorites = loadArrJSON("mf_favorites");
  * 兼容旧数据：早期版本用 `${platform}::${id}` 且 id 缺失时得到 "platform::undefined"。
  * 新键带上 "name:" 前缀，与旧键不会碰撞 —— 旧的坏数据自然失效（它本来就是坏的）。
  */
+/**
+ * 歌曲的唯一键。
+ *
+ * 兜底分支（没有 id）只用 title + artist，与 sameSong 的判定规则**必须一致**：
+ * 两个函数规则不同时会出现「同一首歌算出来是两个键」——
+ * 比如收藏时用含 album 的键、收藏列表里那条记录没 album 字段，
+ * 再点一次取消就取消不掉，变成重复收藏。
+ *
+ * 不用 album 是因为老数据（本次修复前存的收藏）没有这个字段，
+ * 带上它会让那些收藏「消失」（key 变了）。title+artist 更稳。
+ */
 function favKey(s) {
   const platform = s?.platform || "";
   const id = s?.id;
   if (id !== undefined && id !== null && id !== "") return `${platform}::${id}`;
-  const name = `${s?.title || ""}|${s?.artist || ""}|${s?.album || ""}`;
+  const name = `${s?.title || ""}|${s?.artist || ""}`;
   return `${platform}::name:${name}`;
 }
 /**
@@ -747,21 +758,23 @@ window.addEventListener("scroll", () => {
     nav.scrollByView = { ...(nav.scrollByView || {}), [currentView]: window.scrollY };
     try { localStorage.setItem(NAV_KEY, JSON.stringify(nav)); } catch { /* ignore */ }
   }, 150);
-  // 自动加载更多：滚到搜索结果底部且还有下一页时触发。
-  // loadMoreSearch 自带 st.loading 守卫与 searchSeq 竞态守卫，这里不必重复加锁。
-  if (!autoLoadMore || currentView !== "search") return;
-  const st = searchMoreState;
-  if (!st || st.loading || !document.querySelector(".load-more-btn")) return;
-  const atBottom = window.scrollY + window.innerHeight >= document.documentElement.scrollHeight - 160;
-  if (atBottom) loadMoreSearch();
+  // 自动加载更多的触发已改为 IntersectionObserver（见 bindAutoLoadMore）：
+  // 靠 scroll 事件在「结果不足一屏、页面不可滚动」时永远不触发。
 }, { passive: true });
 
-function toast(msg, type = "") {
+/**
+ * 轻提示。
+ * @param {string} msg  文案
+ * @param {string} type 类型（error/info 等，空为普通）
+ * @param {number} ms   停留毫秒；0 表示常驻（调用方需自行移除），
+ *                      用于「正在导入…」这类需要持续显示的进度提示。
+ */
+function toast(msg, type = "", ms = 2600) {
   const t = $("toast");
   t.textContent = msg;
   t.className = "toast show" + (type ? " toast-" + type : "");
   clearTimeout(toast._t);
-  toast._t = setTimeout(() => t.classList.remove("show"), 2600);
+  if (ms > 0) toast._t = setTimeout(() => t.classList.remove("show"), ms);
 }
 
 /**
@@ -2215,6 +2228,9 @@ document.addEventListener("keydown", (e) => {
 
 function switchView(view, opt = {}) {
   document.querySelectorAll(".nav-item").forEach((b) => b.classList.toggle("active", b.dataset.view === view));
+  // 离开搜索视图要断开自动加载观察器：它绑在旧 DOM 上，
+  // 留着会在别的视图里误触发 loadMoreSearch（页面已重建，按钮已不存在）。
+  if (autoLoadObserver) { try { autoLoadObserver.disconnect(); } catch { /* ignore */ } autoLoadObserver = null; }
   currentView = view;
   $("searchBox").style.display = view === "search" ? "flex" : "none";
   $("searchTabs").style.display = view === "search" ? "flex" : "none";
@@ -2540,6 +2556,37 @@ function bottomLoadingState(st, hasMore, count, unit = "首") {
   if (hasMore) return `<div class="load-more-wrap"><button class="load-more-btn" onclick="loadMoreSearch()">加载更多 · 第 ${st.page + 1} 页</button></div>`;
   return `<div class="load-more-wrap"><div class="bottom-loading-state reached-end">已到底 · 共 ${count} ${unit}</div></div>`;
 }
+/**
+ * 自动加载更多的触发器：对齐桌面端 BottomLoadingState 的 IntersectionObserver。
+ *
+ * 为什么不用 scroll 事件：桌面端观察底部加载条，只要它进入视口就触发。
+ * Web 端原来靠 scroll + 阈值，但「结果不足一屏」时页面不可滚动 → 根本不产生
+ * scroll 事件 → 底部按钮明明在视口里（用户看得见、可点），自动加载却永远不触发。
+ * 用户必须手动点一下「加载更多」才能继续 —— 功能在特定布局下静默失效。
+ *
+ * 每次渲染都会重建 DOM，观察器要跟着重新绑定：断开旧的再观察新的。
+ */
+let autoLoadObserver = null;
+function bindAutoLoadMore() {
+  if (autoLoadObserver) { try { autoLoadObserver.disconnect(); } catch { /* ignore */ } autoLoadObserver = null; }
+  if (!autoLoadMore || currentView !== "search") return;
+  const st = searchMoreState;
+  if (!st || st.loading) return;
+  const btn = document.querySelector(".load-more-btn");
+  // 没有按钮 = 已到底 / 加载失败 / 正在加载，都不需要观察
+  if (!btn) return;
+  if (!("IntersectionObserver" in window)) return;
+  autoLoadObserver = new IntersectionObserver((entries) => {
+    const hit = entries.some((e) => e.isIntersecting);
+    if (!hit) return;
+    const cur = searchMoreState;
+    if (!cur || cur.loading) return;
+    if (!document.querySelector(".load-more-btn")) return; // 观察期间状态变了（已到底）
+    loadMoreSearch();
+  }, { rootMargin: "0px 0px 160px 0px" });
+  autoLoadObserver.observe(btn);
+}
+
 function renderSearchResult(st) {
   const { kw } = st;
   // 大小写敏感只在展示层过滤：上游插件大多自己做模糊搜索，
@@ -2591,6 +2638,7 @@ function renderSearchResult(st) {
     }
     const hasMore = st.allEnd !== true && groups.some((g) => g.isEnd === false);
     $("content").innerHTML = `<div class="info-bar">搜索「<b>${esc(kw)}</b>」· ${window.__mediaItems.length} 个${label}结果</div>${cards}` +
+  bindAutoLoadMore();
       bottomLoadingState(st, hasMore, window.__mediaItems.length, "个结果");
     bindMediaCards();
     setCurrentList([]); // 非歌曲结果不该让「下一首」播放上一次的列表
@@ -2623,6 +2671,7 @@ function renderSearchResult(st) {
   setCurrentList(groups.flatMap((g) => g.data || []));
   bindSongRows();
   bindGroupToggles();
+  bindAutoLoadMore();
 }
 
 /** 追加下一页：按 platform 合并到已有分组，不能丢掉第一页结果 */
@@ -3662,7 +3711,12 @@ function toggleFavorite(song) {
   favorites = loadArrJSON("mf_favorites") || [];
   const wasFaved = favorites.some((f) => favKey(f) === key);
   if (wasFaved) favorites = favorites.filter((f) => favKey(f) !== key);
-  else favorites.push({ platform: song.platform, id: song.id, title: song.title, artist: song.artist, artwork: song.artwork, _songId: song._songId });
+  // 字段要和 recentPlays 存的那份一样齐：漏掉 album 会让无 id 的歌
+  // 算出的 favKey 与原始歌不一致（兜底 key 里有 album）→
+  // 再点一次「取消收藏」变成「再收藏一次」，收藏列表出现重复项。
+  else favorites.push({ platform: song.platform, id: song.id, title: song.title, artist: song.artist,
+    album: song.album || "", artwork: song.artwork || "", duration: song.duration || 0,
+    _songId: song._songId });
   // 写失败（隐私模式/配额仍满）必须回滚内存状态并告知用户：
   // 否则界面显示 ♥、toast 说「已收藏」，刷新后却什么都没有。
   if (!saveJSON("mf_favorites", favorites)) {
@@ -5502,8 +5556,22 @@ function openLocalDb() {
           req.result.createObjectStore("files", { keyPath: "key" });
         }
       };
-      req.onsuccess = () => { localDb = req.result; resolve(localDb); };
+      req.onsuccess = () => {
+        localDb = req.result;
+        // 别的标签页要升级数据库版本时，本连接会失效（versionchange 事件）。
+        // 不关掉它，本次连接后续的所有事务都会抛 InvalidStateError ——
+        // 表现为「导入到一半就报错」且无法恢复。主动关闭，下次调用会重新打开。
+        localDb.onversionchange = () => {
+          try { localDb.close(); } catch { /* 已关闭则忽略 */ }
+          localDb = null;
+        };
+        resolve(localDb);
+      };
       req.onerror = () => resolve(null);
+      // onblocked：别的标签页正开着旧版本连接，升级被挡住。
+      // 不处理的话这个 Promise 永远不 resolve —— 本地音乐页永远空白，
+      // 而且没有报错，用户只看到「加载不出来」。
+      req.onblocked = () => resolve(null);
     } catch { resolve(null); }
   });
 }
@@ -5530,24 +5598,45 @@ async function importLocalFiles(files) {
   if (!list.length) return toast("没有可导入的音频文件", "error");
   const db = await openLocalDb();
   if (!db) return toast("当前浏览器不支持本地文件存储", "error");
-  let n = 0;
-  for (const f of list) {
-    const meta = parseLocalName(f.name);
-    const key = "local_" + Date.now().toString(36) + "_" + Math.random().toString(36).slice(2, 7);
-    const ok = await new Promise((resolve) => {
+  // 分批写入：一次事务写全部在内存里会堆积所有 Blob，
+  // 大批量导入容易撑爆内存或触发配额错误；每批 8 个是经验值。
+  const BATCH = 8;
+  let n = 0, failed = 0;
+  try {
+  for (let i = 0; i < list.length; i += BATCH) {
+    const batch = list.slice(i, i + BATCH);
+    const added = await new Promise((resolve) => {
+      let cnt = 0;
       try {
         const tx = db.transaction("files", "readwrite");
-        tx.objectStore("files").put({ key, blob: f, title: meta.title, artist: meta.artist,
-          album: "", size: f.size, addedAt: Date.now() });
-        tx.oncomplete = () => resolve(true);
-        tx.onerror = () => resolve(false);
-      } catch { resolve(false); }
+        const store = tx.objectStore("files");
+        for (const f of batch) {
+          const meta = parseLocalName(f.name);
+          const key = "local_" + Date.now().toString(36) + "_" + Math.random().toString(36).slice(2, 7);
+          store.put({ key, blob: f, title: meta.title, artist: meta.artist,
+            album: "", size: f.size, addedAt: Date.now() });
+          cnt++;
+        }
+        tx.oncomplete = () => resolve(cnt);
+        tx.onerror = () => resolve(0);
+        tx.onabort = () => resolve(0);
+      } catch { resolve(0); }
     });
-    if (ok) n++;
+    n += added;
+    failed += batch.length - added;
+    // 进度反馈：批量导入时用户看不到任何动静，以为卡死了
+    toast(`正在导入本地音乐… ${Math.min(i + BATCH, list.length)}/${list.length}`, "", 0);
+  }
+  } catch (e) {
+    // 导入中途异常：常驻的进度提示必须撤掉，否则会一直挂在屏幕上
+    toast("导入本地音乐失败：" + (e && e.message ? e.message : "未知错误"), "error");
+    return;
   }
   await loadLocalTracks();
   if (currentView === "local") renderLocalMusic();
-  toast(`已导入 ${n} 首本地音乐（仅存于此浏览器）`);
+  toast(failed > 0
+    ? `已导入 ${n} 首本地音乐，${failed} 首失败（仅存于此浏览器）`
+    : `已导入 ${n} 首本地音乐（仅存于此浏览器）`);
 }
 async function deleteLocalTrack(key) {
   const db = await openLocalDb();
@@ -5561,6 +5650,26 @@ async function deleteLocalTrack(key) {
     });
   }
   if (localObjectUrls[key]) { URL.revokeObjectURL(localObjectUrls[key]); delete localObjectUrls[key]; }
+  // 正在播的就是这首：数据没了、blob URL 也 revoke 了，音频不可能再播下去。
+  // 必须把播放状态一起复位 —— 否则播放条还显示着这首歌、currentSong/currentIndex
+  // 还指着它，播完自动下一首时又去播一首已删除的歌（必然失败）。
+  const playingKey = currentSong && currentSong._local ? currentSong.id : "";
+  if (playingKey && playingKey === key) {
+    audio.pause();
+    stopMse();
+    stopHls();
+    audio.removeAttribute("src");
+    try { audio.load(); } catch { /* 浏览器拒绝时忽略，src 已移除 */ }
+    playlist = playlist.filter((x) => !(x && x._local && x.id === key));
+    window.__songs = playlist;
+    currentSong = null;
+    currentIndex = -1;
+    currentRowIndex = -1;
+    lrcLines = [];
+    lastLyric = -1;
+    resetPlayerUI();
+    broadcastDesktopLyric(true);
+  }
   await loadLocalTracks();
   if (currentView === "local") renderLocalMusic();
 }
@@ -5568,6 +5677,15 @@ async function localPlayUrl(song) {
   if (localObjectUrls[song.id]) return localObjectUrls[song.id];
   const t = localTracks.find((x) => x.key === song.id);
   if (!t || !t.blob) throw new Error("文件不存在，可能已删除");
+  // 换歌时释放上一首的 blob URL：只增不减是内存泄漏 ——
+  // 每个 Blob 都驻留在内存里，反复切歌（本地列表随机播放）会一路涨。
+  // revoke 掉正在播放的那个会让音频中断，所以只释放「不是当前播放」的。
+  const cur = currentSong && currentSong._local ? currentSong.id : "";
+  for (const k of Object.keys(localObjectUrls)) {
+    if (k === cur || k === song.id) continue;
+    try { URL.revokeObjectURL(localObjectUrls[k]); } catch { /* 已失效则忽略 */ }
+    delete localObjectUrls[k];
+  }
   localObjectUrls[song.id] = URL.createObjectURL(t.blob);
   return localObjectUrls[song.id];
 }
