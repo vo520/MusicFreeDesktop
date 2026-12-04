@@ -1296,10 +1296,21 @@ function emptyInline(text) {
  * empty() 也用于切视图（搜索页初始提示），那时不该动播放队列；
  * 但数据加载完发现没有内容时，playlist 若还留着上一轮的歌，
  * 用户点「下一首」就会播放与当前界面完全无关的旧歌 —— 队列与界面脱节。
+ *
+ * backExpr（可选）：返回出口的表达式字符串。
+ * 媒体详情页的「资源已失效」是常驻页，没有返回按钮用户就被困在这一页 ——
+ * 只能靠侧边导航离开。详情页正常是有「← 返回」的，空态也该有。
  */
-function emptyResult(icon, title, hint) {
+function emptyResult(icon, title, hint, backExpr, backLabel) {
   setCurrentList([]);
-  empty(icon, title, hint);
+  if (!backExpr) return empty(icon, title, hint);
+  announce(title + (hint ? "，" + hint : ""));
+  const back = `<div class="back-bar"><button class="text-btn" onclick="${backExpr}">${esc(backLabel || "← 返回")}</button></div>`;
+  $("content").innerHTML = back + `<div class="empty-state" role="status">
+    <div class="empty-icon" aria-hidden="true">${icon}</div>
+    <div class="empty-title">${esc(title)}</div>
+    ${hint ? `<div class="empty-hint">${esc(hint)}</div>` : ""}
+  </div>`;
 }
 
 /**
@@ -5014,6 +5025,20 @@ async function loadMoreRecommendSheets(st) {
   }
 }
 
+/**
+ * 歌单详情的返回出口表达式（按来源）。
+ * 空态/错误态是常驻页，没有返回按钮用户会被困在这一页。
+ * 注意：onclick 属性用双引号包裹，里面的函数名参数不能再用双引号 ——
+ * 会提前闭合属性，点一下什么都没发生。用单引号写参数。
+ */
+function sheetBackExpr(from) {
+  return from === "starred" ? "switchView('favorites')" : from === "search" ? "backToSearch()" : "loadRecommendTags()";
+}
+/** 歌单详情返回出口的文案（与 sheetBackExpr 对应） */
+function sheetBackLabel(from) {
+  return from === "starred" ? "← 返回我的收藏" : from === "search" ? "← 返回搜索" : "← 返回推荐";
+}
+
 async function loadSheetSongs(sheet) {
   const vt = viewToken();
   // 平台必须取歌单自带的 platform，不能取下拉框当前值。
@@ -5034,7 +5059,7 @@ async function loadSheetSongs(sheet) {
     const r = await api(`/api/sheet?platform=${encodeURIComponent(platform)}&id=${encodeURIComponent(sheet.id)}&sheet=${encodeURIComponent(JSON.stringify(sheet))}&page=1`);
     if (isViewStale(vt)) return;
     const songs = r.data || [];
-    if (!songs.length) return emptyResult("📭", "歌单暂无歌曲", "换个歌单试试");
+    if (!songs.length) return emptyResult("📭", "歌单暂无歌曲", "换个歌单试试", sheetBackExpr(from), sheetBackLabel(from));
     // /api/sheet 现在返回 isEnd，前端必须消费：否则只拿得到第一页。
     window.__sheetDetail = { sheet, platform, page: 1, songs: songs.slice(), isEnd: r.isEnd === true, loading: false, vt, from };
     setCurrentList(songs);
@@ -5044,13 +5069,12 @@ async function loadSheetSongs(sheet) {
     // 歌单失效（404）时给一个常驻的说明页，而不是一闪而过的 toast ——
     // toast 消失后用户只看到空白页，不知道歌单是空的还是加载坏了。
     if (e.status === 404) {
-      return emptyResult("📭", "歌单已失效或不存在", "可能是音源接口变了，换个歌单或换个音源试试");
+      return emptyResult("📭", "歌单已失效或不存在", "可能是音源接口变了，换个歌单或换个音源试试", sheetBackExpr(from), sheetBackLabel(from));
     }
     // 其余错误（502/504/网络）同样要常驻页 + 重试入口。
     // 重试用全局变量传参：内联 onclick 拿不到函数局部变量。
     window.__sheetRetry = { sheet, platform };
-    showMediaError("加载歌单失败", e.message, "loadSheetSongs(window.__sheetRetry.sheet)", e.status,
-      from === "starred" ? "switchView('favorites')" : from === "search" ? "backToSearch()" : "loadRecommendTags()");
+    showMediaError("加载歌单失败", e.message, "loadSheetSongs(window.__sheetRetry.sheet)", e.status, sheetBackExpr(from));
   }
 }
 function renderSheetDetailPage(st) {
@@ -5070,11 +5094,11 @@ function renderSheetDetailPage(st) {
   // 从搜索页点进来的要回到搜索结果；推荐页进来的回推荐分类。
   // 之前只有两分（收藏 / 推荐），从搜索页进来会被扔到推荐页，搜索上下文整个丢掉。
   const from = st.from || window.__sheetFrom || "recommend";
-  const backLabel = from === "starred" ? "← 返回我的收藏" : from === "search" ? "← 返回搜索" : "← 返回推荐";
+  const backLabel = sheetBackLabel(from);
   // 注意：onclick 属性用双引号包裹，里面的函数名参数不能再用双引号 ——
   // 会提前闭合属性，onclick 变成 "switchView(" 语法错误，点一下什么都没发生。
   // 用单引号写参数（HTML 属性里合法），或 &quot; 实体。
-  const backAction = from === "starred" ? "switchView('favorites')" : from === "search" ? "backToSearch()" : "loadRecommendTags()";
+  const backAction = sheetBackExpr(from);
   $("content").innerHTML = `<div class="back-bar"><button class="text-btn" onclick="${backAction}">${backLabel}</button><button class="text-btn" id="starSheetBtn">${starCheck() ? "★ 已收藏" : "☆ 收藏歌单"}</button></div>
     ${mediaHeaderHtml({
       title: sheet.title || "歌单",
@@ -5200,7 +5224,7 @@ async function loadAlbumDetail(item) {
     $("viewTitle").textContent = album.title || "专辑详情";
     // 空结果必须给空态：否则用户看到的是一个「共 0 首」的骨架页，
     // 分不清是这张专辑真的没歌，还是接口挂了。
-    if (!songs.length) return emptyResult("📀", "该专辑暂无歌曲", "换个音源或换个专辑试试");
+    if (!songs.length) return emptyResult("📀", "该专辑暂无歌曲", "换个音源或换个专辑试试", "backToSearch()", "← 返回搜索");
     // 分页状态：对齐桌面端 MusicSheetlikeView 的 onLoadMore
     albumPaging = { item, page: 1, isEnd: r.isEnd !== false, songs: songs.slice(), loading: false };
     setCurrentList(songs);
@@ -5208,7 +5232,7 @@ async function loadAlbumDetail(item) {
   } catch (e) {
     if (isViewStale(vt)) return;
     if (e.status === 404) {
-      return emptyResult("📀", "专辑已失效", "这张专辑的接口可能变了，换个音源试试");
+      return emptyResult("📀", "专辑已失效", "这张专辑的接口可能变了，换个音源试试", "backToSearch()", "← 返回搜索");
     }
     window.__albumRetry = { item };
     showMediaError("加载专辑失败", e.message, "loadAlbumDetail(window.__albumRetry.item)", e.status, "backToSearch()");
@@ -5336,7 +5360,7 @@ async function loadArtistDetail(item, type = "music") {
     // 分不清是这位歌手真的没作品，还是接口挂了。
     if (!songs.length) {
       artistSongPaging = null;
-      return emptyResult("🎤", "该歌手暂无作品", "换个歌手或换个音源试试");
+      return emptyResult("🎤", "该歌手暂无作品", "换个歌手或换个音源试试", "backToSearch()", "← 返回搜索");
     }
     setCurrentList(songs);
     renderArtistSongs(artistSongPaging);
@@ -6130,7 +6154,7 @@ async function loadToplistDetail(list, platform) {
     const r = await api(`/api/toplist?platform=${encodeURIComponent(platform)}&id=${encodeURIComponent(JSON.stringify(list))}&page=1`);
     if (isViewStale(vt)) return;
     const songs = r.data || [];
-    if (!songs.length) return emptyResult("📭", "榜单暂无歌曲", "该榜单接口可能已失效");
+    if (!songs.length) return emptyResult("📭", "榜单暂无歌曲", "该榜单接口可能已失效", "loadToplists()", "← 返回榜单广场");
     // 分页状态：对齐桌面端 toplist-detail-view 的 onLoadMore
     toplistPaging = { list, platform, page: 1, isEnd: r.isEnd !== false, songs: songs.slice(), loading: false };
     setCurrentList(songs);
@@ -8340,6 +8364,20 @@ function restoreNav() {
       else switchView("recommend", { restore: true });
     } else if (view === "album" || view === "artist") {
       switchView("search", { restore: true, skipLoad: true });
+      // 恢复搜索词与分类：专辑/歌手详情是从搜索结果点开的，
+      // 用户点「← 返回搜索」时靠它回到那次搜索。
+      // 不恢复的话输入框是空的 → backToSearch() 判定「没有关键词」→
+      // 只 switchView("search") → 落到空搜索页，用户的搜索上下文整个丢了。
+      if (nav.keyword) $("searchInput").value = nav.keyword;
+      if (nav.searchType && nav.searchType !== searchType) {
+        searchType = nav.searchType;
+        document.querySelectorAll(".search-tab").forEach((b) => {
+          const on = b.dataset.type === searchType;
+          b.classList.toggle("active", on);
+          b.setAttribute("aria-selected", String(on));
+          b.tabIndex = on ? 0 : -1;
+        });
+      }
       if (sub?.item) (view === "album" ? loadAlbumDetail : loadArtistDetail)(sub.item);
     }
   } finally {
@@ -8412,14 +8450,26 @@ async function checkFrontendVersion() {
 init().then(() => {
   // URL hash 深链优先：带 #latest 打开的分享链接不能被本地 nav 状态覆盖掉
   // （否则 hash 会被 replaceState 静默改写，分享链接实际不可用）
+  const nav = getNav();
   const hashView = location.hash.replace("#", "");
   const hashBtn = hashView ? document.querySelector(`.nav-item[data-view="${hashView}"]`) : null;
-  if (hashBtn) {
+  // **但上次停在子页面时，nav 优先**：
+  // 详情页（歌单/专辑/歌手/榜单）不改 hash —— 从搜索页点开一张歌单，hash 仍是 #search。
+  // 无条件让 hash 赢就会跳过 restoreNav → 刷新后回不到那张歌单，用户丢掉了当前上下文。
+  // 代价是「本地有子页面状态时，深链不生效」—— 低频（深链要用户主动分享），
+  // 换高频的「详情页刷新恢复」，划算。
+  if (hashBtn && !(nav && nav.sub)) {
+    // 深链进的是顶层视图，旧的子页面状态不该继续生效：
+    // 不清掉的话下次刷新会又被它劫持（restoreNav 会恢复 sub）。
+    // 必须在 click 之前清 —— switchView 里的 saveNav 是合并写，
+    // 之后清会把刚写的 view 一起冲掉（saveNav 用 {...old, ...state}）。
+    saveNav({ sub: null });
     hashBtn.click();
+    checkFrontendVersion();
     return;
   }
   // 无有效 hash 时才用持久化状态恢复
-  if (getNav()) restoreNav();
+  if (nav) restoreNav();
   // 启动后异步校验前端版本，不阻塞首屏
   checkFrontendVersion();
 });

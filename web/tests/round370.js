@@ -11,11 +11,14 @@ const path = require('path');
   const app = fs.readFileSync(path.join(__dirname, '..', 'public', 'app.js'), 'utf8');
   const s = app.indexOf('function renderSheetDetailPage(');
   const seg = app.slice(s, s + 2600);
-  ck.ok(/← 返回我的收藏/.test(seg), '按来源区分返回文案（收藏）');
-  ck.ok(/← 返回搜索/.test(seg), '按来源区分返回文案（搜索）');
-  ck.ok(/← 返回推荐/.test(seg), '按来源区分返回文案（推荐）');
-  ck.ok(/from === "starred" \? "switchView\('favorites'\)" : from === "search" \? "backToSearch\(\)" : "loadRecommendTags\(\)"/.test(seg),
+  // 文案与动作抽到 sheetBackLabel / sheetBackExpr（第391轮），断言落在那两个函数上
+  const expr = app.slice(app.indexOf('function sheetBackExpr('), app.indexOf('function sheetBackExpr(') + 800);
+  ck.ok(/← 返回我的收藏/.test(expr), '按来源区分返回文案（收藏）');
+  ck.ok(/← 返回搜索/.test(expr), '按来源区分返回文案（搜索）');
+  ck.ok(/← 返回推荐/.test(expr), '按来源区分返回文案（推荐）');
+  ck.ok(/from === "starred" \? "switchView\('favorites'\)" : from === "search" \? "backToSearch\(\)" : "loadRecommendTags\(\)"/.test(expr),
     '按来源区分返回动作');
+  ck.ok(/const backAction = sheetBackExpr\(from\);/.test(seg), '渲染函数用 sheetBackExpr');
   // onclick 属性里不能用双引号（会提前闭合属性）
   ck.ok(!/onclick="switchView\("/.test(seg), 'onclick 属性内无双引号');
   ck.ok(/onclick="\$\{backAction\}"/.test(seg), '用 backAction 变量注入');

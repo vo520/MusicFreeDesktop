@@ -22,11 +22,13 @@ const URL = process.env.MF_URL || 'http://127.0.0.1:8080/';
 
   // 静态：返回按钮按来源三分
   const rsd = app.slice(app.indexOf('function renderSheetDetailPage('), app.indexOf('function renderSheetDetailPage(') + 2600);
-  ck.ok(/← 返回我的收藏/.test(rsd), '收藏来源文案');
-  ck.ok(/← 返回搜索/.test(rsd), '搜索来源文案');
-  ck.ok(/← 返回推荐/.test(rsd), '推荐来源文案');
-  ck.ok(/from === "search" \? "backToSearch\(\)"/.test(rsd), '搜索来源返回搜索');
-  ck.ok(/from === "starred" \? "switchView\('favorites'\)"/.test(rsd), '收藏来源返回收藏');
+  const expr = app.slice(app.indexOf('function sheetBackExpr('), app.indexOf('function sheetBackExpr(') + 800);
+  ck.ok(/← 返回我的收藏/.test(expr), '收藏来源文案');
+  ck.ok(/← 返回搜索/.test(expr), '搜索来源文案');
+  ck.ok(/← 返回推荐/.test(expr), '推荐来源文案');
+  ck.ok(/from === "search" \? "backToSearch\(\)"/.test(expr), '搜索来源返回搜索');
+  ck.ok(/from === "starred" \? "switchView\('favorites'\)"/.test(expr), '收藏来源返回收藏');
+  ck.ok(/const backAction = sheetBackExpr\(from\);/.test(rsd), '渲染函数用 sheetBackExpr');
 
   // 静态：刷新恢复
   const rn = app.slice(app.indexOf('function restoreNav('), app.indexOf('function restoreNav(') + 4000);

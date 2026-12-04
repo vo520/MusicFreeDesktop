@@ -216,6 +216,10 @@ async function resetState(cdp) {
         .filter((k) => k.startsWith('mf_api_'))
         .forEach((k) => localStorage.removeItem(k));
     } catch (e) {}
+    // hash 也要清：reload 会保留 hash，而 init() 里「hash 深链优先于 nav 状态」——
+    // 上一轮停在 #theme 的页面会把这一轮劫持到设置页，
+    // 于是断言「导航 view 是 xxx」读到 theme，制造跨轮次假失败。
+    try { history.replaceState(null, "", location.pathname + location.search); } catch (e) {}
   })()`);
   // 光删 localStorage 不够：页面内存里的偏好变量（playTriggerMode / clickMusicList 等）
   // 是在脚本加载时读进去的，不重载就还是旧值 —— 归零了却仍按旧行为跑。
