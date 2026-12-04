@@ -65,8 +65,6 @@ const URL = process.env.MF_URL || 'http://127.0.0.1:8080/';
     ck.ok(await cdp.evaluate(`!!document.querySelector('#content .media-header')`) === true, '歌单详情渲染');
     const backText = String(await cdp.evaluate(`document.querySelector('#content .back-bar .text-btn').textContent`));
     ck.ok(backText.includes('返回搜索'), '从搜索进入返回按钮是「返回搜索」', backText);
-    const rawNav = await cdp.evaluate(`localStorage.getItem('mf_nav_state')`);
-    console.log('DIAG1 raw=', JSON.stringify(rawNav), 'navRestoring=', await cdp.evaluate(`navRestoring`), 'initDone=', await cdp.evaluate(`window.__initDone`));
     // 断言内存状态而不是 localStorage：localStorage 是跨脚本共享的持久化状态，
     // 会被别的 target 的异步写回污染（浏览器实例里可能有上个脚本没关干净的页面）。
     // 内存状态只属于当前页面，判定更准。
@@ -90,8 +88,8 @@ const URL = process.env.MF_URL || 'http://127.0.0.1:8080/';
     await sleep(900);
     const backText3 = String(await cdp.evaluate(`document.querySelector('#content .back-bar .text-btn').textContent`));
     ck.ok(backText3.includes('返回我的收藏'), '从收藏进入返回按钮是「返回我的收藏」', backText3);
-    const nav3 = await cdp.evaluate(`JSON.parse(localStorage.getItem('mf_nav_state') || '{}')`); console.log('DIAG hash=', await cdp.evaluate(`location.hash`), 'navRestoring=', await cdp.evaluate(`navRestoring`), 'currentView=', await cdp.evaluate(`currentView`));
-    ck.ok(nav3?.view === 'starredSheet', '导航 view 为 starredSheet', String(nav3?.view));
+    const st3 = await cdp.evaluate(`({ from: (window.__sheetDetail || {}).from || '' })`);
+    ck.ok(st3.from === 'starred', '来源记为 starred', st3.from);
 
     const jsErrs = errs.filter((e) => /exception/.test(e));
     ck.ok(jsErrs.length === 0, '无页面 JS 异常', jsErrs.slice(0, 3).join(' | '));

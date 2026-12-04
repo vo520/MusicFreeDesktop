@@ -6,7 +6,9 @@ cd "$(dirname "$0")/.."
 OUT="${1:-/tmp/mf-regress-media}"
 mkdir -p "$OUT"
 PASS=0; FAIL=0; FAILED=""
-for f in $(ls tests/round*.js | sort -t d -k2 -n); do
+# 排除 *-diag*.js：那是排查具体问题时的一次性诊断脚本，不是回归用例。
+# 它们会打真实接口、开页面，留着只会污染回归结果。
+for f in $(ls tests/round*.js | grep -v -- '-diag' | sort -t d -k2 -n); do
   name=$(basename "$f" .js)
   timeout 90 node "$f" > "$OUT/$name.log" 2>&1
   rc=$?
