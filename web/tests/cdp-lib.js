@@ -151,6 +151,25 @@ async function waitFor(cdp, expression, timeout = 9000, interval = 200) {
   return false;
 }
 
+/**
+ * 导航到 url 并等到**新文档**的初始化真正结束。
+ *
+ * 为什么不能只用 cdp.navigate + waitFor(某个全局变量)：
+ * navigate 是异步的，waitFor 可能在**旧文档**上就通过了 ——
+ * 旧文档的全局变量本来就有值，条件立即成立，
+ * 于是后续操作打在了即将被替换的旧页面上，随后被新页面覆盖。
+ * 表现是「偶发失败」：断言读到的状态是别的页面的，极难归因。
+ *
+ * 判据：导航前在旧文档打一个标记，新文档里它必然是 undefined。
+ * 再叠加 __initDone（app.js 在 restoreNav 跑完后置位）确认初始化也结束了。
+ */
+async function navigateReady(cdp, url, timeout = 15000) {
+  await cdp.evaluate(`(() => { try { window.__navMark = 1; } catch (e) {} })()`).catch(() => {});
+  await cdp.navigate(url);
+  await waitFor(cdp, `window.__navMark === undefined && window.__initDone === true`, timeout);
+  await sleep(150);
+}
+
 /* 收集 console 错误与异常 */
 function collectErrors(cdp) {
   const errs = [];
@@ -224,19 +243,41 @@ async function resetState(cdp) {
   // 光删 localStorage 不够：页面内存里的偏好变量（playTriggerMode / clickMusicList 等）
   // 是在脚本加载时读进去的，不重载就还是旧值 —— 归零了却仍按旧行为跑。
   // 这里重载页面，让所有内存状态从（已归零的）存储重新初始化。
+  // reload 也会换文档：先在旧文档打标记，等新文档（标记消失）再继续。
+  // 不用 __initDone 判断 —— reload 未完成时旧文档的 __initDone 已经是 true，
+  // 条件会立即成立，后续操作打在即将被替换的旧页面上。
+  await cdp.evaluate(`(() => { try { window.__resetMark = 1; } catch (e) {} })()`).catch(() => {});
   await cdp.evaluate(`location.reload()`).catch(() => {});
-  await sleep(400);
-  await cdp.waitReady(400).catch(() => {});
-  // **再删一次**：reload 会触发 init() 里的 switchView（写 nav={view:"search"}），
+  await waitFor(cdp, `window.__resetMark === undefined && window.__initDone === true`, 15000).catch(() => {});
+  await sleep(150);
+  // **再删一次并再 reload 一次**：
+  // reload 会触发 init() 里的 switchView（写 nav={view:"search"}），
   // 旧页面 pending 的异步写回也可能在这期间落地 —— 只删一次会留下残留。
-  // 残留的代价很实在：nav 里留着上一轮的 sub，restoreNav 会把它当成
-  // 「用户上次停在这个子页面」恢复，断言读到别的视图。
+  // 残留的代价很实在：nav 里留着上一轮的 sub（例如上一轮停在歌手页，
+  // nav.sub.type="artist"），restoreNav 会把它当成「用户上次停在这个子页面」
+  // 恢复，断言读到别的视图。
+  //
+  // 光「删了但不再 reload」也不够：init() 早已跑完，它的 restoreNav 已经
+  // 读过旧 nav 并写回过；删完之后页面内存里仍然是「恢复过某个子页面」的状态，
+  // 而且之后任何异步写回都可能再写一次。
+  // **再 reload 一次**才是干净起点：这一次 init() 读到的 nav 已经是空的，
+  // 不会恢复任何东西。
+  //
+  // 等初始化结束再删：init() 内部有网络 await，restoreNav 在它 resolve 之后
+  // 才跑，restoreNav 里的 saveNav 会写 nav。等它彻底结束再删，才不会撞车
+  // （撞车表现为「断言读到的 nav 是 undefined」，而且是偶发的 —— 极难归因）。
+  await waitFor(cdp, `window.__initDone === true`, 15000).catch(() => {});
   await cdp.evaluate(`(() => {
     ${JSON.stringify(PREFERENCE_KEYS)}.forEach((k) => { try { localStorage.removeItem(k); } catch (e) {} });
     try { history.replaceState(null, "", location.pathname + location.search); } catch (e) {}
   })()`).catch(() => {});
   await sleep(200);
-  // reload 之后再清一次 hash：reload 前清的那次可能被页面里 pending 的
+  // 第二次 reload：以干净状态重新初始化
+  await cdp.evaluate(`(() => { try { window.__resetMark = 1; } catch (e) {} })()`).catch(() => {});
+  await cdp.evaluate(`location.reload()`).catch(() => {});
+  await waitFor(cdp, `window.__resetMark === undefined && window.__initDone === true`, 15000).catch(() => {});
+  await sleep(150);
+  // 再清一次 hash：reload 前清的那次可能被页面里 pending 的
   // 异步任务（switchView 之类）用 pushState 覆盖掉。
   // hash 残留的代价很实在：init() 里 hash 深链优先 → 上一轮停在 #settings
   // 的页面会把这一轮劫持到设置页，断言「导航 view 是 xxx」读到 settings。
@@ -261,4 +302,4 @@ async function textHas(cdp, selector, needle) {
   return (await text(cdp, selector)).includes(needle);
 }
 
-module.exports = { CDP, BASE, sleep, listTargets, newTarget, closeTarget, attach, openPage, waitFor, collectErrors, Checks, resetState, text, textHas };
+module.exports = { CDP, BASE, sleep, listTargets, newTarget, closeTarget, attach, openPage, waitFor, navigateReady, collectErrors, Checks, resetState, text, textHas };

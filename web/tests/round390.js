@@ -2,7 +2,7 @@
 'use strict';
 const fs = require('fs');
 const path = require('path');
-const { openPage, closeTarget, waitFor, collectErrors, Checks, sleep, resetState } = require('./cdp-lib');
+const { openPage, closeTarget, waitFor, collectErrors, Checks, sleep, resetState, navigateReady } = require('./cdp-lib');
 const URL = process.env.MF_URL || 'http://127.0.0.1:8080/';
 
 (async () => {
@@ -12,8 +12,7 @@ const URL = process.env.MF_URL || 'http://127.0.0.1:8080/';
   try {
     await resetState(cdp);
     await cdp.send('Emulation.setDeviceMetricsOverride', { width: 1440, height: 900, deviceScaleFactor: 1, mobile: false });
-    await cdp.navigate(URL); await cdp.waitReady(500);
-    await waitFor(cdp, `document.querySelectorAll('#sourceList .source-item').length > 0`, 12000);
+    await navigateReady(cdp, URL);
 
     // 用真实接口加载 500 首的榜单
     const t0 = Date.now();

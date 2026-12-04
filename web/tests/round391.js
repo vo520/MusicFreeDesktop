@@ -2,7 +2,7 @@
 'use strict';
 const fs = require('fs');
 const path = require('path');
-const { openPage, closeTarget, waitFor, collectErrors, Checks, sleep, resetState } = require('./cdp-lib');
+const { openPage, closeTarget, waitFor, collectErrors, Checks, sleep, resetState, navigateReady } = require('./cdp-lib');
 const URL = process.env.MF_URL || 'http://127.0.0.1:8080/';
 
 (async () => {
@@ -22,9 +22,11 @@ const URL = process.env.MF_URL || 'http://127.0.0.1:8080/';
   ck.ok(/currentView = view;/.test(albumBranch), '手工设置 currentView');
   // init() 里 hash 与 nav 的宿主视图比较
   const initSeg = app.slice(app.indexOf('init().then(() => {'), app.indexOf('init().then(() => {') + 1600);
-  ck.ok(/const hostView = \(v\) => \(v === "album" \|\| v === "artist"\) \? "search" : v;/.test(initSeg),
+  ck.ok(/v === "album" \|\| v === "artist"\) \? "search"/.test(initSeg),
     'album/artist 的宿主视图归一为 search');
-  ck.ok(/hostView\(nav\.view\) === hashView/.test(initSeg), '按宿主视图比较 hash 与 nav');
+  ck.ok(/v === "starredSheet" \? "favorites"/.test(initSeg),
+    'starredSheet 的宿主视图归一为 favorites');
+  ck.ok(/hostView\(nav\.view\) === hostView\(hashView\)/.test(initSeg), '按宿主视图比较 hash 与 nav（两边都归一）');
 
   // 静态：backToSearch 在结果不在内存时补搜
   const bts = app.slice(app.indexOf('function backToSearch('), app.indexOf('function backToSearch(') + 700);
@@ -36,8 +38,7 @@ const URL = process.env.MF_URL || 'http://127.0.0.1:8080/';
   try {
     await resetState(cdp);
     await cdp.send('Emulation.setDeviceMetricsOverride', { width: 1440, height: 900, deviceScaleFactor: 1, mobile: false });
-    await cdp.navigate(URL); await cdp.waitReady(500);
-    await waitFor(cdp, `document.querySelectorAll('#sourceList .source-item').length > 0`, 12000);
+    await navigateReady(cdp, URL);
 
     // 拦截 /api/album：测试用的假 id 打真实接口会产生 404 console 错误，
     // 污染后续脚本的「无真实 console 错误」断言（浏览器实例是共享的）。
@@ -67,7 +68,7 @@ const URL = process.env.MF_URL || 'http://127.0.0.1:8080/';
     })()`);
 
     await cdp.navigate(URL + '?r=' + Date.now()); await cdp.waitReady(800);
-    await waitFor(cdp, `typeof currentView === 'string'`, 12000);
+    await waitFor(cdp, `window.__initDone === true`, 12000);
     // 页面重载会丢掉注入的拦截器，重新注入
     await cdp.evaluate(`(() => {
       const orig = window.fetch;
@@ -130,8 +131,7 @@ const URL = process.env.MF_URL || 'http://127.0.0.1:8080/';
         };
       })();
     ` });
-    await cdp.navigate(URL + '?r=' + Date.now() + '#search'); await cdp.waitReady(800);
-    await waitFor(cdp, `typeof currentView === 'string'`, 12000);
+    await navigateReady(cdp, URL + '?r=' + Date.now() + '#search');
     await sleep(2500);
     const withHash = await cdp.evaluate(`({
       view: typeof currentView === 'string' ? currentView : '',

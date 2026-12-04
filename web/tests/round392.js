@@ -2,7 +2,7 @@
 'use strict';
 const fs = require('fs');
 const path = require('path');
-const { openPage, closeTarget, waitFor, collectErrors, Checks, sleep, resetState } = require('./cdp-lib');
+const { openPage, closeTarget, waitFor, collectErrors, Checks, sleep, resetState, navigateReady } = require('./cdp-lib');
 const URL = process.env.MF_URL || 'http://127.0.0.1:8080/';
 
 (async () => {
@@ -11,9 +11,11 @@ const URL = process.env.MF_URL || 'http://127.0.0.1:8080/';
 
   // 静态：init() 里 hash 优先的条件要按「宿主视图」比较
   const init = app.slice(app.indexOf('init().then(() => {'), app.indexOf('init().then(() => {') + 1600);
-  ck.ok(/const hostView = \(v\) => \(v === "album" \|\| v === "artist"\) \? "search" : v;/.test(init),
+  ck.ok(/v === "album" \|\| v === "artist"\) \? "search"/.test(init),
     'album/artist 的宿主视图归一为 search');
-  ck.ok(/hostView\(nav\.view\) === hashView/.test(init), '按宿主视图比较 hash 与 nav');
+  ck.ok(/v === "starredSheet" \? "favorites"/.test(init),
+    'starredSheet 的宿主视图归一为 favorites');
+  ck.ok(/hostView\(nav\.view\) === hostView\(hashView\)/.test(init), '按宿主视图比较 hash 与 nav（两边都归一）');
   ck.ok(/if \(hashBtn && !sameView\)/.test(init), '同一宿主视图时不让 hash 劫持');
   ck.ok(/if \(nav\) restoreNav\(\);/.test(init), '有导航状态时执行 restoreNav');
   ck.ok(/saveNav\(\{ sub: null \}\);/.test(init), '深链进顶层视图时清掉旧 sub');
@@ -24,8 +26,7 @@ const URL = process.env.MF_URL || 'http://127.0.0.1:8080/';
   try {
     await resetState(cdp);
     await cdp.send('Emulation.setDeviceMetricsOverride', { width: 1440, height: 900, deviceScaleFactor: 1, mobile: false });
-    await cdp.navigate(URL); await cdp.waitReady(500);
-    await waitFor(cdp, `typeof currentView === 'string'`, 12000);
+    await navigateReady(cdp, URL);
 
     // 拦截 /api/sheet：假 id 打真实接口会产生 404 console 错误，
     // 污染后续脚本的「无真实 console 错误」断言（浏览器实例共享）。
@@ -60,9 +61,7 @@ const URL = process.env.MF_URL || 'http://127.0.0.1:8080/';
 
     // 注意：必须导航到「不同 URL」才会真正重新加载。
     // 同一 URL 只改 hash 不会重跑 init()，restoreNav 也就不会执行。
-    await cdp.navigate(URL + '?r=' + Date.now() + '#search'); await cdp.waitReady(800);
-    // 等 app.js 执行完（顶层 let 才有值）
-    await waitFor(cdp, `typeof currentView === 'string'`, 12000);
+    await navigateReady(cdp, URL + '?r=' + Date.now() + '#search');
     await sleep(2500);
 
     const after = await cdp.evaluate(`({
@@ -86,8 +85,7 @@ const URL = process.env.MF_URL || 'http://127.0.0.1:8080/';
         sub: { type: 'sheetSongs', sheet: { id:'s-hash', platform:'test', title:'哈希测试歌单' }, platform: 'test' }
       }));
     })()`);
-    await cdp.navigate(URL + '?r=' + Date.now() + '#latest'); await cdp.waitReady(800);
-    await waitFor(cdp, `typeof currentView === 'string'`, 12000);
+    await navigateReady(cdp, URL + '?r=' + Date.now() + '#latest');
     await sleep(1800);
     const deep = await cdp.evaluate(`({
       view: typeof currentView === 'string' ? currentView : '',
@@ -100,8 +98,7 @@ const URL = process.env.MF_URL || 'http://127.0.0.1:8080/';
     await cdp.evaluate(`(() => {
       localStorage.setItem('mf_nav_state', JSON.stringify({ view: 'search', keyword: 'x' }));
     })()`);
-    await cdp.navigate(URL + '?r=' + Date.now() + '#search'); await cdp.waitReady(800);
-    await waitFor(cdp, `typeof currentView === 'string'`, 12000);
+    await navigateReady(cdp, URL + '?r=' + Date.now() + '#search');
     await sleep(1200);
     const same = await cdp.evaluate(`({ view: typeof currentView === 'string' ? currentView : '' })`);
     ck.ok(same.view === 'search', '同一宿主视图时 nav 优先', same.view);

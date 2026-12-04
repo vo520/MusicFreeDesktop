@@ -2322,6 +2322,8 @@ function switchView(view, opt = {}) {
   // opt.noHash：详情类视图（album/artist）没有对应的侧边栏入口，不是可分享的顶层视图，
   // 改 hash 会破坏「刷新回到详情页」——刷新后 hash 与 nav.view 不一致，
   // init() 里的深链判断会让 hash 赢，详情页就被冲掉了。
+  // （当前 album/artist 的恢复路径不走 switchView，而是手工铺视图状态；
+  //  这个开关是留给将来「详情视图改走 switchView」的。）
   const hashChanged = location.hash.slice(1) !== view;
   if (hashChanged && !opt.noHash) {
     if (opt.restore || opt.silent) history.replaceState(null, "", "#" + view);
@@ -3286,6 +3288,13 @@ async function openStarredSheet(key) {
   $("viewTitle").textContent = s.title;
   renderSheetTree();
   saveNav({ view: "starredSheet", sub: { type: "starredSheet", key } });
+  // hash 要跟着走：收藏歌单是详情页，不改 hash 的话刷新时 hash 仍是上一个视图
+  // （例如 #favorites）—— init() 里「hash 深链优先」会让 hash 赢，
+  // 用户被甩回收藏列表，刚才那张收藏歌单就丢了。
+  // 用 replaceState：它是详情页，不该在浏览器历史里多一条。
+  if (location.hash.slice(1) !== "starredSheet") {
+    history.replaceState(null, "", "#starredSheet");
+  }
   await loadSheetSongs(s);
 }
 
@@ -8480,10 +8489,13 @@ init().then(() => {
   //  - 同一宿主 → 是同一个视图内的子页面恢复，nav 该赢
   //  - 不同宿主 → 是明确的深链意图（别人分享的链接），hash 该赢
   //    （用「有没有 sub」判断会让「本地停在某张歌单时收到 #latest 分享链接」也失效）
-  // album/artist 的宿主是 search（它们是搜索结果点开的子页面，hash 保持 #search），
-  // 所以要先归一再比较。
-  const hostView = (v) => (v === "album" || v === "artist") ? "search" : v;
-  const sameView = nav && hostView(nav.view) === hashView;
+  // album/artist 的宿主是 search（它们是搜索结果点开的子页面，hash 保持 #search）；
+  // starredSheet 的宿主是 favorites（收藏歌单详情是「我的收藏」下的子页面）。
+  // 两边都要归一 —— hash 侧也可能是详情视图自己的名字（#starredSheet）。
+  const hostView = (v) => (v === "album" || v === "artist") ? "search"
+    : v === "starredSheet" ? "favorites"
+    : v;
+  const sameView = nav && hostView(nav.view) === hostView(hashView);
   if (hashBtn && !sameView) {
     // 深链进的是顶层视图，旧的子页面状态不该继续生效：
     // 不清掉的话下次刷新会又被它劫持（restoreNav 会恢复 sub）。
@@ -8491,11 +8503,18 @@ init().then(() => {
     // 之后清会把刚写的 view 一起冲掉（saveNav 用 {...old, ...state}）。
     saveNav({ sub: null });
     hashBtn.click();
+    // 初始化完成标志：init() 内部有网络 await，restoreNav 会在它 resolve 之后才跑。
+    // 自动化测试需要等这个标志 —— 否则可能在 restoreNav 之前就操作页面，
+    // 然后被 restoreNav 覆盖（restoreNav 会整块重建 content）。
+    window.__initDone = true;
     checkFrontendVersion();
     return;
   }
   // 无有效 hash 时才用持久化状态恢复
   if (nav) restoreNav();
+  // restoreNav 之后才置位：测试等它就是在等「恢复流程已结束」，
+  // 否则可能在 restoreNav 之前就操作页面，随后被 restoreNav 整块覆盖。
+  window.__initDone = true;
   // 启动后异步校验前端版本，不阻塞首屏
   checkFrontendVersion();
 });

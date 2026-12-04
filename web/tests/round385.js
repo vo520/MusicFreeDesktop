@@ -2,7 +2,7 @@
 'use strict';
 const fs = require('fs');
 const path = require('path');
-const { openPage, closeTarget, waitFor, collectErrors, Checks, sleep, resetState } = require('./cdp-lib');
+const { openPage, closeTarget, waitFor, collectErrors, Checks, sleep, resetState, navigateReady } = require('./cdp-lib');
 const URL = process.env.MF_URL || 'http://127.0.0.1:8080/';
 
 (async () => {
@@ -12,8 +12,7 @@ const URL = process.env.MF_URL || 'http://127.0.0.1:8080/';
   try {
     await resetState(cdp);
     await cdp.send('Emulation.setDeviceMetricsOverride', { width: 1440, height: 900, deviceScaleFactor: 1, mobile: false });
-    await cdp.navigate(URL); await cdp.waitReady(500);
-    await waitFor(cdp, `document.querySelectorAll('#sourceList .source-item').length > 0`, 12000);
+    await navigateReady(cdp, URL);
 
     // ── 1. 榜单详情：真实接口，必须能打开（回归 /api/toplist 的 P0）──
     const toplistOk = await cdp.evaluate(`(async () => {
@@ -41,7 +40,19 @@ const URL = process.env.MF_URL || 'http://127.0.0.1:8080/';
     // 播放队列与界面同步
     ck.ok(await cdp.evaluate(`(window.__songs||[]).length`) === rows, '播放队列与界面一致');
 
-    // ── 3. 不存在的音源 → 404 常驻说明页 ──────────────────
+    // ── 3. 404 → 常驻说明页 ───────────────────────────────
+    // 用拦截而不是真的打「不存在的音源」：真实 404 会产生 console 错误，
+    // 污染后续脚本的「无真实 console 错误」断言（浏览器实例共享）。
+    await cdp.evaluate(`(() => {
+      const orig = window.fetch;
+      window.fetch = function(u, o) {
+        const url = String(typeof u === 'string' ? u : (u && u.url) || '');
+        if (/\\/api\\/toplist(\\?|&|$)/.test(url)) {
+          return Promise.resolve(new Response(JSON.stringify({ error:'内容不存在或已被删除', status:404 }), { status:404, headers:{'Content-Type':'application/json'} }));
+        }
+        return orig.call(window, u, o);
+      };
+    })()`);
     await cdp.evaluate(`loadToplistDetail({ id:'x', platform:'不存在的音源' }, '不存在的音源')`);
     await sleep(1500);
     ck.ok(await cdp.evaluate(`!!document.querySelector('#content .error-state')`) === true, '音源不存在显示错误态');

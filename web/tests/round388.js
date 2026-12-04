@@ -2,7 +2,7 @@
 'use strict';
 const fs = require('fs');
 const path = require('path');
-const { openPage, closeTarget, waitFor, collectErrors, Checks, sleep, resetState } = require('./cdp-lib');
+const { openPage, closeTarget, waitFor, collectErrors, Checks, sleep, resetState, navigateReady } = require('./cdp-lib');
 const URL = process.env.MF_URL || 'http://127.0.0.1:8080/';
 
 (async () => {
@@ -41,8 +41,7 @@ const URL = process.env.MF_URL || 'http://127.0.0.1:8080/';
   try {
     await resetState(cdp);
     await cdp.send('Emulation.setDeviceMetricsOverride', { width: 1440, height: 900, deviceScaleFactor: 1, mobile: false });
-    await cdp.navigate(URL); await cdp.waitReady(500);
-    await waitFor(cdp, `document.querySelectorAll('#sourceList .source-item').length > 0`, 12000);
+    await navigateReady(cdp, URL);
 
     // 拦截 /api/sheet 返回两首歌
     await cdp.evaluate(`(() => {
@@ -66,6 +65,8 @@ const URL = process.env.MF_URL || 'http://127.0.0.1:8080/';
     ck.ok(await cdp.evaluate(`!!document.querySelector('#content .media-header')`) === true, '歌单详情渲染');
     const backText = String(await cdp.evaluate(`document.querySelector('#content .back-bar .text-btn').textContent`));
     ck.ok(backText.includes('返回搜索'), '从搜索进入返回按钮是「返回搜索」', backText);
+    const rawNav = await cdp.evaluate(`localStorage.getItem('mf_nav_state')`);
+    console.log('DIAG1 raw=', JSON.stringify(rawNav), 'navRestoring=', await cdp.evaluate(`navRestoring`), 'initDone=', await cdp.evaluate(`window.__initDone`));
     const nav = await cdp.evaluate(`JSON.parse(localStorage.getItem('mf_nav_state') || '{}')`);
     ck.ok(nav?.view === 'search', '导航 view 为 search', String(nav?.view));
     ck.ok(nav?.sub?.type === 'sheetSongs', '导航 sub 为 sheetSongs', String(nav?.sub?.type));
@@ -83,7 +84,7 @@ const URL = process.env.MF_URL || 'http://127.0.0.1:8080/';
     await sleep(900);
     const backText3 = String(await cdp.evaluate(`document.querySelector('#content .back-bar .text-btn').textContent`));
     ck.ok(backText3.includes('返回我的收藏'), '从收藏进入返回按钮是「返回我的收藏」', backText3);
-    const nav3 = await cdp.evaluate(`JSON.parse(localStorage.getItem('mf_nav_state') || '{}')`);
+    const nav3 = await cdp.evaluate(`JSON.parse(localStorage.getItem('mf_nav_state') || '{}')`); console.log('DIAG hash=', await cdp.evaluate(`location.hash`), 'navRestoring=', await cdp.evaluate(`navRestoring`), 'currentView=', await cdp.evaluate(`currentView`));
     ck.ok(nav3?.view === 'starredSheet', '导航 view 为 starredSheet', String(nav3?.view));
 
     const jsErrs = errs.filter((e) => /exception/.test(e));
