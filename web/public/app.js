@@ -6018,6 +6018,11 @@ async function playIndex(i, opt = {}) {
   // 队列面板打开时同步高亮当前首（面板可能只开着不常驻渲染）
   // 必须在 currentSong 赋值之后：封面头要显示当前歌曲，先渲染会拿到上一首。
   if ($("queuePanel") && $("queuePanel").classList.contains("open")) renderQueue();
+  // 评论面板必须跟随切歌：桌面端 MusicComment 绑定 musicItem prop，切歌自动换成新歌的评论。
+  // Web 端原本只在打开时取一次 song → 切歌后面板还开着、标题还是上一首，
+  // 而「加载更多」请求的是 commentState.song（旧歌）——
+  // 用户以为在看新歌的评论，实际看的是旧歌的，界面与数据不一致却毫无提示。
+  if (commentState && commentPanelOpen()) reloadCommentsForSong(song);
   // 切歌时先清掉上一首的歌词快照：桌面歌词窗口此刻收到的应该是「只有歌名」，
   // 而不是新歌名配旧歌词。新歌词由 loadLyric 解析后再次 force 广播。
   lrcLines = [];
@@ -7458,6 +7463,24 @@ function closeCommentPanel() {
 }
 /** 评论加载状态（对齐桌面端 useComment 的分页状态机） */
 let commentState = null;
+/** 评论面板是否开着 */
+function commentPanelOpen() {
+  const panel = $("commentPanel");
+  return !!(panel && panel.classList.contains("open"));
+}
+/**
+ * 切歌后重载评论：面板留着但内容换成新歌的。
+ * 对齐桌面端 —— MusicComment 绑定 musicItem prop，musicItem 一变整个面板就跟着换。
+ * 不这么做的话，用户看着播放条在放 B、面板标题写着 A、评论也是 A 的评论。
+ */
+function reloadCommentsForSong(song) {
+  if (!song) return;
+  $("commentSong").textContent = song.title || "未命名";
+  $("commentList").innerHTML = "";
+  $("commentFooter").innerHTML = "";
+  commentState = { song, page: 1, isEnd: false, loading: false, items: [] };
+  loadComments();
+}
 async function loadComments() {
   const st = commentState;
   if (!st || st.loading) return;
