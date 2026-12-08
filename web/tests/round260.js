@@ -4,6 +4,7 @@ const { Checks } = require('./cdp-lib');
 const fs = require('fs');
 const path = require('path');
 const vm = require('vm');
+const { selectionHelperSrc } = require('./cdp-lib');
 
 (async () => {
   const ck = new Checks('第260轮 重排索引迁移回归');
@@ -11,6 +12,7 @@ const vm = require('vm');
   const s = app.indexOf('function reorderQueue(from, to)');
   const e = app.indexOf('function clearQueueDropHint()', s);
   const fnSrc = app.slice(s, e);
+  const HELPERS = selectionHelperSrc(app);
 
   const mk = (n) => Array.from({ length: n }, (_, i) => ({ id: String.fromCharCode(97 + i) }));
   // 向前拖：第 0 项拖到第 3 项之后（to=4）
@@ -19,7 +21,7 @@ const vm = require('vm');
     currentIndex: 2, queueSelection: new Set([0, 1, 2]), lastQueueSelected: 1,
     renderQueue: () => {},
   };
-  vm.runInNewContext(fnSrc + '\nthis.reorderQueue = reorderQueue;this.__sel = () => queueSelection;this.__anchor = () => lastQueueSelected;', ctx);
+  vm.runInNewContext(HELPERS + fnSrc + '\nthis.reorderQueue = reorderQueue;this.__sel = () => queueSelection;this.__anchor = () => lastQueueSelected;', ctx);
   ck.ok(ctx.reorderQueue(0, 4) === true, '重排成功');
   ck.ok(ctx.playlist.map((x) => x.id).join(',') === 'b,c,d,a,e', '顺序正确', ctx.playlist.map((x) => x.id).join(','));
   const sel = [...ctx.__sel()].sort((a, b) => a - b);
@@ -35,7 +37,7 @@ const vm = require('vm');
     currentIndex: 0, queueSelection: new Set([0, 4]), lastQueueSelected: 4,
     renderQueue: () => {},
   };
-  vm.runInNewContext(fnSrc + '\nthis.reorderQueue = reorderQueue;this.__sel = () => queueSelection;this.__anchor = () => lastQueueSelected;', ctx2);
+  vm.runInNewContext(HELPERS + fnSrc + '\nthis.reorderQueue = reorderQueue;this.__sel = () => queueSelection;this.__anchor = () => lastQueueSelected;', ctx2);
   ctx2.reorderQueue(4, 0);
   ck.ok(ctx2.playlist.map((x) => x.id).join(',') === 'e,a,b,c,d', '反向重排顺序正确', ctx2.playlist.map((x) => x.id).join(','));
   const sel2 = [...ctx2.__sel()].sort((a, b) => a - b);

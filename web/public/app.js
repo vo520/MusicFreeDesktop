@@ -326,6 +326,9 @@ function setCurrentList(songs) {
   // 队列被整个替换：多选是按索引存的，旧索引现在指向的是新列表里的别的歌，
   // 不清掉的话批量删除/加入歌单会作用到错误对象。
   clearQueueSelection();
+  // 列表行多选同样按索引存：队列换了列表，行索引就指向别的歌了。
+  // 只在换了的时候清 —— 同一个列表重播/重渲染不能被清掉。
+  if (!sameList) clearRowSelection();
   // 队列面板开着时立即反映新列表，不用等下一次点击
   if ($("queuePanel") && $("queuePanel").classList.contains("open")) renderQueue();
   else if ($("queueCount")) $("queueCount").textContent = String(playlist.length);
@@ -3902,8 +3905,9 @@ function playSongFromRow(i) {
     // 随机历史与多选（都按索引存）→ 切歌后「上一首」跳到无关的歌、
     // 队列批量操作作用于没点过的行。走 setCurrentList 让它在列表真的变化时
     // 统一清理；行多选不走 bindSongRows 重绘，这里要显式清。
+    // 行多选的清理由 setCurrentList 负责（只在列表真的换了时清）：
+    // 这里无条件清会让「点第一行再 Ctrl 点第二行」永远只能选中一行。
     setCurrentList(window.__songs || []);
-    clearRowSelection();
     playIndex(i);
   }
 }
@@ -3923,9 +3927,19 @@ function bindSongRows() {
   applyListView();
   // 封面加载失败兜底：渲染后统一绑定（不用内联 onerror，避免每行一个内联监听器）
   bindArtFallback(root);
-  // 内容被整体替换，旧索引指向的是另一批歌曲，必须清空选中态，
-  // 否则切到搜索结果后右键会把上一页的歌当成本页批量操作对象。
-  clearRowSelection();
+  // 内容被整体替换时，旧索引指向的是另一批歌曲，必须清空选中态，
+  // 否则切到搜索结果后右键会把上一页的歌当成这一页的批量操作对象。
+  // 但**同一批歌的重渲染不能清**：点一行播放也会走重绘，
+  // 一清用户就没法「普通点一下 + Ctrl 再点」累计多选（每次只剩最后一行）。
+  // 用「歌单签名」判断内容是否真的换了。
+  {
+    const songs = window.__songs || [];
+    const sig = songs.length + "|" + songs.map((x) => favKey(x)).join("\u0001");
+    if (root._songsSig !== sig) {
+      root._songsSig = sig;
+      clearRowSelection();
+    }
+  }
   // 防重复绑定：innerHTML 换掉了子节点，但容器上的监听器还在，
   // 每次搜索都绑一次会让同一个点击被处理 N 次。
   if (root._songRowsBound) return;
@@ -4571,7 +4585,10 @@ function renderSettings() {
             <div class="settings-label">描边颜色</div>
             <div class="settings-desc">文字描边，默认透明</div>
           </div>
-          <input type="color" id="setLyricStroke" class="color-input" value="${lyricStroke === "transparent" ? "#000000" : lyricStroke}" aria-label="歌词描边颜色">
+          <div style="display:flex;align-items:center;gap:8px">
+            <input type="color" id="setLyricStroke" class="color-input" value="${lyricStroke === "transparent" ? "#000000" : lyricStroke}" aria-label="歌词描边颜色">
+            <button class="mini-btn" id="clearLyricStroke"${lyricStroke === "transparent" ? " disabled" : ""}>无描边</button>
+          </div>
         </div>
       </div>
     </div>
@@ -4669,6 +4686,8 @@ function renderSettings() {
   if (lyColor) lyColor.oninput = (e) => setLyricColor("color", e.target.value);
   const lyStroke = $("setLyricStroke");
   if (lyStroke) lyStroke.oninput = (e) => setLyricColor("stroke", e.target.value);
+  const clearStroke = $("clearLyricStroke");
+  if (clearStroke) clearStroke.onclick = () => setLyricColor("stroke", "transparent");
   // 锁定桌面歌词（对齐桌面端 lyric.lockLyric）
   const lockDl = $("setLockDesktopLyric");
   if (lockDl) lockDl.onclick = () => {
@@ -8154,9 +8173,11 @@ if (dlChannel) {
       // 否则一个坏配置会永久留在 mf_dl_config 里（桌面歌词窗能自愈，主窗读到的却是坏的）。
       saveJSON("mf_dl_config", sanitizeDlConfig(msg.cfg));
     } else if (msg.type === "bye") {
-      // 歌词窗自行关闭（beforeunload 广播）时同步清掉主窗引用与待推送的定时器，
-      // 否则主窗仍以为弹窗活着，后续每次歌词行变化都会做一次无效推送。
-      dlWindow = null;
+      // 歌词窗的 beforeunload 广播：**真闭窗和刷新都会走这里**。
+      // 所以不能把引用清掉 —— 刷新后窗口还在（还带着同一个 from），
+      // 清了引用它就会变成孤儿：控制条点了没反应，再点「桌面歌词」还会开出第二个窗。
+      // 引用是否还有效交给 dlWindow.closed 判断（真关了它自己会变 true）；
+      // 待推送定时器可以停，收到 hello 会立刻补一帧。
       if (dlTimer) { clearTimeout(dlTimer); dlTimer = 0; }
     }
   };
@@ -8356,7 +8377,8 @@ if (miniChannel) {
       else if (msg.action === "close") { miniWindow = null; toast("迷你播放器已关闭"); }
       else if (msg.action === "focus") window.focus();
     } else if (msg.type === "bye") {
-      miniWindow = null;
+      // 同歌词窗：刷新也会广播 bye，清引用会让刷新后的迷你窗变孤儿。
+      // 真关闭时 miniWindow.closed 会变 true，控制命令自然被下面那层守卫挡住。
       if (miniTimer) { clearTimeout(miniTimer); miniTimer = 0; }
     }
   };
@@ -8602,6 +8624,8 @@ function applyLyricFont() {
   saveJSON(LYRIC_COLOR_KEY, lyricColor);
   saveJSON(LYRIC_STROKE_KEY, lyricStroke);
   // 字号输入框（面板与设置页各一个）都要回填当前值
+  const clearBtn = $("clearLyricStroke");
+  if (clearBtn) clearBtn.disabled = lyricStroke === "transparent";
   ["lyricSizeInput", "setLyricSizeInput"].forEach((id) => {
     const el = $(id);
     if (el && String(el.value) !== String(lyricFontSize)) el.value = String(lyricFontSize);
@@ -8668,7 +8692,11 @@ function setDesktopLyricLocked(v) {
 }
 /** 设置歌词颜色 / 描边色 */
 function setLyricColor(kind, value) {
-  const v = normHexColor(value, null);
+  const raw = String(value == null ? "" : value).trim().toLowerCase();
+  // 描边允许 transparent（默认值 = 不加描边）。只收 hex 的话，
+  // 用户一旦选过颜色就再也回不到「无描边」——界面上没有别的入口能写这个值。
+  // 正文颜色不允许 transparent：字直接看不见，属于把可读性改坏。
+  const v = kind === "stroke" && raw === "transparent" ? "transparent" : normHexColor(raw, null);
   if (!v) return toast("颜色格式不正确", "error");
   if (kind === "stroke") lyricStroke = v;
   else lyricColor = v;

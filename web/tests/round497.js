@@ -1,7 +1,7 @@
 /* round497: 随机播放历史在队列结构变化后的索引归属验证 */
 'use strict';
 const { openPage, closeTarget, collectErrors, Checks } = require('./cdp-lib');
-const URL = process.env.MF_URL || 'http://127.0.0.1:8099/';
+const URL = process.env.MF_URL || 'http://127.0.0.1:8080/';
 
 (async () => {
   const { cdp, target } = await openPage(URL);

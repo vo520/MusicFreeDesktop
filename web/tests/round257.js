@@ -4,6 +4,7 @@ const { Checks } = require('./cdp-lib');
 const fs = require('fs');
 const path = require('path');
 const vm = require('vm');
+const { selectionHelperSrc } = require('./cdp-lib');
 
 (async () => {
   const ck = new Checks('第257轮 移除后多选迁移');
@@ -11,6 +12,7 @@ const vm = require('vm');
   const s = app.indexOf('function removeFromQueue(index)');
   const e = app.indexOf('/** 自动下一首的目标索引', s);
   const fnSrc = app.slice(s, e);
+  const HELPERS = selectionHelperSrc(app);
 
   const A = { id: 'a' }, B = { id: 'b' }, C = { id: 'c' }, D = { id: 'd' };
   const ctx = {
@@ -18,7 +20,7 @@ const vm = require('vm');
     currentIndex: 3, queueSelection: new Set([1, 2, 3]), lastQueueSelected: 3,
     renderQueue: () => {},
   };
-  vm.runInNewContext(fnSrc + '\nthis.removeFromQueue = removeFromQueue;this.__sel = () => queueSelection;this.__anchor = () => lastQueueSelected;', ctx);
+  vm.runInNewContext(HELPERS + fnSrc + '\nthis.removeFromQueue = removeFromQueue;this.__sel = () => queueSelection;this.__anchor = () => lastQueueSelected;', ctx);
 
   // 移除第 0 项：后面的索引全部前移
   ctx.removeFromQueue(0);
@@ -37,7 +39,7 @@ const vm = require('vm');
     currentIndex: -1, queueSelection: new Set([0, 1, 2]), lastQueueSelected: 1,
     renderQueue: () => {},
   };
-  vm.runInNewContext(fnSrc + '\nthis.removeFromQueue = removeFromQueue;this.__sel = () => queueSelection;this.__anchor = () => lastQueueSelected;', ctx2);
+  vm.runInNewContext(HELPERS + fnSrc + '\nthis.removeFromQueue = removeFromQueue;this.__sel = () => queueSelection;this.__anchor = () => lastQueueSelected;', ctx2);
   ctx2.removeFromQueue(1);
   const sel2 = [...ctx2.__sel()].sort((a, b) => a - b);
   ck.ok(JSON.stringify(sel2) === JSON.stringify([0, 1]), '被移除项从选区去掉，其余前移', JSON.stringify(sel2));

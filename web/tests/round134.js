@@ -24,6 +24,10 @@ const APP = fs.readFileSync(path.join(__dirname, '..', 'public', 'app.js'), 'utf
       window.__nextClicked = false; window.__prevClicked = false;
       document.querySelector('#nextBtn').onclick = () => { window.__nextClicked = true; };
       document.querySelector('#prevBtn').onclick = () => { window.__prevClicked = true; };
+      // 无歌时播放条按钮是 disabled 的，对 disabled 按钮 click() 不会派发事件，
+      // 全局快捷键「按下去没反应」其实是按钮没启用，不是快捷键丢了。
+      document.querySelector('#nextBtn').disabled = false;
+      document.querySelector('#prevBtn').disabled = false;
       searchType = 'music';
       document.querySelectorAll('.search-tab').forEach(b => {
         const on = b.dataset.type === 'music';

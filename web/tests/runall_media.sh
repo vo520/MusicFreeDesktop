@@ -12,6 +12,8 @@ for a in "$@"; do
 done
 mkdir -p "$OUT"
 PASS=0; FAIL=0; SKIP=0; FAILED=""
+# 所有脚本默认打 8080（运行副本）；A/B 对比时在命令行显式覆盖 MF_URL。
+export MF_URL="${MF_URL:-http://127.0.0.1:8080/}"
 # 排除 *-diag*.js：那是排查具体问题时的一次性诊断脚本，不是回归用例。
 # 它们会打真实接口、开页面，留着只会污染回归结果。
 for f in $(ls tests/round*.js | grep -v -- '-diag' | sort -t d -k2 -n); do

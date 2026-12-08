@@ -3,7 +3,7 @@
 const fs = require('fs');
 const path = require('path');
 const { openPage, closeTarget, collectErrors, Checks } = require('./cdp-lib');
-const URL = process.env.MF_URL || 'http://127.0.0.1:8099/';
+const URL = process.env.MF_URL || 'http://127.0.0.1:8080/';
 const APP = path.join(__dirname, '..', 'public', 'app.js');
 
 (async () => {

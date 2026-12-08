@@ -4,6 +4,7 @@ const { Checks } = require('./cdp-lib');
 const fs = require('fs');
 const path = require('path');
 const vm = require('vm');
+const { selectionHelperSrc } = require('./cdp-lib');
 
 (async () => {
   const ck = new Checks('第238轮 单列表排序一致');
@@ -11,6 +12,7 @@ const vm = require('vm');
   const s = app.indexOf('function renumberAfterSort(');
   const e = app.indexOf('function sortSongRows(', s);
   const fnSrc = app.slice(s, e);
+  const HELPERS = selectionHelperSrc(app);
 
   const mkRow = (song, i) => ({
     _song: song, dataset: { i: String(i) },
@@ -25,7 +27,7 @@ const vm = require('vm');
     window: { __songs: [A, B, C] },
     currentSong: null, favKey: (x) => x.id, playlist: [], $: () => null,
   };
-  vm.runInNewContext(fnSrc + '\nthis.renumberAfterSort = renumberAfterSort;', ctx);
+  vm.runInNewContext(HELPERS + fnSrc + '\nthis.renumberAfterSort = renumberAfterSort;', ctx);
 
   // 排序后 DOM 顺序变成 C,A,B
   rows.splice(0, 3, rows[2], rows[0], rows[1]);

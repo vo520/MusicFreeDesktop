@@ -9,7 +9,7 @@ const path = require('path');
   const app = fs.readFileSync(path.join(__dirname, '..', 'public', 'app.js'), 'utf8');
   const s = app.indexOf('async function doSearch(');
   const seg = app.slice(s, s + 3000);
-  ck.ok(/const liveSources = \[\.\.\.enabledSources\]\.filter/.test(seg), '算出生效的音源列表');
+  ck.ok(/const liveSources = \(only \|\| \[\.\.\.enabledSources\]\)\.filter/.test(seg), '算出生效的音源列表');
   ck.ok(/p\.name === n && p\.methods\.includes\("search"\)/.test(seg), '只保留存在且支持搜索的源');
   ck.ok(/if \(!liveSources\.length\)/.test(seg), '0 有效源时拦截');
   ck.ok(/liveSources\.map\(encodeURIComponent\)\.join\(","\)/.test(seg), '只发有效源名给服务端');

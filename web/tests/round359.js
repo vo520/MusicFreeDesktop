@@ -12,7 +12,7 @@ const BASE = process.env.MF_URL || 'http://127.0.0.1:8080';
 
   // 第35批：陈旧音源清理
   ck.ok(/const aliveNames = new Set\(searchable\.map/.test(app), 'init 清理陈旧条目');
-  ck.ok(/const liveSources = \[\.\.\.enabledSources\]\.filter/.test(app), '搜索只用有效源');
+  ck.ok(/const liveSources = \(only \|\| \[\.\.\.enabledSources\]\)\.filter/.test(app), '搜索只用有效源');
   ck.ok(/const aliveEnabled = searchable\.filter/.test(app), '全选判定用交集');
   // 第34批
   ck.ok(/activeElement \? document\.activeElement\.tagName : ""/.test(app), '快捷键 null 防御');

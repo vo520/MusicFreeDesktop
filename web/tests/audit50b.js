@@ -7,7 +7,7 @@ const {
   Checks, resetState, waitFor, sleep,
 } = require('./cdp-lib');
 
-const BASE = process.env.MF_URL || 'http://127.0.0.1:8099/';
+const BASE = process.env.MF_URL || 'http://127.0.0.1:8080/';
 const ORIGIN = BASE.replace(/\/$/, '');
 const ROOT = path.join(__dirname, '..');
 const app = fs.readFileSync(path.join(ROOT, 'public', 'app.js'), 'utf8');

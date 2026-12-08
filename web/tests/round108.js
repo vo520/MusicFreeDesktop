@@ -29,7 +29,11 @@ const SERVER = fs.readFileSync(path.join(__dirname, '..', 'server.js'), 'utf8');
     // 1. 服务端接口可达（无评论能力的音源应给出明确提示而非 500）
     const apiRes = await fetch(`${URL}api/comment?platform=test&id=1&page=1`);
     const apiJson = await apiRes.json();
-    ck.ok(apiRes.ok && Array.isArray(apiJson.data), '评论接口返回数组结构', JSON.stringify(apiJson).slice(0, 80));
+    // 不存在的音源按语义返回 404（资源不存在），不是 200 空数组 ——
+    // 关键是「不支持评论」不能谎报 500（那是临时故障，前端会一直重试）。
+    ck.ok(apiRes.status !== 500, '不存在的音源不是 500', String(apiRes.status));
+    ck.ok((apiRes.ok && Array.isArray(apiJson.data)) || (apiRes.status === 404 && !!apiJson.error),
+      '评论接口返回数组结构或明确的 404', JSON.stringify(apiJson).slice(0, 80));
 
     // 2. 打开面板
     await cdp.evaluate(`(() => {

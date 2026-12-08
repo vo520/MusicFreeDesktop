@@ -14,7 +14,10 @@ const path = require('path');
   ck.ok(/currentRemoved/.test(seg), '判断当前歌是否被删');
   ck.ok(/removedBefore/.test(seg), '统计当前歌之前被删的数量');
   ck.ok(/currentIndex -= removedBefore/.test(seg), '当前歌索引修正');
-  ck.ok(/clearQueueSelection\(\)/.test(seg), '删除后清空选区');
+  // 删完不是无脑清空：按「删了哪些」迁移选区（remapSelectionStates 里 -1 即删除），
+  // 保留没被删的选中行、并同步锚点与历史，比全清更贴近用户预期。
+  ck.ok(/remapSelectionStates\(/.test(seg), '删除后按索引迁移选区');
+  ck.ok(/removedSet\.has\(i\) \? -1/.test(seg), '被删的索引被丢弃');
   ck.ok(/renderQueue\(\)/.test(seg), '删除后重渲染');
   process.exit(ck.report() ? 0 : 1);
 })().catch((e) => { console.error(e); process.exit(1); });

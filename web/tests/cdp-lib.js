@@ -329,4 +329,29 @@ async function textHas(cdp, selector, needle) {
   return (await text(cdp, selector)).includes(needle);
 }
 
-module.exports = { CDP, BASE, sleep, listTargets, newTarget, closeTarget, attach, openPage, waitFor, navigateReady, reloadReady, collectErrors, Checks, resetState, text, textHas };
+
+/**
+ * 取「按索引存储的派生状态」迁移函数源码，给用 vm 跑函数片段的老测试用。
+ *
+ * 这些测试把 app.js 里某个函数切出来单独跑，早期版本里迁移逻辑是内联在
+ * 各函数里的，切出来就能跑；后来统一抽成 remapSelectionStates / remapQueueIndexes，
+ * 单独切一个函数就会 ReferenceError。这里把三个 helper 一起拼进沙箱，
+ * 让老测试继续验证「重排/删除后索引怎么走」，而不是验证「函数能不能找到」。
+ */
+function selectionHelperSrc(app) {
+  const s = app.indexOf('function remapShuffleHistory(');
+  const e = app.indexOf('let playbackRate = Number(', s);
+  if (s < 0 || e < 0) throw new Error('app.js 里找不到迁移函数源码区间');
+  // 沙箱里这些状态原本由测试自己塞进 ctx；缺失时补个默认值，
+  // 但**不能直接 var x = ...**（会盖掉测试传进来的值）。
+  const prelude = `var __g = this;
+if (__g.shuffleHistory === undefined) __g.shuffleHistory = [];
+if (__g.queueSelection === undefined) __g.queueSelection = new Set();
+if (__g.lastQueueSelected === undefined) __g.lastQueueSelected = -1;
+if (__g.selectedRows === undefined) __g.selectedRows = new Set();
+if (__g.lastSelectedRow === undefined) __g.lastSelectedRow = -1;
+`;
+  return prelude + app.slice(s, e);
+}
+
+module.exports = { CDP, BASE, sleep, listTargets, newTarget, closeTarget, attach, openPage, waitFor, navigateReady, reloadReady, collectErrors, Checks, resetState, text, textHas, selectionHelperSrc };

@@ -2,7 +2,7 @@
    否则后写的一方会把另一方刚建立的映射整份抹掉；同时页面要跟随 storage 事件更新。 */
 'use strict';
 const { openPage, closeTarget, collectErrors, Checks, resetState, waitFor, sleep } = require('./cdp-lib');
-const URL = process.env.MF_URL || 'http://127.0.0.1:8099/';
+const URL = process.env.MF_URL || 'http://127.0.0.1:8080/';
 
 (async () => {
   const tab1 = await openPage(URL);

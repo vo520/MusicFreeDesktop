@@ -10,7 +10,9 @@ const CSS = fs.readFileSync(path.join(__dirname, '..', 'public', 'style.css'), '
 (async () => {
   const ck = new Checks('第111轮 搜索历史单条删除');
   ck.ok(/class="history-del"/.test(APP), '历史项有删除按钮');
-  ck.ok(/searchHistory = searchHistory\.filter/.test(APP), '单条删除只移除该条');
+  // 现在写前重读存储再过滤（多标签页场景下内存副本可能是旧的），
+  // 断言「只按这个 key 过滤」而不是盯内存变量的赋值形式。
+  ck.ok(/loadArrJSON\("mf_history"\)\.filter\(\(x\) => x !== k\)/.test(APP), '单条删除只移除该条');
   ck.ok(/\.history-del/.test(CSS), '删除按钮有样式');
 
   const { cdp, target } = await openPage(URL);

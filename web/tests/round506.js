@@ -1,7 +1,7 @@
 /* round506: 播放遮罩失败后变「关闭」按钮，下一次再显示必须恢复「允许播放」能力 */
 'use strict';
 const { openPage, closeTarget, collectErrors, Checks } = require('./cdp-lib');
-const URL = process.env.MF_URL || 'http://127.0.0.1:8099/';
+const URL = process.env.MF_URL || 'http://127.0.0.1:8080/';
 
 (async () => {
   const { cdp, target } = await openPage(URL);

@@ -3,7 +3,7 @@
 const {
   openPage, closeTarget, collectErrors, Checks, resetState, sleep,
 } = require('./cdp-lib');
-const BASE = process.env.MF_URL || 'http://127.0.0.1:8099/';
+const BASE = process.env.MF_URL || 'http://127.0.0.1:8080/';
 
 (async () => {
   const { cdp, target } = await openPage(BASE);

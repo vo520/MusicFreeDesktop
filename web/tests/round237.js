@@ -4,6 +4,7 @@ const { Checks } = require('./cdp-lib');
 const fs = require('fs');
 const path = require('path');
 const vm = require('vm');
+const { selectionHelperSrc } = require('./cdp-lib');
 
 // 用最小 DOM 替身跑 renumberAfterSort，验证多分组场景
 function makeDom() {
@@ -26,6 +27,7 @@ function makeDom() {
   const s = app.indexOf('function renumberAfterSort(');
   const e = app.indexOf('function sortSongRows(', s);
   const fnSrc = app.slice(s, e);
+  const HELPERS = selectionHelperSrc(app);
 
   const A = { title: 'a', id: 'a' }, B = { title: 'b', id: 'b' }, C = { title: 'c', id: 'c' };
   // 两个分组：list1 = [A,B], list2 = [C]
@@ -44,7 +46,7 @@ function makeDom() {
     currentSong: null, favKey: (x) => x.id,
     playlist: [], $: () => null,
   };
-  vm.runInNewContext(fnSrc + '\nthis.renumberAfterSort = renumberAfterSort;', ctx);
+  vm.runInNewContext(HELPERS + fnSrc + '\nthis.renumberAfterSort = renumberAfterSort;', ctx);
 
   // 模拟：第二个分组被排序（C 移到最前）—— 第一个分组 DOM 顺序不变
   list2._rows = [rowC];

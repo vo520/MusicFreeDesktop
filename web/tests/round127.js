@@ -9,7 +9,9 @@ const APP = fs.readFileSync(path.join(__dirname, '..', 'public', 'app.js'), 'utf
 (async () => {
   const ck = new Checks('第131轮 队列索引一致性');
   const re = APP.slice(APP.indexOf('function reorderQueue('), APP.indexOf('function reorderQueue(') + 1400);
-  ck.ok(/queueSelection/.test(re), '重排时迁移多选索引');
+  // 重排统一走 remapSelectionStates（同时迁移队列选区、行选区、锚点与随机历史）：
+  // 断言「调了统一入口」比盯某个局部变量名稳。
+  ck.ok(/remapSelectionStates\(/.test(re), '重排时迁移多选索引');
   const batch = APP.slice(APP.indexOf('$("queueBatchRemove").onclick'), APP.indexOf('$("queueBatchRemove").onclick') + 1200);
   ck.ok(/currentRemoved|queueSelection\.has\(currentIndex\)/.test(batch), '批量删除识别当前播歌是否被删');
 

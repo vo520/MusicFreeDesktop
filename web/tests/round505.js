@@ -1,7 +1,7 @@
 /* round505: 关联歌词写入失败时必须保留旧映射，不能只 delete 后留下内存/存储分叉 */
 'use strict';
 const { openPage, closeTarget, collectErrors, Checks } = require('./cdp-lib');
-const URL = process.env.MF_URL || 'http://127.0.0.1:8099/';
+const URL = process.env.MF_URL || 'http://127.0.0.1:8080/';
 
 (async () => {
   const { cdp, target } = await openPage(URL);

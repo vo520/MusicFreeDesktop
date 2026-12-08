@@ -1,7 +1,7 @@
 /* round500: 默认「替换队列」点击模式的状态清理 + 右键菜单焦点环验证 */
 'use strict';
 const { openPage, closeTarget, collectErrors, Checks } = require('./cdp-lib');
-const URL = process.env.MF_URL || 'http://127.0.0.1:8099/';
+const URL = process.env.MF_URL || 'http://127.0.0.1:8080/';
 
 (async () => {
   const { cdp, target } = await openPage(URL);

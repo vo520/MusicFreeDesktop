@@ -1,7 +1,7 @@
 /* round499: 删除正在播放的本地歌曲后索引派生状态迁移验证 */
 'use strict';
 const { openPage, closeTarget, collectErrors, Checks } = require('./cdp-lib');
-const URL = process.env.MF_URL || 'http://127.0.0.1:8099/';
+const URL = process.env.MF_URL || 'http://127.0.0.1:8080/';
 
 (async () => {
   const { cdp, target } = await openPage(URL);

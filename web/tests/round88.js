@@ -66,13 +66,20 @@ const CSS = fs.readFileSync(path.join(__dirname, '..', 'public', 'style.css'), '
     // 7. 失败态点击 = 重试当前歌（打桩 api，避免真实 404 噪音）
     await cdp.evaluate(`(() => {
       currentIndex = 0;
-      playlist = [{title:'测试',artist:'甲',platform:'test',id:'1'}];
+      // 有歌可播时播放键才是可点的（resetPlayerUI 在无歌时会 disable，
+      // 对 disabled 按钮 click() 是空操作，测出来会一直停在失败态）。
+      currentSong = {title:'测试',artist:'甲',platform:'test',id:'1'};
+      playlist = [currentSong];
+      document.querySelector('#playBtn').disabled = false;
       window.__urlCalls = 0;
       window.api = async function(url) {
         if (String(url).includes('/api/url')) { window.__urlCalls++; await new Promise(r=>setTimeout(r,600)); return { error: '仍未取到' }; }
         return {};
       };
-      audio.setAttribute('src', 'https://example.test/a.mp3');
+      // 用合法的极小 WAV data URI 当占位：
+      // 之前写 https://example.test/a.mp3，域名解析必然失败 → audio 先抛 error，
+      // 状态机被拉回 error 态，测的就不是「点击重试」而是「音频加载失败」了。
+      audio.setAttribute('src', 'data:audio/wav;base64,UklGRiQAAABXQVZFZm10IBAAAAABAAEARKwAAIhYAQACABAAZGF0YQAAAAA=');
       document.querySelector('#playBtn').click();
     })()`);
     await sleep(200);
