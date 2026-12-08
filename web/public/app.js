@@ -3351,6 +3351,9 @@ function reloadSheetsFromStorage() {
 const STANDARD_SONG_FIELDS = new Set([
   "platform", "id", "title", "artist", "album", "artwork", "duration",
   "_local", "_size",
+  // "at" 是最近播放记录的时间戳，不是歌曲属性：跟着歌对象到处传会让
+  // renderRecent 还原出来的歌也带上时间戳，白占字段。
+  "at",
 ]);
 /**
  * 提取歌曲的插件私有字段。
