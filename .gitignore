@@ -93,7 +93,9 @@ out/
 
 tmp
 
-plugins
+# Electron-Forge 的插件目录（构建产物）。
+# 只忽略根目录这一层 —— web/plugins/ 是我们自己维护的音源插件副本，需要入库。
+/plugins
 
 .VSCodeCounter
 
