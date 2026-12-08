@@ -298,11 +298,12 @@ async function resetState(cdp) {
     try { history.replaceState(null, "", location.pathname + location.search); } catch (e) {}
   })()`).catch(() => {});
   await sleep(200);
-  // 第二次 reload：以干净状态重新初始化
-  await cdp.evaluate(`(() => { try { window.__resetMark = 1; } catch (e) {} })()`).catch(() => {});
-  await cdp.evaluate(`location.reload()`).catch(() => {});
-  await waitFor(cdp, `window.__resetMark === undefined && window.__initDone === true`, 15000).catch(() => {});
-  await sleep(150);
+  // **不再做第二次 reload**：
+  // 第一次 reload 后 init() 读到的 nav 已经是空的 → 它不会恢复任何子页面，
+  // 只会写一个 {view:"search"}（无 sub）—— 上面那次删除正好把它清掉。
+  // 页面内存里「已恢复过某个子页面」的状态已经不存在（因为 nav 是空的，没有 sub 可恢复）。
+  // 省掉第二次 reload 每个脚本能省 2~3 秒（147 个脚本 → 全量回归快 8 分钟）。
+  //
   // 再清一次 hash：reload 前清的那次可能被页面里 pending 的
   // 异步任务（switchView 之类）用 pushState 覆盖掉。
   // hash 残留的代价很实在：init() 里 hash 深链优先 → 上一轮停在 #settings
