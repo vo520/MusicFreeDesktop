@@ -101,6 +101,20 @@ function remapShuffleHistory(mapIndex) {
  * shuffleHistory / queueSelection / lastQueueSelected / selectedRows / lastSelectedRow
  * 都是同一份列表的索引视图，必须一起变。
  */
+/**
+ * 按「旧下标 → 新下标」迁移所有按索引存储的派生状态。
+ * 队列重排/单删/批删是按位置搬动同一份数组（playlist 与 window.__songs 是同一个引用），
+ * 列表行多选也指向这份数组 —— 只迁队列侧会让 selectedRows 指向别的歌，
+ * 批量加入歌单/下载/删除就会作用在用户没选过的行上。统一走这里，不再逐点补漏。
+ * mapIndex 返回 -1 表示该位置已被移除。
+ */
+function remapSelectionStates(mapIndex) {
+  remapShuffleHistory(mapIndex);
+  queueSelection = new Set([...queueSelection].map(mapIndex).filter((i) => i >= 0));
+  if (lastQueueSelected >= 0) lastQueueSelected = mapIndex(lastQueueSelected);
+  selectedRows = new Set([...selectedRows].map(mapIndex).filter((i) => i >= 0));
+  if (lastSelectedRow >= 0) lastSelectedRow = mapIndex(lastSelectedRow);
+}
 function remapQueueIndexes(oldList, newList) {
   const positions = new Map();
   newList.forEach((s, i) => { const k = favKey(s); if (!positions.has(k)) positions.set(k, i); });
@@ -110,11 +124,7 @@ function remapQueueIndexes(oldList, newList) {
     const k = favKey(old);
     return positions.has(k) ? positions.get(k) : -1;
   };
-  remapShuffleHistory(mapOld);
-  queueSelection = new Set([...queueSelection].map(mapOld).filter((i) => i >= 0));
-  if (lastQueueSelected >= 0) lastQueueSelected = mapOld(lastQueueSelected);
-  selectedRows = new Set([...selectedRows].map(mapOld).filter((i) => i >= 0));
-  if (lastSelectedRow >= 0) lastSelectedRow = mapOld(lastSelectedRow);
+  remapSelectionStates(mapOld);
 }
 let playbackRate = Number(loadJSON("mf_playback_rate", 1));
 if (!(playbackRate >= 0.25 && playbackRate <= 2)) playbackRate = 1;
@@ -382,9 +392,7 @@ function reorderQueue(from, to) {
     if (from > i && i >= insert) return i + 1;
     return i;
   };
-  queueSelection = new Set([...queueSelection].map(mapIndex));
-  if (lastQueueSelected >= 0) lastQueueSelected = mapIndex(lastQueueSelected);
-  remapShuffleHistory(mapIndex);
+  remapSelectionStates(mapIndex);
   window.__songs = playlist;
   renderQueue();
   return true;
@@ -562,17 +570,9 @@ function removeFromQueue(index) {
   if (index < currentIndex) currentIndex--;
   else if (index === currentIndex) currentIndex = -1; // 正在播的那首被移除：不打断播放，但不再高亮
   // 多选是按索引存的，移除后后面所有项都前移一位，不迁移就会「选中的是别的歌」，
-  // 批量删除/加入歌单会作用到错误对象（对照 reorderQueue：它做了同样的迁移）。
-  // 被移除的那项本身要从选区里去掉。
-  const nextSel = new Set();
-  for (const i of queueSelection) {
-    if (i === index) continue;
-    nextSel.add(i > index ? i - 1 : i);
-  }
-  queueSelection = nextSel;
-  if (lastQueueSelected === index) lastQueueSelected = -1;
-  else if (lastQueueSelected > index) lastQueueSelected--;
-  remapShuffleHistory((i) => (i === index ? -1 : i > index ? i - 1 : i));
+  // 批量删除/加入歌单会作用到错误对象。队列侧与列表侧（window.__songs 就是 playlist）
+  // 必须一起迁，统一走 remapSelectionStates；被移除的那项本身要从选区里去掉。
+  remapSelectionStates((i) => (i === index ? -1 : i > index ? i - 1 : i));
   renderQueue();
 }
 /** 自动下一首的目标索引；单曲循环由 onended 单独处理（-1 = 重播当前） */
@@ -7131,9 +7131,9 @@ $("queueBatchRemove").onclick = () => {
   if (currentRemoved || !playlist.length) currentIndex = -1;
   else currentIndex -= removedBefore;
   // 历史按旧队列索引记录：删掉的条目要丢弃，后面的条目整体前移。
+  // 列表行多选同样指向这份数组，一起迁移（clearQueueSelection 只清队列侧）。
   const removedSet = new Set(idx);
-  remapShuffleHistory((i) => (removedSet.has(i) ? -1 : i - idx.filter((r) => r < i).length));
-  clearQueueSelection();
+  remapSelectionStates((i) => (removedSet.has(i) ? -1 : i - idx.filter((r) => r < i).length));
   renderQueue();
   toast(`已移出 ${idx.length} 首`);
 };
@@ -7150,6 +7150,8 @@ $("queueClear").onclick = () => {
   currentSong = null;
   shuffleHistory = [];
   clearQueueSelection();
+  // 列表行多选也指向这份队列，队列清空后旧锚点不能再留着
+  clearRowSelection();
   resetPlayerUI();
   renderQueue();
   toast("播放队列已清空");
@@ -7439,7 +7441,11 @@ $("detailLinkLyric").onclick = () => { const s = detailSong; closeSongDetail(); 
 $("lyricLinkClose").onclick = closeLyricLink;
 $("lyricLinkBackdrop").onclick = (e) => { if (e.target === $("lyricLinkBackdrop")) closeLyricLink(); };
 $("lyricLinkSearch").onclick = searchLyricSource;
-$("lyricLinkInput").addEventListener("keydown", (e) => { if (e.key === "Enter") searchLyricSource(); });
+$("lyricLinkInput").addEventListener("keydown", (e) => {
+  // 与搜索框同守卫：输入法选候选词时的 Enter 只是确认输入，不能提前发起来源搜索
+  if (e.isComposing || e.keyCode === 229) return;
+  if (e.key === "Enter") searchLyricSource();
+});
 $("lyricLinkList").onclick = (e) => {
   const btn = e.target.closest(".picker-item");
   if (!btn || !lyricLinkSong) return;
@@ -7502,7 +7508,11 @@ $("sheetCreateBtn").onclick = promptNewSheet;
 $("pickerClose").onclick = closePicker;
 $("sheetPicker").onclick = (e) => { if (e.target === $("sheetPicker")) closePicker(); };
 $("pickerCreate").onclick = createAndAdd;
-$("pickerNewName").onkeydown = (e) => { if (e.key === "Enter") { e.preventDefault(); createAndAdd(); } };
+$("pickerNewName").onkeydown = (e) => {
+  // 输入法组合态的 Enter 是选字，不是"确定创建"；否则会建出拼音半成品歌单
+  if (e.isComposing || e.keyCode === 229) return;
+  if (e.key === "Enter") { e.preventDefault(); createAndAdd(); }
+};
 $("pickerList").onclick = (e) => {
   const item = e.target.closest("[data-sheet]");
   if (!item) return;
@@ -7640,7 +7650,27 @@ audio.onerror = () => {
     if (currentIndex !== i || retryToken !== playToken || r.error || !r.url) return;
     const deferred = setAudioSource(r.url, (r.headers && r.headers.Referer) || "https://music.163.com/");
     if (!deferred) safePlay();
-  }).catch(() => { if (retryToken === playToken) toast("重新解析失败，请点「换源」", "error"); });
+  }).catch(() => {
+    if (retryToken !== playToken || currentIndex !== i) return;
+    const plat = playlist[currentIndex]?.platform || "当前音源";
+    // 重解析失败时 src 没变，不会再产生新的 audio.error 事件；若这里只弹 toast 就收手，
+    // playErrorMode 的 pause/skip/auto 三种策略永远不会执行（用户只能手动点换源）。
+    // 按 audio.onerror 多次失败分支同样的语义继续分发。
+    if (playErrorMode === "pause") {
+      audio.pause();
+      showPlayError(`${plat} 无法播放，已暂停`);
+      toast("播放失败，已暂停", "error");
+      return;
+    }
+    if (playErrorMode === "skip") {
+      toast("播放失败，正在跳到下一首", "error");
+      manualNext();
+      return;
+    }
+    showPlayError(`${plat} 无法播放，正在为你寻找其他音源...`);
+    toast("重新解析失败，正在为你寻找其他音源...", "error");
+    findAlternatives(song, retryToken, true);
+  });
 };
 // 进度条：支持点击跳转 + 按住拖动预览，松开才真正 seek（避免拖动时反复 seek 卡顿）
 let seeking = false;
