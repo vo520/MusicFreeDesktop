@@ -15,10 +15,10 @@ const path = require('path');
   ck.ok(!/await plugin\.instance\.getMediaSource\(/.test(src), '插件 getMediaSource 都被包');
   // 网络型工具函数的调用点
   // 匹配「未包裹的裸调用」：resolveMediaUrl( / probeAudioSize( 前面不是 withTimeout(
-  const bare = [...src.matchAll(/(?<!withTimeout\()\b(resolveMediaUrl|probeAudioSize)\(/g)]
+  const bare = [...src.matchAll(/(?<!withTimeout\()\b(resolveMediaUrl|probeAudioInfo|probeAudioSize)\(/g)]
     .filter((m) => !/function /.test(src.slice(Math.max(0, m.index - 20), m.index)));
   ck.ok(bare.length === 0, '没有裸调用的网络工具函数', bare.map((m) => m[1] + '@' + m.index).join(','));
-  const toolWrapped = (src.match(/withTimeout\((resolveMediaUrl|probeAudioSize)\(/g) || []).length;
+  const toolWrapped = (src.match(/withTimeout\((resolveMediaUrl|probeAudioInfo|probeAudioSize)\(/g) || []).length;
   ck.ok(toolWrapped >= 4, '网络工具调用点都被 withTimeout 包裹', String(toolWrapped));
   process.exit(ck.report() ? 0 : 1);
 })().catch((e) => { console.error(e); process.exit(1); });

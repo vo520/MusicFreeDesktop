@@ -14,7 +14,12 @@ const path = require('path');
   for (const f of ['platform:', 'id:', 'title:', 'artist:', 'album:', 'artwork:', 'duration:']) {
     ck.ok(push.includes(f), '收藏记录含 ' + f);
   }
-  ck.ok(/_songId/.test(push), '收藏记录保留 _songId');
+  // 私有字段（_songId/bvid/cid…）改由 songExtras 统一透传，不再逐个硬编码：
+  // 硬编码白名单会漏新插件字段，这里断言「走了统一提取」且 _songId 不在标准字段排除表里。
+  ck.ok(/songExtras\(song\)/.test(push), '收藏记录走 songExtras 保留私有字段');
+  const stdAt = app.indexOf('const STANDARD_SONG_FIELDS');
+  const std = app.slice(stdAt, app.indexOf(']);', stdAt));  // 只取集合字面量，后面的注释会提到 _songId
+  ck.ok(!/_songId/.test(std), 'songExtras 不排除 _songId');
   // 与 recentPlays 的字段集一致
   const rp = app.slice(app.indexOf('recentPlays.unshift('), app.indexOf('recentPlays.unshift(') + 400);
   for (const f of ['platform:', 'id:', 'title:', 'artist:', 'album:', 'artwork:', 'duration:']) {

@@ -10,7 +10,7 @@ const path = require('path');
   const s = src.indexOf('app.post("/api/url-alt"');
   const seg = src.slice(s, s + 3000);
   ck.ok(/withTimeout\(resolveMediaUrl\(result\), \d+\)/.test(seg), '换源 resolveMediaUrl 有超时');
-  ck.ok(/withTimeout\(probeAudioSize\(result\.url, result\.headers \|\| \{\}\), \d+\)/.test(seg), '换源 probeAudioSize 有超时');
+  ck.ok(/withTimeout\(probeAudio(?:Info|Size)\(result\.url, result\.headers \|\| \{\}\), \d+\)/.test(seg), '换源 probeAudioSize 有超时');
   // 全站不得有裸调用的网络步骤
   ck.ok(!/await resolveMediaUrl\(result\);/.test(src), '没有裸调用 resolveMediaUrl');
   ck.ok(!/await probeAudioSize\(result\.url/.test(src), '没有裸调用 probeAudioSize');
