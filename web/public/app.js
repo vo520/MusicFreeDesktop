@@ -663,6 +663,9 @@ function showPlayGate(el) {
   // 全屏遮罩出现后 Tab 不能停留在背后的控件上；把焦点放到唯一的操作按钮。
   if (wasHidden) {
     gate._prevFocus = document.activeElement !== document.body ? document.activeElement : null;
+    // 上一次拦截失败会把按钮改成「关闭遮罩」出口；再次弹出时必须恢复成可播放，
+    // 否则用户只能关掉遮罩，永远没法从这里显式放行。
+    resetPlayGateButton();
     if ($("playGateBtn")) $("playGateBtn").focus();
   }
 }
@@ -675,26 +678,32 @@ function hidePlayGate() {
   if (prev && prev.isConnected) prev.focus();
 }
 // 遮罩按钮：这次点击是真实手势，直接对目标播放
-if ($("playGateBtn")) {
-  $("playGateBtn").onclick = async () => {
-    unlockAudio();
-    const target = $("playGate")._target || audio;
-    try {
-      await target.play();
-      hidePlayGate();
-      toast("已开始播放");
-    } catch (e) {
-      // 遮罩是全屏固定层（inset:0），不隐藏会把整个页面锁死，用户点不到任何东西。
-      // 这里给出「关闭」出口：用户可关闭遮罩后自行换源/重试。
-      toast("仍无法播放：" + (e?.message || "未知错误") + "，可关闭遮罩后换源重试", "error");
-      const btn = $("playGateBtn");
-      if (btn) {
-        btn.textContent = "✕ 关闭遮罩";
-        btn.onclick = () => { hidePlayGate(); toast("已关闭遮罩，可点击歌曲重试或使用「换源」"); };
-      }
+async function playGateRetry() {
+  unlockAudio();
+  const target = $("playGate")._target || audio;
+  try {
+    await target.play();
+    hidePlayGate();
+    toast("已开始播放");
+  } catch (e) {
+    // 遮罩是全屏固定层（inset:0），不隐藏会把整个页面锁死，用户点不到任何东西。
+    // 这里给出「关闭」出口：用户可关闭遮罩后自行换源/重试。
+    toast("仍无法播放：" + (e?.message || "未知错误") + "，可关闭遮罩后换源重试", "error");
+    const btn = $("playGateBtn");
+    if (btn) {
+      btn.textContent = "✕ 关闭遮罩";
+      btn.onclick = () => { hidePlayGate(); toast("已关闭遮罩，可点击歌曲重试或使用「换源」"); };
     }
-  };
+  }
 }
+/** 每次遮罩重新出现都把按钮复位成「允许播放」，不继承上一次失败的关闭态 */
+function resetPlayGateButton() {
+  const btn = $("playGateBtn");
+  if (!btn) return;
+  if (btn.textContent !== "▶ 允许播放") btn.textContent = "▶ 允许播放";
+  btn.onclick = playGateRetry;
+}
+resetPlayGateButton();
 
 function loadJSON(key, fallback) {
   // 不能用 `|| fallback`：会把 false / 0 / "" 这些合法值误判为缺失
