@@ -1077,36 +1077,106 @@ async function resolveMediaUrl(result) {
  *
  * 返回 null 表示「探不到」（网络失败 / 非 MP4 / moov 不在头部），不是 0。
  */
-function probeAudioDuration(targetUrl, headers = {}) {
+/**
+ * 一次 Range 请求同时拿到音频的**总字节数**与**真实时长**。
+ *
+ * 为什么合并：
+ * - 原来分两次探测（probeAudioSize 走 HEAD、probeAudioDuration 走 Range GET），
+ *   同一个 URL 发了两个请求。多音源并行时这个往返很明显。
+ * - Range 响应的 Content-Range 尾部就是总大小（`bytes 0-65535/12345678`），
+ *   一次请求就够，不必再单独 HEAD。
+ *
+ * 时长的意义：song.duration 常常不是音频时长。B 站搜索结果给的是**整个视频的时长**
+ * （合集视频 6~7 小时），而实际下发的音轨只有单首/单个分P 的长度（几分钟后）。
+ * 用它做试听判定会得出「6MB ÷ 23462s ≈ 244 B/s ≪ 8KB/s → 试听片段」，
+ * 于是一个完整的 227 秒音频被误标成 30 秒试听，还触发无谓的自动换源。
+ *
+ * 时长来源：MP4 容器的 mvhd box。B 站的 m4s 把 moov 放在**文件头**
+ * （实测偏移 36~40 字节），所以取前 64KB 足够；只支持 MP4/M4A，
+ * 其它格式返回 duration=null，调用方回退到 song.duration。
+ *
+ * @returns {Promise<{size: number|null, duration: number|null}>}
+ *          两个字段都可能为 null（网络失败/非 MP4/上游不支持 Range）
+ */
+function probeAudioInfo(targetUrl, headers = {}) {
   return new Promise((resolve) => {
     let target;
-    try { target = new URL(targetUrl); } catch { return resolve(null); }
+    try { target = new URL(targetUrl); } catch { return resolve({ size: null, duration: null }); }
+    // **m3u8 是 HLS 播放列表，不是媒体文件** —— 对它做 Range/HEAD 探测没有意义：
+    // 拿到的要么是播放列表文本，要么是分片清单，算不出音频大小与时长。
+    // 猫耳FM/咪咕等 HLS 音源直接跳过探测（judgeTrial 对它们靠 URL 路径判定）。
+    if (/\.m3u8(\?|$|#)/i.test(targetUrl)) {
+      return resolve({ size: null, duration: null });
+    }
     if (!/^https?:$/.test(target.protocol) || isPrivateAddress(target.hostname) || !isAllowedProxyHost(target.hostname)) {
-      return resolve(null);
+      return resolve({ size: null, duration: null });
     }
     const reqHeaders = { ...headers, "User-Agent": headers["User-Agent"] || "Mozilla/5.0" };
-    // Range 只取头部：moov 在 B 站文件的前 40 字节内，64KB 足够覆盖
+    // Range 取头部：moov 在 B 站文件的前 40 字节内，64KB 足够覆盖
     reqHeaders.Range = "bytes=0-65535";
-    const mod = target.protocol === "https:" ? https : http;
-    const req = mod.request(target, { method: "GET", headers: reqHeaders, lookup: safeLookup }, (response) => {
-      const status = Number(response.statusCode) || 0;
-      // 只接受 200/206：错误页也带 Content-Length，当成音频会算出荒谬的时长
-      if (status < 200 || status >= 300) { response.resume(); return resolve(null); }
-      const chunks = [];
-      let total = 0;
-      response.on("data", (c) => {
-        total += c.length;
-        // 最多收 128KB，防止上游无视 Range 硬发整个文件把内存吃光
-        if (total <= 128 * 1024) chunks.push(c);
+    // 必须按当前 URL 选协议模块：跨 http/https 重定向时沿用初始 mod 会同步抛
+    // ERR_INVALID_PROTOCOL，且 rejection 未被捕获会让 /api/url 永久挂起。
+    const fetchInfo = (urlObj, redirects) =>
+      new Promise((r) => {
+        const mod = urlObj.protocol === "https:" ? https : http;
+        const req = mod.request(urlObj, { method: "GET", headers: reqHeaders, lookup: safeLookup }, (response) => {
+          // B 站 CDN 会 302 换镜像节点（upos-sz-mirrorXXX.bilivideo.com），
+          // 不跟重定向就会拿到 3xx → 探测直接失败。
+          if (response.statusCode >= 300 && response.statusCode < 400 && response.headers.location && redirects > 0) {
+            response.resume();
+            let next;
+            try { next = new URL(response.headers.location, urlObj); } catch { return r({ size: null, duration: null }); }
+            if (!/^https?:$/.test(next.protocol) || isPrivateAddress(next.hostname) || !isAllowedProxyHost(next.hostname)) {
+              return r({ size: null, duration: null });
+            }
+            return r(fetchInfo(next, redirects - 1));
+          }
+          // 非 2xx 响应（403/404/500 的错误页）也常带 Content-Length，
+          // 拿它当音频大小会把整首歌误判成试听片段（几百字节 / 200 秒 ≪ 8KB/s）。
+          const status = Number(response.statusCode) || 0;
+          if (status < 200 || status >= 300) {
+            response.resume();
+            return r({ size: null, duration: null });
+          }
+          // 总大小：Content-Range 的 `/total` 优先（Range 响应里 content-length 只是这一段的长度）
+          let size = null;
+          const range = response.headers["content-range"];
+          if (range) {
+            const m = String(range).match(/\/(\d+)\s*$/);
+            if (m) size = Number(m[1]);
+          }
+          if (!size) size = Number(response.headers["content-length"]) || null;
+          const chunks = [];
+          let total = 0;
+          response.on("data", (c) => {
+            total += c.length;
+            // 最多收 128KB：防止上游无视 Range 硬发整个文件把内存吃光
+            if (total <= 128 * 1024) chunks.push(c);
+          });
+          response.on("end", () => {
+            let duration = null;
+            try { duration = parseMp4Duration(Buffer.concat(chunks)); } catch { duration = null; }
+            r({ size, duration });
+          });
+          response.on("error", () => r({ size, duration: null }));
+        });
+        req.setTimeout(6000, () => { req.destroy(); r({ size: null, duration: null }); });
+        req.on("error", () => r({ size: null, duration: null }));
+        req.end();
       });
-      response.on("end", () => {
-        try { resolve(parseMp4Duration(Buffer.concat(chunks))); } catch { resolve(null); }
+    // catch 兜底：任何异常都必须 resolve，否则外层 await 永久挂起
+    fetchInfo(target, 3)
+      .catch(() => ({ size: null, duration: null }))
+      .then(async (info) => {
+        // Range 探测没拿到 size 时回退到 HEAD：
+        // 有些音源（mp3 等非 MP4 容器）不支持 Range，或上游忽略 Range 直接返回全量。
+        // 这时 size 仍有用（judgeTrial 要靠它算码率），只是拿不到精确时长。
+        if (info.size === null) {
+          const fallback = await withTimeout(probeAudioSize(targetUrl, headers), 6000).catch(() => null);
+          if (fallback) info.size = fallback;
+        }
+        resolve(info);
       });
-      response.on("error", () => resolve(null));
-    });
-    req.setTimeout(6000, () => { req.destroy(); resolve(null); });
-    req.on("error", () => resolve(null));
-    req.end();
   });
 }
 
@@ -1290,13 +1360,15 @@ app.post("/api/url", async (req, res) => {
     // 浏览器 fetch 一直等 → 播放条永远停在「解析中」，用户连失败提示都看不到。
     result = await withTimeout(resolveMediaUrl(result), 12000);
     if (result.resolveNote) console.warn("[url] 二次解析提示:", result.resolveNote, result.url);
-    const size = await withTimeout(probeAudioSize(result.url, result.headers || {}), 8000);
-    // **真实时长优先**：song.duration 未必是音频时长。
+    // **一次探测同时拿大小与真实时长**（Range 请求，Content-Range 尾部就是总大小）。
+    // 真实时长优先：song.duration 未必是音频时长。
     // B 站搜索结果给的是整个视频的时长（合集视频 6~7 小时），而实际音轨只有
     // 单首/单个分P 的长度（几分钟后）。拿它判试听会算出 244 B/s ≪ 8KB/s →
     // 完整的 227 秒音频被误标成「30 秒试听」，还触发一轮无谓的自动换源。
     // MP4 容器能从 mvhd 拿到精确时长，探不到才回退到 song.duration。
-    const realDuration = await withTimeout(probeAudioDuration(result.url, result.headers || {}), 8000);
+    const probe = await withTimeout(probeAudioInfo(result.url, result.headers || {}), 9000);
+    const size = probe.size;
+    const realDuration = probe.duration;
     const effectiveDuration = realDuration || toSeconds(song?.duration);
     const trial = judgeTrial(result.url, size, effectiveDuration);
     res.json({
@@ -1383,8 +1455,12 @@ app.post("/api/url-alt", async (req, res) => {
         // 同样要加超时：换源候选接口在后台批量探测候选音源，
         // 某一步挂住会让整个 /api/url-alt 无限期挂着，前端换源面板一直转圈。
         result = await withTimeout(resolveMediaUrl(result), 12000);
-        const size = await withTimeout(probeAudioSize(result.url, result.headers || {}), 8000);
-        if (judgeTrial(result.url, size, toSeconds(c.song.duration))) return null;
+        // 换源候选的试听判定同样要用真实时长：
+        // 用 c.song.duration（可能是整个视频的时长）会把完整音源误判成试听片段，
+        // 于是所有候选都被剔除 → 用户点「换源」看到「没有可用的其他音源」。
+        const probe = await withTimeout(probeAudioInfo(result.url, result.headers || {}), 9000);
+        const candidateDuration = probe.duration || toSeconds(c.song.duration);
+        if (judgeTrial(result.url, probe.size, candidateDuration)) return null;
         return {
           platform: c.platform,
           // 必须保留插件私有字段：B站换源靠 bvid/cid/aid 定位视频，

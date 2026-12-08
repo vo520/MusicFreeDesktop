@@ -14,13 +14,18 @@ const PLUGIN_DIR = process.env.MUSICFREE_PLUGIN_DIR ||
   const server = fs.readFileSync(path.join(__dirname, '..', 'server.js'), 'utf8');
 
   // ── 静态：服务端的真实时长探测 ──────────────────────────
-  ck.ok(/function probeAudioDuration\(/.test(server), '服务端有 probeAudioDuration');
+  ck.ok(/function probeAudioInfo\(/.test(server), '服务端有 probeAudioInfo（一次请求同时拿大小与时长）');
+  ck.ok(!/const size = await withTimeout\(probeAudioSize/.test(server), '不再单独发 HEAD 探测（省一半往返）');
+  ck.ok(server.includes('/\\.m3u8(\\?|$|#)/i.test(targetUrl)'), 'm3u8 跳过探测（播放列表算不出时长）');
+  ck.ok(/fetchInfo\(next, redirects - 1\)/.test(server), '探测跟随重定向（B站 CDN 会 302 换镜像节点）');
   ck.ok(/function parseMp4Duration\(/.test(server), '服务端有 parseMp4Duration');
-  ck.ok(/reqHeaders\.Range = "bytes=0-65535"/.test(server), '时长探测只取文件头 64KB');
-  ck.ok(/const realDuration = await withTimeout\(probeAudioDuration/.test(server), '/api/url 调探测真实时长');
+  ck.ok(/reqHeaders\.Range = "bytes=0-65535"/.test(server), '探测只取文件头 64KB');
+  ck.ok(/const probe = await withTimeout\(probeAudioInfo/.test(server), '/api/url 调探测拿大小与时长');
   ck.ok(/const effectiveDuration = realDuration \|\| toSeconds\(song\?\.duration\)/.test(server),
     '真实时长优先，探不到才回退声明时长');
   ck.ok(/judgeTrial\(result\.url, size, effectiveDuration\)/.test(server), '试听判定用有效时长');
+  ck.ok(/const candidateDuration = probe\.duration \|\| toSeconds\(c\.song\.duration\)/.test(server),
+    '换源候选的试听判定也用真实时长');
   ck.ok(/duration: realDuration \|\| undefined/.test(server), '响应里带回真实时长');
 
   // ── 静态：MP4 mvhd 解析的字段偏移 ──────────────────────
@@ -75,6 +80,37 @@ const PLUGIN_DIR = process.env.MUSICFREE_PLUGIN_DIR ||
   ck.ok(/B 站请求过于频繁，请稍后再试/.test(plugin), '插件对风控给可读中文提示');
 
   // ── 实测：服务端的 bvid 兜底（只传 id）─────────────────
+  // ── 实测：parseMp4Duration 的边界（Node 侧直接 eval，Buffer 浏览器里没有）──
+  {
+    const mvdSrc = server.slice(server.indexOf('function parseMp4Duration('), server.indexOf('\n}\n', server.indexOf('function parseMp4Duration(')) + 3);
+    // eslint-disable-next-line no-eval
+    const parseMp4Duration = eval('(' + mvdSrc.replace(/^function parseMp4Duration/, 'function') + ')');
+    // 真实 MP4 的 box 布局：[4 字节长度][4 字节 type 'mvhd'][version+flags 4]
+    //                  [creation 4][modification 4][timescale 4][duration 4]
+    // indexOf('mvhd') 命中的是 type 的起始位置（= box 起点 + 4），
+    // 所以 timescale 在 type 起算的 +16 处。
+    // 解析器要求至少 32 字节（buf.length < 32 直接返回 null），
+    // 所以这里造 64 字节，模拟实际 Range 取到的文件头。
+    const mk = (timescale, duration) => {
+      const b = Buffer.alloc(64);
+      b.writeUInt32BE(28, 0);            // box 长度
+      b.write('mvhd', 4, 'ascii');       // type
+      b.writeUInt8(0, 8);                // version
+      b.writeUInt32BE(timescale, 20);    // type 起算 +16
+      b.writeUInt32BE(duration, 24);     // type 起算 +20
+      return b;
+    };
+    ck.ok(Math.abs(parseMp4Duration(mk(1000, 226836)) - 226.836) < 0.01, 'mvhd 正常解析出时长', String(parseMp4Duration(mk(1000, 226836))));
+    ck.ok(Math.abs(parseMp4Duration(mk(44100, 44100)) - 1) < 0.01, '短音频时长正确（1 秒）', String(parseMp4Duration(mk(44100, 44100))));
+    ck.ok(parseMp4Duration(mk(1000, 0)) === null, '时长为 0 → null');
+    ck.ok(parseMp4Duration(mk(0, 1000)) === null, 'timescale 为 0 → null');
+    ck.ok(parseMp4Duration(Buffer.alloc(4)) === null, '空 buffer → null');
+    ck.ok(parseMp4Duration(Buffer.from('not an mp4 at all')) === null, '无 mvhd 的数据 → null（错误页也能安全处理）');
+    ck.ok(parseMp4Duration(mk(1000, 2592000000)) === null, '超出合理区间 → null');
+    ck.ok(parseMp4Duration(mk(1000, 226836).slice(0, 16)) === null, '字节不全 → null（不猜）');
+    ck.ok(parseMp4Duration(mk(1000, 226836).slice(0, 31)) === null, '不足 32 字节 → null（太短直接拒绝）');
+  }
+
   const { cdp, target } = await openPage(URL);
   const errs = collectErrors(cdp);
   try {
@@ -99,7 +135,7 @@ const PLUGIN_DIR = process.env.MUSICFREE_PLUGIN_DIR ||
       return { len: (j.lyric || '').length };
     })()`);
     ck.ok(lyr.len > 0, '只传 id 时歌词也能取到内容（bvid 兜底生效）', JSON.stringify(lyr));
-    ck.ok(/attempt < 2/.test(plugin), '插件对网关抖动重试一次');
+    ck.ok(/attempt < 3/.test(plugin), '插件对网关抖动重试（3 次）');
 
     // 试听判定：B 站搜索结果的 duration 是整个视频时长（远大于音轨），
     // 不能因此判定成「试听片段」

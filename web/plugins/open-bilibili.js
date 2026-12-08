@@ -566,10 +566,16 @@ async function getMediaSource(media, quality) {
  * 只传 bvid 时网关会在该视频的所有分P 字幕里挑一个（多 P 视频命中率极低，
  * 实测 92P 的合集几乎必然挑错）。先查 api/view 拿到 cid 再取词才准。
  *
- * 关键 2：**要重试**。实测网关的字幕接口失败率约 12%
- * （8 次里 1 次返回 code=-1 "no subtitle url"），且失败是随机的 ——
- * 同一个 cid 重试一次通常就能拿到。一次失败就放弃的话，
+ * 关键 2：**要重试**。实测网关的字幕接口失败率约 10%
+ * （10 次里 1 次返回 code=-1 "no subtitle url"），且失败是**随机的一次** ——
+ * 同一个 cid 前后两次的结果可以不同。所以一次失败就放弃的话，
  * 用户会随机看到「暂无歌词」，而其实是有字幕的。
+ *
+ * 「no subtitle url」**不等于**「这个视频没字幕」：实测同一参数 10 次里 9 次成功、
+ * 1 次 no subtitle url，它是网关抖动而非可靠结论。
+ * 真正可靠的失败信号是「获取视频 cid 失败」（bvid 本身不存在）—— 那个不用重试。
+ * 另有实测：不存在的 cid 会被网关按 bvid 匹配到别的分P 并返回**别人的字幕**，
+ * 所以 cid 必须补齐（见上）。
  *
  * @param {{bvid?: string, id?: string, cid?: string}} media 视频对象
  */
@@ -599,19 +605,20 @@ async function getLyric(media) {
     if (cid) {
       params.cid = cid;
     }
-    // 最多试 2 次：首次失败多为网关抖动，重试通常就好。
+    // 最多试 3 次：单次失败率约 10%，3 次全败的概率约 0.1%。
     // 不用 setTimeout（沙箱只注入 packages 白名单里的模块），直接连打：
     // 网关的失败是随机的，间隔几十毫秒不影响命中率。
-    for (let attempt = 0; attempt < 2; attempt++) {
+    for (let attempt = 0; attempt < 3; attempt++) {
       const response = await httpGet("api/lyric", params);
       const body = response.data;
       if (body && body.code === 0 && body.lrc) {
         return { rawLrc: body.lrc };
       }
-      // code=-1 且明确说「没有字幕」→ 这个视频确实没字幕，重试也没用
-      if (body && body.code === -1 && /no subtitle/i.test(String(body.msg || ""))) {
+      // bvid 本身不存在 → 真失败，重试也没用（网关连 cid 都取不到）
+      if (body && body.code === -1 && /获取视频\s*cid\s*失败/i.test(String(body.msg || ""))) {
         break;
       }
+      // 其余情况（含 "no subtitle url"）都当作抖动继续重试
     }
   } catch (e) {
     // 失败返回 null
