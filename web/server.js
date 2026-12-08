@@ -2087,6 +2087,16 @@ const DEFAULT_PROXY_HOSTS = [
   // 让下面那段精确 validator 正则变成死代码，等于开放所有 R2 bucket 当开放代理。
   // Internet Archive 音频在 *.archive.org
   "audius.co", "archive.org",
+  // Audius 的封面托管在**创作者自建节点**上，域名各不相同 ——
+  // 实测一次搜索的 30 条结果就散落在 18 个域名（v.monophonic.digital、
+  // audius-creator-9.theblueprint.xyz、audius-content-3.figment.io、
+  // audius-03.staked.cloud、cn4.mainnet.audiusindex.org、val00N.open-audio-validator.com …），
+  // 白名单只放 audius.co 的话几乎所有封面都 403，界面全是灰色占位图。
+  // 这些都是公开的内容分发节点（图片/音频直链，实测直连 200），
+  // 放行的是「域名后缀」—— 即该后缀下的所有子域。
+  "audiusindex.org", "open-audio-validator.com", "figment.io",
+  "theblueprint.xyz", "staked.cloud", "altego.net", "monophonic.digital",
+  "audius-nodes.com", "audius.co",
   // 封面图床：猫耳FM(static.maoercdn.com) / udio(imagedelivery.net)
   // 实测这两个域名的封面走代理会被 403 拦掉，界面全是灰色占位图。
   "maoercdn.com", "imagedelivery.net",

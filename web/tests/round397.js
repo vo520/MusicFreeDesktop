@@ -43,11 +43,29 @@ const PLUGIN_DIR = process.env.MUSICFREE_PLUGIN_DIR ||
   const ly = server.slice(server.indexOf('app.post("/api/lyric"'), server.indexOf('app.post("/api/lyric"') + 1200);
   ck.ok(/withBvidFallback\(song\)/.test(ly), '歌词路由用 bvid 兜底');
 
+  // ── 静态：Audius 节点域名白名单 ──────────────────────────
+  const hosts = server.slice(server.indexOf('const DEFAULT_PROXY_HOSTS'), server.indexOf('function isAllowedProxyHost'));
+  for (const d of ['audiusindex.org', 'open-audio-validator.com', 'figment.io', 'theblueprint.xyz', 'staked.cloud', 'altego.net', 'monophonic.digital', 'audius-nodes.com']) {
+    ck.ok(hosts.includes('"' + d + '"'), `Audius 节点域名已放行：${d}`);
+  }
+  ck.ok(/r2\.cloudflarestorage\.com\"\)/.test(hosts) || !/\"r2\.cloudflarestorage\.com\"/.test(hosts),
+    '仍未放行整个 r2.cloudflarestorage.com（不能变成开放代理）');
+
   // ── 静态：B 站插件改动 ─────────────────────────────────
-  const pluginPath = path.join(PLUGIN_DIR, '6221HWfnfliTxOsxu-L-Z.js');
+  // 插件文件名用可读名（open-bilibili.js）；同名平台插件并存会被
+  // plugins.find(name===platform) 随机命中，所以只认这一个
+  const pluginCandidates = ['open-bilibili.js', '6221HWfnfliTxOsxu-L-Z.js'];
   let plugin = '';
-  try { plugin = fs.readFileSync(pluginPath, 'utf8'); } catch (e) { /* 插件不在时静态断言自然失败 */ }
-  ck.ok(plugin.length > 0, 'B 站插件文件可读');
+  let pluginFile = '';
+  for (const c of pluginCandidates) {
+    try {
+      plugin = fs.readFileSync(path.join(PLUGIN_DIR, c), 'utf8');
+      pluginFile = c;
+      break;
+    } catch (e) { /* 试下一个 */ }
+  }
+  ck.ok(plugin.length > 0, 'B 站插件文件可读', pluginFile);
+  ck.ok(pluginFile === 'open-bilibili.js', 'B 站插件用的是可读文件名', pluginFile);
   ck.ok(/return "https:" \+ str;/.test(plugin), '插件封面升级为 https（协议相对地址）');
   ck.ok(plugin.includes('"https://" + str.slice("http://".length)'),
     '插件把 http 的 hdslb 封面升级为 https');
@@ -114,6 +132,21 @@ const PLUGIN_DIR = process.env.MUSICFREE_PLUGIN_DIR ||
       return { d: song.duration };
     })()`);
     ck.ok(Math.abs(dur2.d - 226) < 0.5, '时长接近时不覆盖', JSON.stringify(dur2));
+
+    // Audius 封面：走代理应能取到（实测修复前全部 403）
+    const aud = await cdp.evaluate(`(async () => {
+      const r = await fetch('/api/search?keyword=lofi&type=music&page=1');
+      const j = await r.json();
+      const g = (j.data || []).find(x => /Audius/i.test(x.platform || ''));
+      const arts = (g?.data || []).map(x => x.artwork).filter(Boolean).slice(0, 6);
+      let ok = 0, bad = 0;
+      for (const a of arts) {
+        const pr = await fetch('/api/proxy?url=' + encodeURIComponent(a));
+        if (pr.ok) ok++; else bad++;
+      }
+      return { total: arts.length, ok, bad };
+    })()`);
+    ck.ok(aud.ok > 0, 'Audius 封面能经代理取到（白名单已覆盖节点域名）', JSON.stringify(aud));
 
     const jsErrs = errs.filter((e) => /exception/.test(e));
     ck.ok(jsErrs.length === 0, '无页面 JS 异常', jsErrs.slice(0, 3).join(' | '));
