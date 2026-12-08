@@ -68,5 +68,7 @@ const URL = process.env.MF_URL || 'http://127.0.0.1:8080/';
   } finally {
     await closeTarget(target);
   }
-  ck.report();
+  // 不显式退出的话，残留的播放器/BroadcastChannel 句柄会让 node 一直挂着 ——
+  // 断言全过但进程超时被 kill，回归里被记成失败（rc=124）。
+  process.exit(ck.report() ? 0 : 1);
 })().catch((e) => { console.error('FATAL', e); process.exit(1); });

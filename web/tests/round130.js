@@ -25,16 +25,29 @@ const APP = fs.readFileSync(path.join(__dirname, '..', 'public', 'app.js'), 'utf
     })()`);
     ck.ok(await cdp.evaluate(`!!dlWindow && !!miniWindow`), '弹窗引用已建立');
 
-    // 歌词窗发来 bye：主窗要清掉引用和待推送的定时器
+    // 歌词窗发来 bye：**不能清引用**。
+    // 弹窗的 beforeunload 在「真关闭」和「刷新」时都会发 bye；清了引用，
+    // 刷新后的歌词窗就变孤儿（控制条点了没反应、再点还会开第二个窗）。
+    // 引用有效性交给 .closed 判断；这里只要保证待推送定时器被取消。
     await cdp.evaluate(`(() => { const ch = new BroadcastChannel(DL_CHANNEL_NAME); ch.postMessage({ type:'bye', from: MINI_TAB_ID }); ch.close(); })()`);
     await sleep(100);
-    ck.ok(await cdp.evaluate(`dlWindow`) === null, '收到歌词窗 bye 后清空引用');
+    ck.ok(await cdp.evaluate(`!!dlWindow`), '收到歌词窗 bye 后保留引用（刷新也会发 bye）');
     ck.ok(await cdp.evaluate(`dlTimer`) === 0, '收到 bye 后取消待推送的节流定时器');
+    // 真关闭：窗口 closed 后，再点「桌面歌词」必须能开新窗（不能因残留引用被挡住）
+    const reopened = await cdp.evaluate(`(() => {
+      dlWindow = { closed:true, focus(){} };
+      const orig = window.open; let called = 0;
+      window.open = function(){ called++; return { closed:false, focus(){}, close(){} }; };
+      openDesktopLyric();
+      window.open = orig;
+      return called;
+    })()`);
+    ck.ok(reopened === 1, '引用已关闭时重新打开歌词窗', String(reopened));
 
-    // 迷你窗 bye（已有路径，回归验证）
+    // 迷你窗 bye：同上，保留引用、只清定时器
     await cdp.evaluate(`(() => { const ch = new BroadcastChannel(MINI_CHANNEL_NAME); ch.postMessage({ type:'bye', from: MINI_TAB_ID }); ch.close(); })()`);
     await sleep(100);
-    ck.ok(await cdp.evaluate(`miniWindow`) === null, '收到迷你窗 bye 后清空引用');
+    ck.ok(await cdp.evaluate(`!!miniWindow`), '收到迷你窗 bye 后保留引用（刷新也会发 bye）');
 
     // 其他标签页的 bye 不能影响本窗口
     await cdp.evaluate(`(() => {

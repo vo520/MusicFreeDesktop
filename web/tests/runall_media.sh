@@ -12,8 +12,10 @@ for a in "$@"; do
 done
 mkdir -p "$OUT"
 PASS=0; FAIL=0; SKIP=0; FAILED=""
-# 所有脚本默认打 8080（运行副本）；A/B 对比时在命令行显式覆盖 MF_URL。
-export MF_URL="${MF_URL:-http://127.0.0.1:8080/}"
+# 不要在这里 export MF_URL：脚本里两种写法并存 ——
+# 有的用 `${BASE}api/x`（依赖尾斜杠），有的用 `${BASE}/api/x`（依赖无尾斜杠）。
+# 统一注入任何一个值都会让另一半拼出 `//api/...`，整批 404（实测 23 个脚本假失败）。
+# 端口默认值在各脚本里统一成 8080；A/B 对比时再按脚本写法自行覆盖。
 # 排除 *-diag*.js：那是排查具体问题时的一次性诊断脚本，不是回归用例。
 # 它们会打真实接口、开页面，留着只会污染回归结果。
 for f in $(ls tests/round*.js | grep -v -- '-diag' | sort -t d -k2 -n); do
@@ -28,6 +30,16 @@ for f in $(ls tests/round*.js | grep -v -- '-diag' | sort -t d -k2 -n); do
   fi
   timeout 90 node "$f" > "$log" 2>&1
   rc=$?
+  # 崩溃的脚本不会关掉自己开的页面：target 会越积越多（实测跑到一半积到 200+），
+  # 之后 Chrome 开始拒新建/超时，后续脚本集体假失败（CDP 已关闭 / 资源 503）。
+  # 超过 30 个就回收一次，只留浏览器本身。
+  tcount=$(curl -s -m 3 http://127.0.0.1:9222/json/list 2>/dev/null | grep -c '"type": "page"' || true)
+  if [ "${tcount:-0}" -gt 30 ]; then
+    curl -s -m 3 http://127.0.0.1:9222/json/list 2>/dev/null \
+      | grep -o '"id": *"[^"]*"' | sed 's/.*"id": *"//;s/"$//' \
+      | while read -r tid; do curl -s -m 3 "http://127.0.0.1:9222/json/close/$tid" >/dev/null 2>&1; done
+    sleep 1
+  fi
   if [ $rc -eq 0 ]; then
     PASS=$((PASS+1))
   else
