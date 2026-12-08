@@ -253,6 +253,19 @@ async function resetState(cdp) {
     // 于是断言「导航 view 是 xxx」读到 theme，制造跨轮次假失败。
     try { history.replaceState(null, "", location.pathname + location.search); } catch (e) {}
   })()`);
+  // **IndexedDB 也要清**：本地音乐（musicfree_local_music）存在 IndexedDB 里，
+  // 不在 localStorage 的清理范围内。上一轮导入的文件没删干净 → 下一轮
+  // 「本地文件按「歌手 - 标题」解析」断言会读到多出来的 k1/k2/k3 而失败。
+  // 实测：清掉 IndexedDB 后 round68 从 12/14 变 14/14。
+  //
+  // 用 CDP 的 Storage.clearDataForOrigin 而不是页面内 indexedDB.deleteDatabase：
+  // 应用自己持有 IndexedDB 连接，页面内删除会卡在 onblocked（只能超时兜底，
+  // 于是删不干净 → 表现为「11/14、12/14、14/14 随机跳」）。
+  // 浏览器级清理不受页面连接影响。
+  try {
+    const origin = await cdp.evaluate(`location.origin`);
+    await cdp.send("Storage.clearDataForOrigin", { origin, storageTypes: "indexeddb" });
+  } catch (e) { /* 清理失败不该让整轮测试挂掉 */ }
   // 光删 localStorage 不够：页面内存里的偏好变量（playTriggerMode / clickMusicList 等）
   // 是在脚本加载时读进去的，不重载就还是旧值 —— 归零了却仍按旧行为跑。
   // 这里重载页面，让所有内存状态从（已归零的）存储重新初始化。
