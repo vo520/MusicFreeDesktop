@@ -179,6 +179,9 @@ let playToken = 0; // 防止并发播放解析竞态
 let altSources = [];   // 试听片段的换源候选
 let altIndex = -1;     // -1 = 当前原音源
 let originalSource = null;
+// 换源前的原歌快照：切到候选（翻唱/现场版）会覆盖 playlist 当前行与 currentSong，
+// 切回原音源时必须能还原，否则「听着原音源的试听片段，收藏/最近播放记的却是候选版」。
+let originalSongBeforeAlt = null;
 let playRetryDone = false;  // 当前歌曲是否因音频加载失败强制刷新过（防无限重试）
 let audioSrcToken = 0;      // 当前 audio.src 是在哪个 playToken 下设置的：
                             // 切歌后旧 URL 的加载失败也会触发 audio.onerror，
@@ -4212,6 +4215,12 @@ window.addEventListener("storage", (e) => {
       recentPlays = loadArrJSON("mf_recent_plays") || [];
       if (currentView === "recent") renderRecent();
       break;
+    // 关联歌词同样是整对象回写：不重读会让本页拿着旧快照覆盖另一个标签页的写入。
+    // 正在播的歌映射变了要立刻重取歌词，否则播的还是旧来源那版。
+    case "mf_linked_lyrics":
+      reloadLinkedLyrics();
+      if (currentSong && !currentSong._local) loadLyric(currentSong, playToken);
+      break;
     // 歌单/收藏歌单是整数组写回的：不重新读取就写入，会抹掉另一个标签页刚加的歌。
     case "mf_sheets":
       localSheets = loadArrJSON("mf_sheets");
@@ -6599,6 +6608,32 @@ async function loadMoreToplist() {
 
 // ── 播放 ───────────────────────────────────────────────
 /**
+ * 把歌曲元信息同步到播放条（标题 / 平台标签 / 封面 / 详情面板 / 标签页标题）。
+ *
+ * 切歌和换源都必须走这里。之前换源只改了歌手行，标题/封面/详情面板还停在原歌：
+ * 用户看着「A」实际在放候选版的「B」，收藏与最近播放记的也是错的那一首。
+ * 注意：歌手行不在本函数内 —— 换源要加「（试听）/（完整版）」后缀，由调用方写。
+ */
+function applyTrackMeta(song) {
+  if (!song) return;
+  const titleEl = $("trackTitleText");
+  if (titleEl) titleEl.textContent = song.title || "未选歌曲";
+  const plat = $("trackPlatform");
+  if (plat) {
+    plat.textContent = song.platform || "";
+    plat.style.display = song.platform ? "inline-block" : "none";
+  }
+  // 无封面时必须 removeAttribute("src")：赋空串会被解析成当前文档 URL，
+  // 触发一次无意义请求 + error 事件，把封面标成"加载失败"。
+  const art = $("trackArt");
+  if (art) {
+    if (song.artwork) { art.src = escUrl(proxy(song.artwork)); art.classList.remove("art-error"); }
+    else art.removeAttribute("src");
+  }
+  document.title = `${String(song.title || "未选歌曲")} - ${String(song.artist || "未知歌手")} · MusicFree Web`;
+  syncTrackDetailPanel(song);
+}
+/**
  * 播放列表第 i 首。
  * opt.keepAlt：切音质时保留已选中的换源候选（否则用户挑好的完整版会被悄悄换回 30 秒试听）。
  * opt.platform/song：直接按指定音源解析（用于换源后按新音质重新解析）。
@@ -6628,15 +6663,8 @@ async function playIndex(i, opt = {}) {
   broadcastDesktopLyric(true);
   // 只改标题文本节点：若对 #trackTitle 整体赋 textContent 会销毁其内嵌的 #trialBadge，
   // 导致紧接着访问 trialBadge.style 抛 TypeError、整个播放流程在解析音源前就中断。
-  $("trackTitleText").textContent = song.title;
   $("trackArtist").textContent = `${song.artist} — ${song.platform}`;
-  // 平台标签：对齐桌面端 MusicInfo 的 <Tag fill>{platform}</Tag>
-  const plat = $("trackPlatform");
-  if (plat) {
-    plat.textContent = song.platform || "";
-    plat.style.display = song.platform ? "inline-block" : "none";
-  }
-  syncTrackDetailPanel(song);
+  applyTrackMeta(song);
   // 有歌可播时恢复播放条按钮（resetPlayerUI 在无歌时禁用过）
   ["playBtn", "prevBtn", "nextBtn"].forEach((id) => {
     const b = $(id);
@@ -6659,16 +6687,7 @@ async function playIndex(i, opt = {}) {
     titleBtn.title = detailLabel;
     titleBtn.setAttribute("aria-label", detailLabel);
   }
-  // 浏览器标签页标题跟随当前歌曲：切到别的 tab 后能一眼看出在播哪首。
-  document.title = `${String(song.title || "未选歌曲")} - ${String(song.artist || "未知歌手")} · MusicFree Web`;
-  // 无封面时必须 removeAttribute("src")：赋空串会被解析成当前文档 URL，
-  // 触发一次无意义请求 + error 事件，把封面标成"加载失败"。
-  if (song.artwork) {
-    $("trackArt").src = escUrl(proxy(song.artwork));
-    $("trackArt").classList.remove("art-error");
-  } else {
-    $("trackArt").removeAttribute("src");
-  }
+  // 标签页标题、封面、详情面板统一由 applyTrackMeta 下发（换源也复用它，保持一致）
   $("trialBadge").textContent = "试听片段"; // 恢复默认文案，避免沿用上一首的「播放失败/已自动换源」
   $("trialBadge").style.display = "none";
   $("altBtn").style.display = "none";
@@ -6682,6 +6701,7 @@ async function playIndex(i, opt = {}) {
     altSources = [];
     altIndex = -1;
     originalSource = null; // 切歌必须清空，否则换源「切回原音源」会播放上一首的音频
+    originalSongBeforeAlt = null; // 同上：原歌快照也必须按歌隔离
     failedAltUrls = new Set(); // 换源失败记录按歌隔离：切歌后重置
     altFailTries = 0;           // 自动换源尝试次数按歌重置
     activeAlt = null;
@@ -7144,12 +7164,34 @@ function switchAltSource(index) {
   playRetryDone = true;
   let deferred = false;
   if (altIndex === -1) {
+    // 切回原音源：歌曲身份必须一起还原。
+    // 只换音频不还原的话，界面/收藏/最近播放会一直停在候选版 ——
+    // 用户听着原音源的试听片段，点 ♥ 收藏的却是刚才那首翻唱/现场版。
+    const back = originalSongBeforeAlt;
+    if (back) {
+      if (currentIndex >= 0 && currentIndex < playlist.length) {
+        playlist[currentIndex] = back;
+        window.__songs = playlist;
+      }
+      currentSong = back;
+      applyTrackMeta(back);
+      refreshCurrentRow();
+      updateFavBtn();
+    }
+    originalSongBeforeAlt = null;
     deferred = setAudioSource(target.url, target.headers.Referer || "https://music.163.com/");
-    $("trackArtist").textContent = `${playlist[currentIndex]?.artist || ""} — ${playlist[currentIndex]?.platform || ""}（试听）`;
+    const cur = back || playlist[currentIndex];
+    $("trackArtist").textContent = `${cur?.artist || ""} — ${cur?.platform || ""}（试听）`;
     activeAlt = null;
+    // 歌词跟着切回原歌：留在候选版的歌词会与在播音频对不上
+    if (back) loadLyric(back, token);
     toast("已切回原音源（试听片段）");
   } else {
     const c = target;
+    // 第一次离开原音源时记下原歌快照，供「切回原音源」还原（切歌时已清空）
+    if (!originalSongBeforeAlt && currentIndex >= 0 && playlist[currentIndex]) {
+      originalSongBeforeAlt = { ...playlist[currentIndex] };
+    }
     const ref = (c.headers && c.headers.Referer) || (/\.m3u8/i.test(c.url) ? "https://www.missevan.com/" : "https://www.bilibili.com/");
     deferred = setAudioSource(c.url, ref);
     $("trackArtist").textContent = `${c.song.artist || ""} — ${c.platform}（完整版）`;
@@ -7175,8 +7217,13 @@ function switchAltSource(index) {
       playlist[currentIndex] = altSong;
       window.__songs = playlist;
       currentSong = altSong;
-      // 重绘列表行，让平台名/标题与实际播放源一致（收藏态由 updateFavBtn 统一处理）
+      // 标题/封面/平台/详情面板跟着候选版走：只改歌手行会让「播着 B、显示 A」
+      applyTrackMeta(altSong);
+      // 重绘列表行，让平台名/标题与实际播放源一致
       refreshCurrentRow();
+      // 播放条 ♥ 也要跟着换：它读的是 playlist[currentIndex]，
+      // 不同步会出现「B 未收藏却显示已收藏」，点一下反而把 B 收藏了
+      updateFavBtn();
     }
     // 换源后加载该平台的歌词，避免面板里留着上一首歌的歌词
     loadLyric(altSong, token);
@@ -7498,6 +7545,14 @@ $("detailDownload").onclick = () => { if (detailSong) { const s = detailSong; cl
 // 桌面端把映射写进 IndexedDB 的 musicStore；web 没有曲库表，存 localStorage。
 const LINK_LYRIC_KEY = "mf_linked_lyrics";
 let linkedLyrics = loadJSON(LINK_LYRIC_KEY, {});
+// 这份映射是「整对象写回」的，多标签页下各自持有一份启动时的快照：
+// 写前不重读，后写的一方会把另一个标签页刚建立的映射整份抹掉（磁盘上永久丢失）。
+// 所以每个写入口都先 reloadLinkedLyrics() 合并磁盘现状，再做局部修改。
+function reloadLinkedLyrics() {
+  const fresh = loadJSON(LINK_LYRIC_KEY, {});
+  linkedLyrics = (fresh && typeof fresh === "object" && !Array.isArray(fresh)) ? fresh : {};
+  return linkedLyrics;
+}
 // 坏数据自愈：loadJSON 对 "null" / 数组会原样返回，后续 linkedLyrics[key] = ... 会直接抛 TypeError。
 // 缓存层同样要求「读时校验形状，坏数据能自愈」，这里照同一原则处理。
 if (!linkedLyrics || typeof linkedLyrics !== "object" || Array.isArray(linkedLyrics)) {
@@ -7511,6 +7566,7 @@ function linkedLyricOf(song) {
 }
 function setLinkedLyric(song, source) {
   if (!song || !source) return false;
+  reloadLinkedLyrics(); // 先合并另一个标签页的写入，否则整份回写会抹掉它们
   const key = favKey(song);
   // 写失败必须恢复到「操作前」的状态，而不是简单 delete：
   // 若这首歌原本就有关联来源，delete 会让内存先丢旧映射，下一次别的关联成功写入时
@@ -7533,6 +7589,7 @@ function setLinkedLyric(song, source) {
 }
 function unlinkLyric(song) {
   if (!song) return false;
+  reloadLinkedLyrics(); // 同上：删除也是整对象回写
   const key = favKey(song);
   if (!(key in linkedLyrics)) return false;
   const old = linkedLyrics[key];
