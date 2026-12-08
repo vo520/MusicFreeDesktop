@@ -87,6 +87,11 @@ const REPEAT_META = {
 let repeatMode = loadJSON("mf_repeat_mode", "queue");
 if (!REPEAT_MODES.includes(repeatMode)) repeatMode = "queue";
 let shuffleHistory = [];
+/** 随机播放的「上一首」历史按队列索引记录。队列结构变化（重排/删除/换列表/排序）
+ *  必须同步迁移，否则索引还指向旧位置，manualPrev() 会跳到完全无关的歌。 */
+function remapShuffleHistory(mapIndex) {
+  shuffleHistory = shuffleHistory.map(mapIndex).filter((i) => Number.isInteger(i) && i >= 0);
+}
 let playbackRate = Number(loadJSON("mf_playback_rate", 1));
 if (!(playbackRate >= 0.25 && playbackRate <= 2)) playbackRate = 1;
 // 桌面歌词独立窗口的通道状态必须放在文件顶部：syncPlayBtn() 在顶层启动代码里
@@ -273,7 +278,13 @@ function setCurrentList(songs) {
   const prev = playlist[currentIndex];
   // 过滤掉 null/undefined 等脏数据：插件偶发返回空项时，
   // 后续 s.id / s.platform 访问会抛 TypeError，整个列表渲染中断。
-  playlist = (Array.isArray(songs) ? songs : []).filter((s) => s && typeof s === "object");
+  const next = (Array.isArray(songs) ? songs : []).filter((s) => s && typeof s === "object");
+  // 整份队列被替换：旧历史里的索引属于另一批歌，保留下来会让随机模式「上一首」
+  // 按旧位置跳进新列表（甚至越界）。但同一批歌重渲染（切表格/卡片视图）不该
+  // 丢掉历史，所以只在列表确实变化时清空。
+  const sameList = next.length === playlist.length && next.every((s, i) => sameSong(s, playlist[i]));
+  if (!sameList) shuffleHistory = [];
+  playlist = next;
   window.__songs = playlist;
   // 队列被整个替换：多选是按索引存的，旧索引现在指向的是新列表里的别的歌，
   // 不清掉的话批量删除/加入歌单会作用到错误对象。
@@ -349,6 +360,7 @@ function reorderQueue(from, to) {
   };
   queueSelection = new Set([...queueSelection].map(mapIndex));
   if (lastQueueSelected >= 0) lastQueueSelected = mapIndex(lastQueueSelected);
+  remapShuffleHistory(mapIndex);
   window.__songs = playlist;
   renderQueue();
   return true;
@@ -536,6 +548,7 @@ function removeFromQueue(index) {
   queueSelection = nextSel;
   if (lastQueueSelected === index) lastQueueSelected = -1;
   else if (lastQueueSelected > index) lastQueueSelected--;
+  remapShuffleHistory((i) => (i === index ? -1 : i > index ? i - 1 : i));
   renderQueue();
 }
 /** 自动下一首的目标索引；单曲循环由 onended 单独处理（-1 = 重播当前） */
@@ -3642,6 +3655,16 @@ function renumberAfterSort(sortedList) {
   // 条数与当前播放列表一致才回写：下载页等场景不该污染播放队列
   const canRewrite = songs.length > 0 && songs.length === (window.__songs || []).length;
   if (canRewrite) {
+    // 表格排序就地重排了 playlist：随机历史存的是旧索引，按歌曲身份映射到新位置，
+    // 否则「上一首」会跳到排到同一位置的另一首歌。
+    const positions = new Map();
+    songs.forEach((s, i) => { const k = favKey(s); if (!positions.has(k)) positions.set(k, i); });
+    remapShuffleHistory((i) => {
+      const old = playlist[i];
+      if (!old) return -1;
+      const k = favKey(old);
+      return positions.has(k) ? positions.get(k) : -1;
+    });
     window.__songs = songs;
     playlist = songs;
     const ni = songs.findIndex((s) => s && currentSong && favKey(s) === favKey(currentSong));
@@ -7076,6 +7099,9 @@ $("queueBatchRemove").onclick = () => {
   // 之前只在 currentIndex 越界时才修正，删中间的当前歌会让高亮静默跳到下一首。
   if (currentRemoved || !playlist.length) currentIndex = -1;
   else currentIndex -= removedBefore;
+  // 历史按旧队列索引记录：删掉的条目要丢弃，后面的条目整体前移。
+  const removedSet = new Set(idx);
+  remapShuffleHistory((i) => (removedSet.has(i) ? -1 : i - idx.filter((r) => r < i).length));
   clearQueueSelection();
   renderQueue();
   toast(`已移出 ${idx.length} 首`);
