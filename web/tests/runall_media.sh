@@ -33,7 +33,7 @@ for f in $(ls tests/round*.js | grep -v -- '-diag' | sort -t d -k2 -n); do
   fi
   sleep 0.25
 done
-echo "=== 全量回归完成: $PASS 通过 / $FAIL 失败（跳过 $SKIP） ==="
+echo "=== 全量回归完成: ${PASS} 通过 / ${FAIL} 失败（跳过 ${SKIP}） ==="
 if [ -n "$FAILED" ]; then
   echo "失败脚本:$FAILED"
   for n in $FAILED; do
