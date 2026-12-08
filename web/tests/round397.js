@@ -1,0 +1,124 @@
+/* 第397轮：B 站资源与交互 —— 试听误判 / 时长语义 / bvid 兜底 / 插件改动 */
+'use strict';
+const fs = require('fs');
+const path = require('path');
+const { openPage, closeTarget, waitFor, collectErrors, Checks, sleep, resetState, navigateReady } = require('./cdp-lib');
+const URL = process.env.MF_URL || 'http://127.0.0.1:8080/';
+const BILI = 'Z·哔哩哔哩';
+const PLUGIN_DIR = process.env.MUSICFREE_PLUGIN_DIR ||
+  path.join(process.env.HOME || '', 'Library/Application Support/MusicFree/musicfree-plugins');
+
+(async () => {
+  const ck = new Checks('第397轮 B站资源与交互');
+  const app = fs.readFileSync(path.join(__dirname, '..', 'public', 'app.js'), 'utf8');
+  const server = fs.readFileSync(path.join(__dirname, '..', 'server.js'), 'utf8');
+
+  // ── 静态：服务端的真实时长探测 ──────────────────────────
+  ck.ok(/function probeAudioDuration\(/.test(server), '服务端有 probeAudioDuration');
+  ck.ok(/function parseMp4Duration\(/.test(server), '服务端有 parseMp4Duration');
+  ck.ok(/reqHeaders\.Range = "bytes=0-65535"/.test(server), '时长探测只取文件头 64KB');
+  ck.ok(/const realDuration = await withTimeout\(probeAudioDuration/.test(server), '/api/url 调探测真实时长');
+  ck.ok(/const effectiveDuration = realDuration \|\| toSeconds\(song\?\.duration\)/.test(server),
+    '真实时长优先，探不到才回退声明时长');
+  ck.ok(/judgeTrial\(result\.url, size, effectiveDuration\)/.test(server), '试听判定用有效时长');
+  ck.ok(/duration: realDuration \|\| undefined/.test(server), '响应里带回真实时长');
+
+  // ── 静态：MP4 mvhd 解析的字段偏移 ──────────────────────
+  const mvd = server.slice(server.indexOf('function parseMp4Duration('), server.indexOf('function parseMp4Duration(') + 1600);
+  ck.ok(/timescale = buf\.readUInt32BE\(idx \+ 16\)/.test(mvd), 'v0 timescale 偏移正确（type 起算 +16）');
+  ck.ok(/duration = buf\.readUInt32BE\(idx \+ 20\)/.test(mvd), 'v0 duration 偏移正确（type 起算 +20）');
+  ck.ok(/seconds < 0\.1 \|\| seconds > 86400/.test(mvd), '解析结果有合理区间校验');
+
+  // ── 静态：前端用真实时长覆盖声明时长 ───────────────────
+  ck.ok(/function applyRealDuration\(/.test(app), '前端有 applyRealDuration');
+  ck.ok(/function refreshVisibleDurations\(/.test(app), '前端有 refreshVisibleDurations');
+  ck.ok(/if \(r\.duration && Number\(r\.duration\) > 0\)/.test(app), '播放成功后读服务端返回的真实时长');
+  ck.ok(/diff <= 3\) return;/.test(app), '时长差 ≤3 秒不覆盖（避免列表时长抖动）');
+
+  // ── 静态：bvid 兜底 ───────────────────────────────────
+  ck.ok(/function withBvidFallback\(/.test(server), '服务端有 withBvidFallback');
+  ck.ok(/\^BV\[0-9A-Za-z\]\+\$/.test(server), '按 BV 号格式反推 bvid');
+  const mbq = server.slice(server.indexOf('function mediaItemFromQuery('), server.indexOf('function mediaItemFromQuery(') + 600);
+  ck.ok(/withBvidFallback/.test(mbq), '评论路由用 bvid 兜底');
+  const ly = server.slice(server.indexOf('app.post("/api/lyric"'), server.indexOf('app.post("/api/lyric"') + 1200);
+  ck.ok(/withBvidFallback\(song\)/.test(ly), '歌词路由用 bvid 兜底');
+
+  // ── 静态：B 站插件改动 ─────────────────────────────────
+  const pluginPath = path.join(PLUGIN_DIR, '6221HWfnfliTxOsxu-L-Z.js');
+  let plugin = '';
+  try { plugin = fs.readFileSync(pluginPath, 'utf8'); } catch (e) { /* 插件不在时静态断言自然失败 */ }
+  ck.ok(plugin.length > 0, 'B 站插件文件可读');
+  ck.ok(/return "https:" \+ str;/.test(plugin), '插件封面升级为 https（协议相对地址）');
+  ck.ok(plugin.includes('"https://" + str.slice("http://".length)'),
+    '插件把 http 的 hdslb 封面升级为 https');
+  ck.ok(/return "https:" \+ str;/.test(plugin), '协议相对地址补成 https');
+  ck.ok(/if \(!cid\) \{/.test(plugin), '插件歌词在 cid 缺失时补查');
+  ck.ok(/httpGet\("api\/view", \{ bvid \}\)/.test(plugin), '插件补 cid 用 api/view');
+  ck.ok(/B 站请求过于频繁，请稍后再试/.test(plugin), '插件对风控给可读中文提示');
+
+  // ── 实测：服务端的 bvid 兜底（只传 id）─────────────────
+  const { cdp, target } = await openPage(URL);
+  const errs = collectErrors(cdp);
+  try {
+    await resetState(cdp);
+    await cdp.send('Emulation.setDeviceMetricsOverride', { width: 1440, height: 900, deviceScaleFactor: 1, mobile: false });
+    await navigateReady(cdp, URL);
+
+    // 评论：只传 id（不传 song）→ 服务端应从 BV 号反推出 bvid
+    const cmt = await cdp.evaluate(`(async () => {
+      const r = await fetch('/api/comment?platform=' + encodeURIComponent(${JSON.stringify(BILI)}) +
+        '&id=BV1q4FTeBEMj&page=1');
+      const j = await r.json();
+      return { status: r.status, count: (j.data || []).length };
+    })()`);
+    ck.ok(cmt.count > 0, '只传 id 时评论也能取到内容（bvid 兜底生效）', JSON.stringify(cmt));
+
+    // 歌词：只传 id → 同样应能取到
+    const lyr = await cdp.evaluate(`(async () => {
+      const r = await fetch('/api/lyric', { method:'POST', headers:{'Content-Type':'application/json'},
+        body: JSON.stringify({ platform: ${JSON.stringify(BILI)}, song: { platform:${JSON.stringify(BILI)}, id:'BV1q4FTeBEMj', title:'t' } }) });
+      const j = await r.json();
+      return { len: (j.lyric || '').length };
+    })()`);
+    ck.ok(lyr.len > 0, '只传 id 时歌词也能取到内容（bvid 兜底生效）', JSON.stringify(lyr));
+    ck.ok(/attempt < 2/.test(plugin), '插件对网关抖动重试一次');
+
+    // 试听判定：B 站搜索结果的 duration 是整个视频时长（远大于音轨），
+    // 不能因此判定成「试听片段」
+    const urlRes = await cdp.evaluate(`(async () => {
+      const r = await fetch('/api/url', { method:'POST', headers:{'Content-Type':'application/json'},
+        body: JSON.stringify({ platform:${JSON.stringify(BILI)},
+          song:{ platform:${JSON.stringify(BILI)}, id:'BV1q4FTeBEMj', bvid:'BV1q4FTeBEMj', title:'t', artist:'a', duration:25142 },
+          quality:'standard' }) });
+      const j = await r.json();
+      return { isTrial:j.isTrial, duration:j.duration, declared:j.durationDeclared, error:j.error };
+    })()`);
+    ck.ok(!urlRes.error, 'B 站播放地址可解析', JSON.stringify(urlRes));
+    ck.ok(urlRes.isTrial === false, '长视频不误判为试听片段', JSON.stringify(urlRes));
+    ck.ok(urlRes.duration > 0 && urlRes.duration < 600, '返回真实音频时长（几秒~几分钟）', String(urlRes.duration));
+    ck.ok(urlRes.declared === 25142, '同时带回声明时长供对比', String(urlRes.declared));
+
+    // 前端 applyRealDuration 的行为（内存态）
+    const dur = await cdp.evaluate(`(() => {
+      const song = { platform:'Z·哔哩哔哩', id:'x', title:'t', artist:'a', duration: 6000 };
+      window.__songs = [song];
+      applyRealDuration(song, 226.8, 6000);
+      return { d: song.duration };
+    })()`);
+    ck.ok(Math.abs(dur.d - 226.8) < 0.5, 'applyRealDuration 覆盖声明时长', JSON.stringify(dur));
+
+    // 差值小的时候不覆盖（避免抖动）
+    const dur2 = await cdp.evaluate(`(() => {
+      const song = { platform:'Z·哔哩哔哩', id:'y', title:'t', artist:'a', duration: 226 };
+      applyRealDuration(song, 226.8, 226);
+      return { d: song.duration };
+    })()`);
+    ck.ok(Math.abs(dur2.d - 226) < 0.5, '时长接近时不覆盖', JSON.stringify(dur2));
+
+    const jsErrs = errs.filter((e) => /exception/.test(e));
+    ck.ok(jsErrs.length === 0, '无页面 JS 异常', jsErrs.slice(0, 3).join(' | '));
+  } finally {
+    await closeTarget(target);
+  }
+  process.exit(ck.report() ? 0 : 1);
+})();

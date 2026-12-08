@@ -6703,6 +6703,16 @@ async function playIndex(i, opt = {}) {
     }
     originalSource = { url: r.url, headers: r.headers || {} };
     if (r.resolvedFromApi) console.log("已从解析 API 提取真实音频地址");
+    // **用实测时长覆盖声明时长**：
+    // 某些源（如 B 站）song.duration 是「整个视频的时长」（合集视频 6~7 小时），
+    // 而实际下发的音轨只有单首长度（几分钟后）。不覆盖的话：
+    //   - 列表/详情显示的时长是错的（用户看到「6:32:07」却只听到 3:47）
+    //   - 服务端据此判定「试听片段」，弹试听提示 + 触发无谓的自动换源
+    // 服务端返回的 r.duration 是从 MP4 容器 mvhd 解析出的真实音频时长。
+    if (r.duration && Number(r.duration) > 0) {
+      const declared = Number(song.duration) || 0;
+      applyRealDuration(song, Number(r.duration), declared);
+    }
     if (r.isTrial) {
       $("trialBadge").style.display = "inline-block";
       setTrialPanelTitle("trial");
@@ -6774,6 +6784,57 @@ function resetPlayerUI() {
     if (b) { b.disabled = true; b.title = "查看歌曲详情"; }
   });
   broadcastMini(true);
+}
+
+/**
+ * 用实测到的真实音频时长覆盖声明时长，并刷新界面。
+ *
+ * 背景：某些源的 song.duration 不是音频时长。B 站搜索结果给的是**整个视频的时长**
+ * （合集视频 6~7 小时），实际下发的音轨只有单首/单个分P 的长度（几分钟后）。
+ * 不覆盖的话，用户看到「6:32:07」却只听到 3:47；服务端也会拿它判定「试听片段」，
+ * 弹试听提示并触发一轮无谓的自动换源。
+ *
+ * 只在「差距明显」时覆盖：差 1~2 秒是容器/编码取整，属正常抖动，改了反而让
+ * 列表时长在每次播放间跳动。
+ *
+ * @param {object} song     当前播放的歌曲对象（会被就地更新）
+ * @param {number} real     实测时长（秒）
+ * @param {number} declared 原声明时长（秒）
+ */
+function applyRealDuration(song, real, declared) {
+  if (!song || !(real > 0)) return;
+  const diff = Math.abs((declared || 0) - real);
+  // 声明时长缺失，或相差超过 3 秒（也覆盖「声明 0」的情况）才覆盖
+  if (declared > 0 && diff <= 3) return;
+  song.duration = real;
+  // 同步播放队列里的同一首（song 可能是副本）
+  const key = favKey(song);
+  if (Array.isArray(playlist)) {
+    for (const it of playlist) {
+      if (it && favKey(it) === key) it.duration = real;
+    }
+  }
+  // 刷新当前视图里的时长显示（列表行的时长列）
+  refreshVisibleDurations(song, real);
+  // 刷新展开态详情面板
+  const cur = typeof currentIndex === "number" ? playlist?.[currentIndex] : null;
+  if (cur && favKey(cur) === key && trackDetailOpen) syncTrackDetailPanel(cur);
+}
+
+/**
+ * 刷新列表里所有「同一首歌」行的时长显示。
+ * 只改时长那一格，不整表重绘 —— 整表重绘会打断正在进行的点击/键盘操作。
+ */
+function refreshVisibleDurations(song, real) {
+  const key = favKey(song);
+  document.querySelectorAll("#content .song-row").forEach((row) => {
+    const i = Number(row.dataset.i);
+    const item = (window.__songs || [])[i];
+    if (!item || favKey(item) !== key) return;
+    row.dataset.duration = String(real);
+    const cell = row.querySelector(".song-duration");
+    if (cell) cell.textContent = fmtTime(real);
+  });
 }
 
 /**
@@ -7375,13 +7436,20 @@ function linkedLyricOf(song) {
 }
 function setLinkedLyric(song, source) {
   if (!song || !source) return false;
+  const key = favKey(song);
+  // 写失败必须恢复到「操作前」的状态，而不是简单 delete：
+  // 若这首歌原本就有关联来源，delete 会让内存先丢旧映射，下一次别的关联成功写入时
+  // 整份对象被写回，旧映射就被永久抹掉（磁盘上的旧值再也回不来）。
+  const hadOld = Object.prototype.hasOwnProperty.call(linkedLyrics, key);
+  const old = linkedLyrics[key];
   // 只存最小集：搜索结果带一堆运行时字段，全量存会撑爆 localStorage
-  linkedLyrics[favKey(song)] = {
+  linkedLyrics[key] = {
     platform: source.platform, id: source.id, title: source.title || "",
     artist: source.artist || "", album: source.album || "", artwork: source.artwork || "",
   };
   if (!saveJSON(LINK_LYRIC_KEY, linkedLyrics)) {
-    delete linkedLyrics[favKey(song)]; // 写失败回滚，别让用户以为存上了
+    if (hadOld) linkedLyrics[key] = old;
+    else delete linkedLyrics[key];
     return false;
   }
   // 正在播的就是主歌时立即重取歌词（对齐桌面端 fetchCurrentLyric(true)）

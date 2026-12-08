@@ -1062,6 +1062,89 @@ async function resolveMediaUrl(result) {
   }
 }
 
+/**
+ * 探测音频的**真实时长**（秒）。
+ *
+ * 为什么需要：song.duration 常常不是音频时长。
+ * B 站搜索结果给的是**整个视频的时长**（合集视频动辄 6~7 小时），
+ * 而实际下发的音轨只有单首/单个分P 的长度（几分钟后）。
+ * 用它做试听判定会得出「6MB ÷ 23462s ≈ 244 B/s ≪ 8KB/s → 试听片段」，
+ * 于是一个完整的 227 秒音频被误标成 30 秒试听，还触发无谓的自动换源。
+ *
+ * 做法：Range 取文件头 64KB，解析 MP4 容器里的 mvhd box 拿 duration/timescale。
+ * B 站的 m4s 把 moov 放在**文件头**（实测偏移 36~40 字节），所以 64KB 足够。
+ * 只支持 MP4/M4A（ISO BMFF）；其它格式（mp3 等）返回 null，调用方回退到 song.duration。
+ *
+ * 返回 null 表示「探不到」（网络失败 / 非 MP4 / moov 不在头部），不是 0。
+ */
+function probeAudioDuration(targetUrl, headers = {}) {
+  return new Promise((resolve) => {
+    let target;
+    try { target = new URL(targetUrl); } catch { return resolve(null); }
+    if (!/^https?:$/.test(target.protocol) || isPrivateAddress(target.hostname) || !isAllowedProxyHost(target.hostname)) {
+      return resolve(null);
+    }
+    const reqHeaders = { ...headers, "User-Agent": headers["User-Agent"] || "Mozilla/5.0" };
+    // Range 只取头部：moov 在 B 站文件的前 40 字节内，64KB 足够覆盖
+    reqHeaders.Range = "bytes=0-65535";
+    const mod = target.protocol === "https:" ? https : http;
+    const req = mod.request(target, { method: "GET", headers: reqHeaders, lookup: safeLookup }, (response) => {
+      const status = Number(response.statusCode) || 0;
+      // 只接受 200/206：错误页也带 Content-Length，当成音频会算出荒谬的时长
+      if (status < 200 || status >= 300) { response.resume(); return resolve(null); }
+      const chunks = [];
+      let total = 0;
+      response.on("data", (c) => {
+        total += c.length;
+        // 最多收 128KB，防止上游无视 Range 硬发整个文件把内存吃光
+        if (total <= 128 * 1024) chunks.push(c);
+      });
+      response.on("end", () => {
+        try { resolve(parseMp4Duration(Buffer.concat(chunks))); } catch { resolve(null); }
+      });
+      response.on("error", () => resolve(null));
+    });
+    req.setTimeout(6000, () => { req.destroy(); resolve(null); });
+    req.on("error", () => resolve(null));
+    req.end();
+  });
+}
+
+/**
+ * 从 ISO BMFF（MP4/M4A）字节流里解析时长。
+ * 只取 mvhd box 的 timescale 与 duration —— 不解 trak/stsd，避免为一个时长
+ * 拉全量索引。找不到 mvhd 返回 null（调用方回退）。
+ */
+function parseMp4Duration(buf) {
+  if (!buf || buf.length < 32) return null;
+  // moov 可能在文件头，也可能在文件尾（有的封装把 moov 放最后）。
+  // 这里只扫已取到的字节里有没有 mvhd；找不到就返回 null（不猜）。
+  // 注意 indexOf 命中的是 **type 字段**的起始位置，不是 box 起点（box 起点在 i-4）。
+  // mvhd 的字段布局（type 起算）：
+  //   +0 type(4) | +4 version(1) | +5 flags(3) | +8 creation(4) | +12 modification(4)
+  //   | +16 timescale(4) | +20 duration(4)      ← version 0
+  //   version 1 则是 creation/modification 各 8 字节：timescale@+24, duration@+28(8B)
+  const idx = buf.indexOf("mvhd");
+  if (idx < 0) return null;
+  const version = buf[idx + 4];
+  let timescale = 0;
+  let duration = 0;
+  if (version === 1) {
+    if (idx + 36 > buf.length) return null;
+    timescale = buf.readUInt32BE(idx + 24);
+    duration = Number(buf.readBigUInt64BE(idx + 28));
+  } else {
+    if (idx + 24 > buf.length) return null;
+    timescale = buf.readUInt32BE(idx + 16);
+    duration = buf.readUInt32BE(idx + 20);
+  }
+  if (!timescale || !duration) return null;
+  const seconds = duration / timescale;
+  // 合理区间：0.1s ~ 24h。异常值说明解析错位，宁可不给也不要给错的
+  if (!Number.isFinite(seconds) || seconds < 0.1 || seconds > 86400) return null;
+  return Math.round(seconds * 1000) / 1000;
+}
+
 /** 解析带重定向的音频 HEAD/Range 请求，返回文件总字节数 */
 function probeAudioSize(targetUrl, headers = {}) {
   return new Promise((resolve) => {
@@ -1208,8 +1291,24 @@ app.post("/api/url", async (req, res) => {
     result = await withTimeout(resolveMediaUrl(result), 12000);
     if (result.resolveNote) console.warn("[url] 二次解析提示:", result.resolveNote, result.url);
     const size = await withTimeout(probeAudioSize(result.url, result.headers || {}), 8000);
-    const trial = judgeTrial(result.url, size, toSeconds(song?.duration));
-    res.json({ ...result, isTrial: trial, fileSize: size || undefined });
+    // **真实时长优先**：song.duration 未必是音频时长。
+    // B 站搜索结果给的是整个视频的时长（合集视频 6~7 小时），而实际音轨只有
+    // 单首/单个分P 的长度（几分钟后）。拿它判试听会算出 244 B/s ≪ 8KB/s →
+    // 完整的 227 秒音频被误标成「30 秒试听」，还触发一轮无谓的自动换源。
+    // MP4 容器能从 mvhd 拿到精确时长，探不到才回退到 song.duration。
+    const realDuration = await withTimeout(probeAudioDuration(result.url, result.headers || {}), 8000);
+    const effectiveDuration = realDuration || toSeconds(song?.duration);
+    const trial = judgeTrial(result.url, size, effectiveDuration);
+    res.json({
+      ...result,
+      isTrial: trial,
+      fileSize: size || undefined,
+      // 真实音频时长（秒）。前端用它显示时长/剩余时间，别再用 song.duration ——
+      // 那个是「视频总长」，与用户听到的音频长度不符。
+      duration: realDuration || undefined,
+      // 声明时长与实测时长差距过大时，把声明值也带回去，前端可提示「视频总长 X」
+      durationDeclared: realDuration && song?.duration ? toSeconds(song.duration) : undefined,
+    });
   } catch (e) {
     // QQ 音乐匿名请求拿不到 vkey（上游 104003），真源需要登录票据。
     // 明确告诉用户正在自动换源，避免泛泛的「稍后重试」让人以为复活失败。
@@ -1338,7 +1437,10 @@ app.post("/api/lyric", async (req, res) => {
     return res.json({ lyric: "" });
   }
   try {
-    const result = await withTimeout(plugin.instance.getLyric(song));
+    // 补出 B 站定位资源必需的私有字段（见 mediaItemFromQuery 的同一理由）：
+    // 收藏/队列里的歌曲对象可能只有 id，插件拿不到 bvid 就返回空歌词。
+    const lyricSong = withBvidFallback(song);
+    const result = await withTimeout(plugin.instance.getLyric(lyricSong));
     let lyric = "";
     if (typeof result === "string") lyric = result;
     else if (result?.rawLrc) lyric = result.rawLrc;
@@ -1808,7 +1910,27 @@ app.get("/api/sheet", cachedList(LIST_TTL["/api/sheet"]), async (req, res) => {
 function mediaItemFromQuery(query, key) {
   const raw = safeParseJsonParam(query[key]);
   const platform = raw?.platform || query.platform;
-  return raw ? { ...raw, platform } : { id: query.id, platform };
+  return withBvidFallback(raw ? { ...raw, platform } : { id: query.id, platform });
+}
+
+/**
+ * 补出 B 站定位资源必需的私有字段 bvid。
+ *
+ * B 站插件的 getLyric / getMusicComments 只认 bvid（没有 aid 时），
+ * 前端若只传了 id（收藏列表、播放队列、导入的歌单里都是精简对象），
+ * 插件拿不到 bvid 就直接返回空 —— 用户看到「暂无歌词」「没有评论」，
+ * 其实是请求没带上定位信息，不是真没有。
+ *
+ * B 站的 id 本身就是 BV 号（搜索结果与分P 列表都是），所以能直接反推。
+ * 不修改入参（返回新对象），避免污染调用方的缓存对象。
+ */
+function withBvidFallback(item) {
+  if (!item || typeof item !== "object") return item;
+  if (item.bvid) return item;
+  if (typeof item.id === "string" && /^BV[0-9A-Za-z]+$/.test(item.id)) {
+    return { ...item, bvid: item.id };
+  }
+  return item;
 }
 app.get("/api/comment", cachedList(LIST_TTL["/api/comment"] || (LIST_TTL["/api/comment"] = 60 * 1000)), async (req, res) => {
   const { platform, id, page = "1" } = req.query;
