@@ -2741,6 +2741,19 @@ async function doSearch(fresh = false, opts = {}) {
     const r = await api(`/api/search?keyword=${encodeURIComponent(kw)}&page=1&platform=${sources}&type=${searchType}`, undefined, { fresh });
     if (seq !== searchSeq || isViewStale(vt)) return;
     const groups = r.data || [];
+    // **按侧栏音源顺序排列分组**：
+    // 多音源是并行请求，服务端按响应完成顺序返回分组 → 顺序每次都不一样
+    // （实测 Audius 有时排在哔哩哔哩前面）。用户看到的分组顺序应该跟左侧
+    // 音源列表一致，否则同一个位置每次刷新是不同的音源。
+    // 排序键用侧栏音源列表的顺序；不在列表里的（理论上没有）排到末尾。
+    {
+      const order = new Map();
+      document.querySelectorAll("#sourceList .source-item").forEach((el, i) => {
+        if (el.dataset.name) order.set(el.dataset.name, i);
+      });
+      const rank = (name) => (order.has(name) ? order.get(name) : Number.MAX_SAFE_INTEGER);
+      groups.sort((a, b) => rank(a?.platform) - rank(b?.platform));
+    }
     // 记录各音源本次搜索状态：ok / fail / empty，用于左侧音源列表标记 + 结果分组提示
     const reqSources = new Set([...liveSources, ...groups.map((g) => g.platform)]);
     // 需要清零失败计数的音源（本次搜索有结果说明该源可用）

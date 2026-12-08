@@ -17,7 +17,9 @@ const BASE = process.env.MF_URL || 'http://127.0.0.1:8080';
   ck.ok(/reloadCommentsForSong\(song\)/.test(app), '评论面板切歌跟随');
   // 第35批：陈旧音源
   ck.ok(/const aliveNames = new Set\(searchable\.map/.test(app), 'init 清理陈旧音源');
-  ck.ok(/const liveSources = \[\.\.\.enabledSources\]\.filter/.test(app), '搜索只用有效源');
+  // 写法已演进：加了 only 参数做定向搜索（(only || [...enabledSources]).filter）。
+  // 断言只关心「搜索源先过滤掉失效的」，不锁死具体写法。
+  ck.ok(/const liveSources = \(only \|\| \[\.\.\.enabledSources\]\)\.filter/.test(app), '搜索只用有效源');
   // 第34批
   ck.ok(/activeElement \? document\.activeElement\.tagName : ""/.test(app), '快捷键 null 防御');
   // 第33批
