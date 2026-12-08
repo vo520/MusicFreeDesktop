@@ -92,6 +92,30 @@ let shuffleHistory = [];
 function remapShuffleHistory(mapIndex) {
   shuffleHistory = shuffleHistory.map(mapIndex).filter((i) => Number.isInteger(i) && i >= 0);
 }
+/**
+ * 队列被整体替换后，把所有「按索引存储」的派生状态一次性迁到新位置。
+ * 按 favKey 认歌：被删掉的歌直接丢弃，剩下的按新下标重排。
+ *
+ * 之前每处改 playlist 的代码都各写一遍迁移，结果新加路径时反复漏掉
+ * （随机历史 → 表格排序 → 删除本地歌，每轮都补一次）。统一到这里：
+ * shuffleHistory / queueSelection / lastQueueSelected / selectedRows / lastSelectedRow
+ * 都是同一份列表的索引视图，必须一起变。
+ */
+function remapQueueIndexes(oldList, newList) {
+  const positions = new Map();
+  newList.forEach((s, i) => { const k = favKey(s); if (!positions.has(k)) positions.set(k, i); });
+  const mapOld = (i) => {
+    const old = oldList[i];
+    if (!old) return -1;
+    const k = favKey(old);
+    return positions.has(k) ? positions.get(k) : -1;
+  };
+  remapShuffleHistory(mapOld);
+  queueSelection = new Set([...queueSelection].map(mapOld).filter((i) => i >= 0));
+  if (lastQueueSelected >= 0) lastQueueSelected = mapOld(lastQueueSelected);
+  selectedRows = new Set([...selectedRows].map(mapOld).filter((i) => i >= 0));
+  if (lastSelectedRow >= 0) lastSelectedRow = mapOld(lastSelectedRow);
+}
 let playbackRate = Number(loadJSON("mf_playback_rate", 1));
 if (!(playbackRate >= 0.25 && playbackRate <= 2)) playbackRate = 1;
 // 桌面歌词独立窗口的通道状态必须放在文件顶部：syncPlayBtn() 在顶层启动代码里
@@ -2905,10 +2929,15 @@ function renderSearchResult(st) {
       return;
     }
     const hasMore = st.allEnd !== true && groups.some((g) => g.isEnd === false);
+    // bindAutoLoadMore() 是副作用函数（返回 undefined），不能拼进 innerHTML：
+    // 旧写法把它当成字符串拼接，页面尾部出现字面量 "undefined"，而真正的
+    // 底部分页状态（加载更多/加载中/已到底/失败重试）被当成一条独立语句丢掉。
+    // 顺序也必须和歌曲分支一致：先写 DOM，再绑定卡片与观察器，否则
+    // bindAutoLoadMore() 查不到刚生成的 .load-more-btn。
     $("content").innerHTML = `<div class="info-bar">搜索「<b>${esc(kw)}</b>」· ${window.__mediaItems.length} 个${label}结果</div>${cards}` +
-  bindAutoLoadMore();
       bottomLoadingState(st, hasMore, window.__mediaItems.length, "个结果");
     bindMediaCards();
+    bindAutoLoadMore();
     setCurrentList([]); // 非歌曲结果不该让「下一首」播放上一次的列表
     return;
   }
@@ -3655,16 +3684,9 @@ function renumberAfterSort(sortedList) {
   // 条数与当前播放列表一致才回写：下载页等场景不该污染播放队列
   const canRewrite = songs.length > 0 && songs.length === (window.__songs || []).length;
   if (canRewrite) {
-    // 表格排序就地重排了 playlist：随机历史存的是旧索引，按歌曲身份映射到新位置，
-    // 否则「上一首」会跳到排到同一位置的另一首歌。
-    const positions = new Map();
-    songs.forEach((s, i) => { const k = favKey(s); if (!positions.has(k)) positions.set(k, i); });
-    remapShuffleHistory((i) => {
-      const old = playlist[i];
-      if (!old) return -1;
-      const k = favKey(old);
-      return positions.has(k) ? positions.get(k) : -1;
-    });
+    // 表格排序就地重排了 playlist：所有索引派生状态按歌曲身份迁到新位置，
+    // 否则「上一首」会跳到别的歌、批量操作会作用于没被选中的行。
+    remapQueueIndexes(playlist, songs);
     window.__songs = songs;
     playlist = songs;
     const ni = songs.findIndex((s) => s && currentSong && favKey(s) === favKey(currentSong));
@@ -3805,7 +3827,12 @@ function playSongFromRow(i) {
     // rowIndex 是 DOM 行位置，i 是队列末尾位置；两者必须分开传给 playIndex
     playIndex(playlist.length - 1, { song, rowIndex: i });
   } else {
-    playlist = window.__songs || [];
+    // 「替换整个队列」是默认点击模式。直接赋值 playlist 会留下上一批歌的
+    // 随机历史与多选（都按索引存）→ 切歌后「上一首」跳到无关的歌、
+    // 队列批量操作作用于没点过的行。走 setCurrentList 让它在列表真的变化时
+    // 统一清理；行多选不走 bindSongRows 重绘，这里要显式清。
+    setCurrentList(window.__songs || []);
+    clearRowSelection();
     playIndex(i);
   }
 }
@@ -6157,8 +6184,12 @@ async function deleteLocalTrack(key) {
     stopHls();
     audio.removeAttribute("src");
     try { audio.load(); } catch { /* 浏览器拒绝时忽略，src 已移除 */ }
+    const before = playlist;
     playlist = playlist.filter((x) => !(x && x._local && x.id === key));
     window.__songs = playlist;
+    // 队列少了一首：历史与多选仍按旧下标，不清就会指向别的歌
+    // （随机「上一首」跳错、批量删除删错）。与表格排序共用同一套迁移。
+    remapQueueIndexes(before, playlist);
     currentSong = null;
     currentIndex = -1;
     currentRowIndex = -1;

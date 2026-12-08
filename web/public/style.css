@@ -1755,7 +1755,11 @@ body.dialog-open { overflow: hidden; }
   padding: 8px 10px; border-radius: 6px; font-size: 12px; cursor: pointer;
   display: flex; align-items: center; gap: 8px; white-space: nowrap;
 }
-.ctx-item:hover, .ctx-item:focus-visible { background: var(--primary-soft); color: var(--primary); outline: none; }
+.ctx-item:hover { background: var(--primary-soft); color: var(--primary); outline: none; }
+/* 不能把 :focus-visible 和 :hover 合并后写 outline:none：
+   这条选择器特异性 (0,2,0) 高于全局 :focus-visible (0,1,0)，
+   会把键盘焦点环整个吃掉，Tab 到菜单项时看不出焦点在哪。 */
+.ctx-item:focus-visible { background: var(--primary-soft); color: var(--primary); outline: 2px solid var(--primary); outline-offset: -2px; }
 .ctx-item .ctx-icon { width: 16px; text-align: center; flex: 0 0 auto; }
 /* 子菜单：对齐桌面端 ContextMenu 的 subMenu —— 父项带右箭头，展开为二级菜单 */
 .ctx-item-parent { justify-content: flex-start; }
