@@ -3122,7 +3122,10 @@ function songRow(s, i, opt = {}) {
   // opt.time 用于最近播放页：把播放时间显示在歌名下方，而不是占用时长列
   // （最近播放没有可靠时长，用"3 分钟前"比空白列更有信息量）。
   const metaExtra = opt.time ? " · " + esc(opt.time) : "";
-  return `<div class="song-row" data-i="${i}"
+  // data-key = 歌曲身份（favKey）。刷新时长要靠它定位行：
+  // 各页面的 data-i 索引空间并不一致（收藏页/最近播放页用各自的列表，
+  // 搜索页用跨分组连续编号），靠 window.__songs[data-i] 反查会取到别的歌。
+  return `<div class="song-row" data-i="${i}" data-key="${esc(favKey(s))}"
     data-title="${esc(s.title || "")}" data-artist="${esc(s.artist || "")}"
     data-album="${esc(s.album || "")}" data-duration="${Number(s.duration) || 0}"
     data-platform="${esc(s.platform || "")}"
@@ -3338,9 +3341,49 @@ function reloadSheetsFromStorage() {
   localSheets = loadArrJSON("mf_sheets");
   starredSheets = loadArrJSON("mf_starred_sheets");
 }
+/**
+ * 歌曲的「标准字段」：这些由宿主统一维护，其余字段一律当作插件私有字段。
+ * 私有字段是音源定位资源的必需品，丢了歌就播不了：
+ *   - B 站：bvid / cid（字幕按「视频 + 分P」维度，只给 bvid 会挑错分P）
+ *   - 网易云：_songId（宿主转换 id 后仍要原始 id）
+ *   - Internet Archive：fileName / fileDir / servers（直链靠这三个拼）
+ */
+const STANDARD_SONG_FIELDS = new Set([
+  "platform", "id", "title", "artist", "album", "artwork", "duration",
+  "_local", "_size",
+]);
+/**
+ * 提取歌曲的插件私有字段。
+ *
+ * 不能硬编码白名单：插件多、字段杂（bvid/cid/aid/_songId/fileDir/servers/mediaId…），
+ * 写死清单的话新插件一装就漏 —— 症状是「收藏的歌点开没声音」「最近播放里那首播不了」。
+ * 改成「标准字段之外全留」，但要挡掉可能撑爆 localStorage 的大值：
+ * 只留标量与短字符串数组，对象/长文本/长数组一律不存。
+ */
+function songExtras(s) {
+  const out = {};
+  if (!s || typeof s !== "object" || Array.isArray(s)) return out;
+  for (const [k, v] of Object.entries(s)) {
+    if (STANDARD_SONG_FIELDS.has(k)) continue;
+    if (k === "__proto__" || k === "constructor" || k === "prototype") continue;
+    if (v === null || v === undefined) continue;
+    const t = typeof v;
+    if (t === "string") {
+      if (v.length > 512) continue; // 长文本（歌词、简介）对播放没用，别占配额
+      out[k] = v;
+    } else if (t === "number" || t === "boolean") {
+      out[k] = v;
+    } else if (Array.isArray(v)) {
+      if (v.length > 32) continue;
+      if (!v.every((x) => typeof x === "string" || typeof x === "number" || typeof x === "boolean")) continue;
+      out[k] = v;
+    }
+  }
+  return out;
+}
 function slimSong(s) {
   return { platform: s.platform, id: s.id, title: s.title, artist: s.artist,
-    album: s.album, artwork: s.artwork, duration: s.duration };
+    album: s.album, artwork: s.artwork, duration: s.duration, ...songExtras(s) };
 }
 function newSheet(title) {
   reloadSheetsFromStorage();
@@ -4074,9 +4117,11 @@ function toggleFavorite(song) {
   // 字段要和 recentPlays 存的那份一样齐：漏掉 album 会让无 id 的歌
   // 算出的 favKey 与原始歌不一致（兜底 key 里有 album）→
   // 再点一次「取消收藏」变成「再收藏一次」，收藏列表出现重复项。
+  // 插件私有字段也一起存：收藏列表里的歌点开只有标准字段，
+  // B 站缺 bvid / IA 缺 fileDir 时地址解析不出来（用户看到「收藏的歌点开没声音」）。
   else favorites.push({ platform: song.platform, id: song.id, title: song.title, artist: song.artist,
     album: song.album || "", artwork: song.artwork || "", duration: song.duration || 0,
-    _songId: song._songId });
+    ...songExtras(song) });
   // 写失败（隐私模式/配额仍满）必须回滚内存状态并告知用户：
   // 否则界面显示 ♥、toast 说「已收藏」，刷新后却什么都没有。
   if (!saveJSON("mf_favorites", favorites)) {
@@ -4852,6 +4897,7 @@ function favSongs() {
     platform: f.platform, id: f.id, title: f.title || "未知歌曲",
     artist: f.artist || "未知歌手", artwork: f.artwork || "",
     album: f.album || "", duration: f.duration || 0,
+    ...songExtras(f),
   }));
 }
 function renderFavorites() {
@@ -4926,6 +4972,9 @@ function recordRecentPlay() {
     platform: s.platform || "", id: s.id || "", title: s.title || "未知歌曲",
     artist: s.artist || "未知歌手", artwork: s.artwork || "",
     album: s.album || "", duration: s.duration || 0,
+    // 插件私有字段要一起存：收藏/最近播放里的歌点开时只拿到标准字段，
+    // B 站缺 bvid、IA 缺 fileDir → 地址解析不出来（表现为「歌点开没声音」）。
+    ...songExtras(s),
     at: Date.now(),
   });
   if (recentPlays.length > RECENT_MAX) recentPlays = recentPlays.slice(0, RECENT_MAX);
@@ -4942,6 +4991,7 @@ function renderRecent() {
   const songs = recentPlays.map((r) => ({
     platform: r.platform, id: r.id, title: r.title, artist: r.artist,
     artwork: r.artwork, album: r.album, duration: r.duration,
+    ...songExtras(r),
   }));
   setCurrentList(songs);
   // 相对时间比绝对时间戳有用："3 分钟前"比"2026-12-01T03:22:10Z"好读得多。
@@ -6850,9 +6900,9 @@ function applyRealDuration(song, real, declared) {
 function refreshVisibleDurations(song, real) {
   const key = favKey(song);
   document.querySelectorAll("#content .song-row").forEach((row) => {
-    const i = Number(row.dataset.i);
-    const item = (window.__songs || [])[i];
-    if (!item || favKey(item) !== key) return;
+    // 按 data-key 匹配身份，不靠索引 —— 各页面的 data-i 索引空间不一致
+    //（收藏页/最近播放页是各自列表，搜索页是跨分组连续编号）。
+    if (row.dataset.key !== key) return;
     row.dataset.duration = String(real);
     const cell = row.querySelector(".song-duration");
     if (cell) cell.textContent = fmtTime(real);
