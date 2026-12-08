@@ -1208,6 +1208,22 @@ function parseMp4Duration(buf) {
     timescale = buf.readUInt32BE(idx + 16);
     duration = buf.readUInt32BE(idx + 20);
   }
+  // **分段 MP4（fragmented）**：mvhd 的 duration 恒为 0，真实时长在 mehd box 的
+  // fragment_duration 里。B 站的 m4s 既有普通封装也有分段封装（实测同一插件
+  // 两种都遇到：BV1q4FTeBEMj 的 mvhd.duration=226836，BV11A411D7vf 的 mvhd.duration=0
+  // 而 mehd.fragment_duration=143592 → 143.6 秒，与歌曲声明的 144 秒吻合）。
+  // 不回退读 mehd 的话，这类文件一律探不到时长 → 退回 song.duration → 试听误判复发。
+  if ((!timescale || !duration) && timescale) {
+    const mehdIdx = buf.indexOf("mehd");
+    if (mehdIdx >= 0 && mehdIdx + 12 <= buf.length) {
+      const mehdVersion = buf[mehdIdx + 4];
+      const frag =
+        mehdVersion === 1
+          ? Number(buf.readBigUInt64BE(mehdIdx + 8))
+          : buf.readUInt32BE(mehdIdx + 8);
+      if (frag > 0) duration = frag;
+    }
+  }
   if (!timescale || !duration) return null;
   const seconds = duration / timescale;
   // 合理区间：0.1s ~ 24h。异常值说明解析错位，宁可不给也不要给错的

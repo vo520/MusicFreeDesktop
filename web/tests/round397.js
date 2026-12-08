@@ -29,16 +29,51 @@ const PLUGIN_DIR = process.env.MUSICFREE_PLUGIN_DIR ||
   ck.ok(/duration: realDuration \|\| undefined/.test(server), '响应里带回真实时长');
 
   // ── 静态：MP4 mvhd 解析的字段偏移 ──────────────────────
-  const mvd = server.slice(server.indexOf('function parseMp4Duration('), server.indexOf('function parseMp4Duration(') + 1600);
+  const mvd = server.slice(server.indexOf('function parseMp4Duration('), server.indexOf('function parseMp4Duration(') + 2600);
   ck.ok(/timescale = buf\.readUInt32BE\(idx \+ 16\)/.test(mvd), 'v0 timescale 偏移正确（type 起算 +16）');
   ck.ok(/duration = buf\.readUInt32BE\(idx \+ 20\)/.test(mvd), 'v0 duration 偏移正确（type 起算 +20）');
   ck.ok(/seconds < 0\.1 \|\| seconds > 86400/.test(mvd), '解析结果有合理区间校验');
+  ck.ok(/buf\.indexOf\("mehd"\)/.test(mvd), '分段 MP4 回退读 mehd（mvhd.duration 恒为 0）');
+  ck.ok(/if \(\(\!timescale \|\| \!duration\) && timescale\)/.test(mvd), '仅在 mvhd 无时长时才读 mehd');
 
   // ── 静态：前端用真实时长覆盖声明时长 ───────────────────
   ck.ok(/function applyRealDuration\(/.test(app), '前端有 applyRealDuration');
   ck.ok(/function refreshVisibleDurations\(/.test(app), '前端有 refreshVisibleDurations');
   ck.ok(/if \(r\.duration && Number\(r\.duration\) > 0\)/.test(app), '播放成功后读服务端返回的真实时长');
   ck.ok(/diff <= 3\) return;/.test(app), '时长差 ≤3 秒不覆盖（避免列表时长抖动）');
+  ck.ok(/data-key="\$\{esc\(favKey\(s\)\)\}/.test(app), 'song-row 带 data-key（身份）');
+  ck.ok(/if \(row\.dataset\.key !== key\) return;/.test(app), '时长刷新按 data-key 匹配，不靠索引');
+
+  // ── 实测：refreshVisibleDurations 只改目标行（Node 侧）─────
+  {
+    // eval 在模块作用域里定义的函数不会泄漏到外层 —— 用 new Function 取出来。
+    // refreshVisibleDurations 依赖 favKey 与 fmtTime，一并注入。
+    const seg = (name) => {
+      const i = app.indexOf('function ' + name + '(');
+      return app.slice(i, app.indexOf('\n}\n', i) + 3);
+    };
+    const mkFn = (name, deps) => new Function(
+      ...deps, 'return (' + seg(name).replace(/^function \w+/, 'function') + ');'
+    );
+    const favKey = mkFn('favKey', [])();
+    const fmtTime = mkFn('fmtTime', [])();
+    const refreshVisibleDurations = mkFn('refreshVisibleDurations', ['favKey', 'fmtTime'])(favKey, fmtTime);
+    const rows = [];
+    const mkRow = (key, dur) => {
+      const row = { dataset: { key, duration: String(dur) }, _cell: { textContent: '' } };
+      row.querySelector = (sel) => (sel === '.song-duration' ? row._cell : null);
+      rows.push(row);
+    };
+    global.document = { querySelectorAll: (sel) => (sel === '#content .song-row' ? rows : []) };
+    const song = { platform: 'Z·哔哩哔哩', id: 'BV1q4FTeBEMj', title: '合集', artist: 'UP', duration: 25142 };
+    mkRow('网易云::n1', 100);
+    mkRow('Z·哔哩哔哩::BV1q4FTeBEMj', 25142);
+    mkRow('网易云::n2', 200);
+    refreshVisibleDurations(song, 226.8);
+    ck.ok(rows[1]._cell.textContent === '3:47', '目标行时长被更新为真实值', rows[1]._cell.textContent);
+    ck.ok(rows[0]._cell.textContent === '' && rows[2]._cell.textContent === '', '其它行不受影响');
+    ck.ok(rows[0].dataset.duration === '100' && rows[2].dataset.duration === '200', '其它行的 data-duration 不变');
+  }
 
   // ── 静态：bvid 兜底 ───────────────────────────────────
   ck.ok(/function withBvidFallback\(/.test(server), '服务端有 withBvidFallback');
@@ -109,6 +144,23 @@ const PLUGIN_DIR = process.env.MUSICFREE_PLUGIN_DIR ||
     ck.ok(parseMp4Duration(mk(1000, 2592000000)) === null, '超出合理区间 → null');
     ck.ok(parseMp4Duration(mk(1000, 226836).slice(0, 16)) === null, '字节不全 → null（不猜）');
     ck.ok(parseMp4Duration(mk(1000, 226836).slice(0, 31)) === null, '不足 32 字节 → null（太短直接拒绝）');
+    // 分段 MP4（fragmented）：mvhd.duration = 0，真实时长在 mehd.fragment_duration
+    const mkFrag = (timescale, fragDur) => {
+      const b = Buffer.alloc(64);
+      b.writeUInt32BE(28, 0);
+      b.write('mvhd', 4, 'ascii');
+      b.writeUInt8(0, 8);
+      b.writeUInt32BE(timescale, 20);
+      b.writeUInt32BE(0, 24);              // mvhd.duration = 0（分段封装）
+      b.writeUInt32BE(20, 28);
+      b.write('mehd', 32, 'ascii');        // mehd box
+      b.writeUInt8(0, 36);
+      b.writeUInt32BE(fragDur, 40);
+      return b;
+    };
+    ck.ok(Math.abs(parseMp4Duration(mkFrag(1000, 143592)) - 143.592) < 0.01,
+      '分段 MP4（mvhd.duration=0）回退读 mehd', String(parseMp4Duration(mkFrag(1000, 143592))));
+    ck.ok(parseMp4Duration(mkFrag(1000, 0)) === null, 'mehd 也是 0 → null');
   }
 
   const { cdp, target } = await openPage(URL);
