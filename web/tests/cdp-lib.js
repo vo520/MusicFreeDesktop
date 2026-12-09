@@ -210,6 +210,11 @@ class Checks {
     const failed = this.items.filter((i) => !i.pass);
     console.log(`\n=== ${this.name}: ${passed}/${this.items.length} 通过 ===`);
     for (const i of failed) console.log(`  ✗ ${i.label}${i.detail ? ' — ' + i.detail : ''}`);
+    // 老脚本（round41–97 等约 50 个）结尾只调 ck.report()，没把返回值转成退出码 ——
+    // 断言失败仍 exit 0，runner 记成通过（实测 round41 22/23、round50 13/14 都被吞）。
+    // 在这里兜底设 exitCode：失败 = 1；成功不碰（保持默认 0）。
+    // 显式 process.exit(ck.items.every(...) ? 0 : 1) 的新脚本不受影响（显式值覆盖）。
+    if (failed.length && typeof process !== 'undefined') process.exitCode = 1;
     return failed.length === 0;
   }
 }

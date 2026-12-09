@@ -36,6 +36,13 @@ const BASE = process.env.MF_URL || 'http://127.0.0.1:8080/';
     await cdp.evaluate(`document.querySelector('#searchBtn').click()`);
     await sleep(1800);
     const domBaseline = await cdp.evaluate(`document.querySelectorAll('body *').length`);
+    // 监听器基线也在第一次搜索之后取：对照实验（搜 1 次 vs 再搜 7 次）显示
+    // 125 个监听器是首次渲染播放器/结果卡时一次性绑定的，之后再搜 7 次增长 0。
+    // 把基线放在首次搜索前会把这 125 个一次性绑定误判成「累积泄漏」。
+    await cdp.send('HeapProfiler.enable').catch(() => {});
+    await cdp.send('HeapProfiler.collectGarbage').catch(() => {});
+    await sleep(500);
+    const listenersBaseline = (await metrics()).JSEventListeners;
     for (let i = 0; i < 8; i++) {
       await cdp.evaluate(`document.querySelector('#searchBtn').click()`);
       await sleep(250);
@@ -49,7 +56,7 @@ const BASE = process.env.MF_URL || 'http://127.0.0.1:8080/';
     await sleep(600);
     const after = await metrics();
     const nodeGrowth = after.Nodes - before.Nodes;
-    const listenerGrowth = after.JSEventListeners - before.JSEventListeners;
+    const listenerGrowth = after.JSEventListeners - listenersBaseline;
     // Performance.Nodes 统计的是「已创建但尚未被回收」的节点，包含脱离文档的垃圾。
     // 88 行结果重绘 8 次必然产生上千个短命节点，即便浏览器最终会回收，
     // 在 GC 未触发时这个数字仍会很大 —— 拿它当阈值等于在测 GC 时机。
