@@ -1497,7 +1497,10 @@ app.post("/api/url-alt", async (req, res) => {
           }),
           url: result.url,
           headers: result.headers || {},
-          fileSize: size || undefined,
+          // 这里没有独立的 size 变量 — 探测结果在 probe.size。
+          // 曾误写 `size || undefined`：未声明变量抛 ReferenceError，被外层 catch 吞掉，
+          // 导致每个通过试听判定的候选在构造返回对象时都被静默丢弃（换源恒 0 候选）。
+          fileSize: probe.size || undefined,
           resolvedFromApi: result.resolvedFromApi || false,
         };
       } catch (e) {
