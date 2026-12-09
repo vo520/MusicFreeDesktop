@@ -6819,7 +6819,10 @@ async function playIndex(i, opt = {}) {
       findAlternatives(song, token, true);
       return;
     }
-    originalSource = { url: r.url, headers: r.headers || {} };
+    // 换源后切音质（keepAlt）时 song 是候选版本，r.url 是候选的新音质地址，
+    // 绝不能覆盖 originalSource —— 它是「切回原音源」的目标。覆盖后会出现
+    // 「界面还原成原歌 A、音频却在播候选 B」的身份错乱（收藏/最近播放记 A、耳朵听 B）。
+    if (!opt.keepAlt) originalSource = { url: r.url, headers: r.headers || {} };
     if (r.resolvedFromApi) console.log("已从解析 API 提取真实音频地址");
     // **用实测时长覆盖声明时长**：
     // 某些源（如 B 站）song.duration 是「整个视频的时长」（合集视频 6~7 小时），
@@ -6845,6 +6848,11 @@ async function playIndex(i, opt = {}) {
     // 切音质后重新解析成功 → 把"当前在播的完整版"状态补回来：
     // activeAlt 在切音质入口被消费置空，若不重建，用户再切一次音质就会退回原试听源。
     if (opt.keepAlt) {
+      // 切音质后候选列表里的 URL 还是旧音质：再点同一个候选会退回旧音质。
+      // 用本次解析的新地址刷新当前候选，与 activeAlt / 实际在播音频保持一致。
+      if (altIndex >= 0 && altSources[altIndex]) {
+        altSources[altIndex] = { ...altSources[altIndex], url: r.url, headers: r.headers || {} };
+      }
       activeAlt = opt.song && opt.song.platform
         ? { platform: opt.song.platform, song: opt.song, index: altIndex }
         : activeAlt;
