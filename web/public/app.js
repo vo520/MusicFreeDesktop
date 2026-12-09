@@ -1592,19 +1592,29 @@ async function api(url, options, opts = {}) {
     const sep = fetchUrl.includes("?") ? "&" : "?";
     fetchUrl = `${fetchUrl}${sep}_t=${Date.now()}`;
   }
-  let res;
+  // fetch 必须带超时：浏览器发起的请求可以无限期挂起（网络半开、代理不响应、
+  // 服务端某步卡住）。挂着不返回时，调用方的「解析中」状态永远不结束，
+  // 用户既看不到失败提示也点不了换源 —— 界面像死了。
+  // 超时用 AbortController 实现（fetch 原生支持 signal）。
+  // **关键**：signal 要一直挂到 res.json() 读完 body 为止。
+  // 早期只在 fetch 拿到响应头后 clearTimeout —— 服务端返回 200 但 body 半开
+  // （代理卡在转发、连接被中间设备挂住）时，await res.json() 会无限等待，
+  // 而超时早已失效。A/B 实测：这种请求 1.2s 后仍 pending、abort 调用数 0。
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), API_TIMEOUT_MS);
+  let res, data;
   try {
-    // fetch 必须带超时：浏览器发起的请求可以无限期挂起（网络半开、代理不响应、
-    // 服务端某步卡住）。挂着不返回时，调用方的「解析中」状态永远不结束，
-    // 用户既看不到失败提示也点不了换源 —— 界面像死了。
-    // 超时用 AbortController 实现（fetch 原生支持 signal）。
-    const ctrl = new AbortController();
-    const timer = setTimeout(() => ctrl.abort(), API_TIMEOUT_MS);
-    try {
-      res = await fetch(fetchUrl, { ...fetchOptions, signal: ctrl.signal });
-    } finally {
-      clearTimeout(timer);
+    res = await fetch(fetchUrl, { ...fetchOptions, signal: ctrl.signal });
+    if (!res.ok) {
+      let msg = `HTTP ${res.status}`;
+      try { const d = await res.json(); msg = d.error || msg; } catch { /* ignore */ }
+      // 把状态码带在错误对象上：前端才能区分"资源不存在"(404，该显示常驻说明页)
+      // 与"临时故障"(502/504，该提示重试)。只靠文案区分不了。
+      const err = new Error(msg);
+      err.status = res.status;
+      throw err;
     }
+    data = await res.json();
   } catch (e) {
     // 超时要与「网络不通」区分开：AbortError 是我们自己主动中止的，
     // 报成「网络连接失败」会让用户去查网线，而真实原因是服务端太慢。
@@ -1614,6 +1624,8 @@ async function api(url, options, opts = {}) {
       err.timeout = true;
       throw err;
     }
+    // 已经带 status 的错误（上面 !res.ok 造的）原样抛，别包成网络失败。
+    if (e && e.status) throw e;
     // fetch 抛错 = 网络层失败（断网/离线/DNS 失败/CORS），
     // 原样抛出的 "Failed to fetch" 对用户毫无意义。
     // 包成 Error 并带上 status=0，让调用方能区分「网络不通」与「资源失效(404)」。
@@ -1623,17 +1635,9 @@ async function api(url, options, opts = {}) {
     err.offline = offline;
     err.cause = e;
     throw err;
+  } finally {
+    clearTimeout(timer);
   }
-  if (!res.ok) {
-    let msg = `HTTP ${res.status}`;
-    try { const d = await res.json(); msg = d.error || msg; } catch { /* ignore */ }
-    // 把状态码带在错误对象上：前端才能区分"资源不存在"(404，该显示常驻说明页)
-    // 与"临时故障"(502/504，该提示重试)。只靠文案区分不了。
-    const err = new Error(msg);
-    err.status = res.status;
-    throw err;
-  }
-  const data = await res.json();
   cacheWrite(cacheUrl, cacheOptions, data);
   return data;
 }
